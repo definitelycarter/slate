@@ -33,7 +33,8 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
   integer type, and the `INT*`/`INC` functions return integers. A stored
   `Decimal128` reads as its double value, so it is a number everywhere:
   comparison, `SUM`/`AVG`, and `IS_NUMBER` all treat it as one. See the
-  [Function Reference](./functions.md) for the per-function detail.
+  [Function Reference](./functions.md) for the per-function detail. Integers beyond
+  2^53 can match their neighbours: see [Large integers](./querying.md#large-integers).
 - A **type mismatch yields `undefined`**, which is omitted from a projection and
   excludes a row from a `WHERE` (rather than erroring).
 

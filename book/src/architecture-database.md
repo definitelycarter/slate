@@ -186,6 +186,32 @@ three backends expose savepoints natively, so this would be engine-level
 write-buffering — deferred to its own RFC. The contract above is flat: begin →
 ops → commit/rollback, with no partial rollback implied.
 
+#### Write skew on RocksDB
+
+RocksDB checks only what a transaction **wrote**. Reads come from the `begin`
+snapshot but aren't tracked, so a commit succeeds even if data it read has since
+changed. Two transactions that each read what the other changes can therefore both
+commit, and together break a rule that each of them checked:
+
+```text
+Rule: at least one of x and y stays on.        Start: x on, y on.
+
+  A: reads y (on), so it may turn x off        B: reads x (on), so it may turn y off
+  A: commits                                   B: commits   (no conflict)
+
+Result: both off.
+```
+
+This is *write skew*, which snapshot isolation allows. `transact` doesn't help,
+because there is no conflict to retry. Memory and redb rule it out by running write
+transactions one at a time.
+
+To prevent it on RocksDB, make both transactions write the same document, so one of
+them conflicts: for example, `$inc` a version counter on a document that stands for
+the rule. The write has to change something, since an update that leaves a document
+as it was writes nothing. [Unique indexes](./querying.md#unique-indexes) don't need
+this: two transactions claiming one value write the same index key, and so conflict.
+
 ### Resource Limits and Safety Valves
 
 Slate runs *inside* the host application's process, so a runaway query must not be
