@@ -7,6 +7,8 @@
 //! this was wired, reads were read-committed and the re-read below would observe
 //! the concurrent commit.
 
+#![cfg(feature = "rocksdb")]
+
 use bson::doc;
 use slate_db::{Database, DatabaseBuilder, DatabaseTransaction};
 use slate_store::RocksStore;

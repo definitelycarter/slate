@@ -26,7 +26,7 @@
 //!
 //! `MemoryStore` is out of scope (ephemeral; nothing survives a reopen). The
 //! harness is Unix-only (it relies on `SIGKILL`); on other targets the parent
-//! tests are skipped.
+//! tests are skipped. The RocksDB cases also need the `rocksdb` feature.
 
 #![cfg(all(unix, feature = "runtime"))]
 
@@ -37,7 +37,9 @@ use std::time::{Duration, Instant};
 
 use slate_db::v2::IndexOptions;
 use slate_db::{DEFAULT_CF, Database, DatabaseBuilder, Durability};
-use slate_store::{RedbStore, RocksStore, Store};
+#[cfg(feature = "rocksdb")]
+use slate_store::RocksStore;
+use slate_store::{RedbStore, Store};
 
 const COLLECTION: &str = "accounts";
 const ENV_DB_PATH: &str = "SLATE_CRASH_DB_PATH";
@@ -48,6 +50,7 @@ const ENV_WORKER: &str = "SLATE_CRASH_IS_WORKER";
 
 #[derive(Clone, Copy)]
 enum Backend {
+    #[cfg(feature = "rocksdb")]
     Rocks,
     Redb,
 }
@@ -56,6 +59,7 @@ impl Backend {
     /// The db file/dir path under a temp dir (rocks wants a dir, redb a file).
     fn db_path(self, base: &Path) -> PathBuf {
         match self {
+            #[cfg(feature = "rocksdb")]
             Backend::Rocks => base.join("db"),
             Backend::Redb => base.join("db.redb"),
         }
@@ -63,6 +67,7 @@ impl Backend {
 
     fn worker_test_name(self) -> &'static str {
         match self {
+            #[cfg(feature = "rocksdb")]
             Backend::Rocks => "crash_worker_rocks",
             Backend::Redb => "crash_worker_redb",
         }
@@ -72,6 +77,7 @@ impl Backend {
 /// Open a database on the chosen backend with a default durability level.
 /// Returns a boxed closure-free pair via an enum because the two `Database<S>`
 /// types differ; we keep the open + workload monomorphic per backend instead.
+#[cfg(feature = "rocksdb")]
 fn open_rocks(path: &Path, durability: Durability) -> Database<RocksStore> {
     let store = RocksStore::open_with_durability(path, durability).unwrap();
     DatabaseBuilder::new().open(store).unwrap()
@@ -173,6 +179,7 @@ fn next_seq<S: Store + Send + Sync + 'static>(db: &Database<S>) -> u64 {
 
 // ── Worker entry points (selected by the parent via `--ignored`) ──────────
 
+#[cfg(feature = "rocksdb")]
 #[test]
 #[ignore = "spawned as a crash-test worker subprocess by the parent harness"]
 fn crash_worker_rocks() {
@@ -297,6 +304,7 @@ fn assert_recovered<S: Store + Send + Sync + 'static>(db: &Database<S>, frontier
     assert!(report.records_checked > frontier);
 }
 
+#[cfg(feature = "rocksdb")]
 #[test]
 fn rocks_kill_during_commit_reopens_intact() {
     let tmp = tempfile::tempdir().unwrap();
@@ -327,6 +335,7 @@ fn redb_kill_during_commit_reopens_intact() {
 
 /// A second kill/reopen *cycle* on the same database: recovery must be
 /// idempotent, and the second crash must again leave a clean, atomic store.
+#[cfg(feature = "rocksdb")]
 #[test]
 fn rocks_repeated_kill_cycles_stay_intact() {
     let tmp = tempfile::tempdir().unwrap();

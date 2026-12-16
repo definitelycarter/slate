@@ -17,9 +17,21 @@ These apply whenever you write Rust in this repo, not just at commit time.
 
 ```bash
 cargo build   # build everything
-cargo test    # run all tests
+cargo test    # run all tests except the RocksDB ones
 cargo fmt     # format
 cargo bench   # full bench suite (slow — usually run a single harness instead)
+```
+
+### Avoid building RocksDB
+
+Compiling the vendored RocksDB C++ is very slow, so it is off by default. Use the
+memory and redb stores for day-to-day work, and don't enable a `rocksdb` feature
+(or `--all-features`) unless the change touches RocksDB behavior or the user asks.
+
+CI always runs the RocksDB tests. To run them locally:
+
+```bash
+cargo test -p slate-db --features rocksdb
 ```
 
 ## Skills

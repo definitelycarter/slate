@@ -2,7 +2,7 @@
 //! RFC, part 2). Exercises the begin → run → commit → retry-on-conflict loop
 //! on both a serialize-writers backend (memory, never conflicts) and the
 //! optimistic backend (RocksDB, where a concurrent writer forces a real
-//! commit-time conflict the helper must absorb).
+//! commit-time conflict the helper must absorb; needs the `rocksdb` feature).
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use bson::doc;
 use slate_db::{DatabaseBuilder, DbError, RetryPolicy};
-use slate_store::{MemoryStore, RocksStore};
+use slate_store::MemoryStore;
+#[cfg(feature = "rocksdb")]
+use slate_store::RocksStore;
 
 // ── Memory backend (cannot conflict — body runs exactly once) ───────────────
 
@@ -96,6 +98,7 @@ fn transact_non_conflict_error_aborts_without_retry() {
 // ── RocksDB backend (optimistic — real commit-time conflicts) ───────────────
 
 /// Seed a single contended document `{_id: "x", n: 0}` in collection `c`.
+#[cfg(feature = "rocksdb")]
 fn seed_contended(db: &slate_db::Database<RocksStore>) {
     let txn = db.begin(false).unwrap();
     db.collections().create("c").execute(&txn).unwrap();
@@ -109,6 +112,7 @@ fn seed_contended(db: &slate_db::Database<RocksStore>) {
 /// Commit a competing write that moves `{_id: "x"}` to `n = 100` in its own
 /// transaction — the concurrent writer that makes an in-flight transaction's
 /// commit conflict.
+#[cfg(feature = "rocksdb")]
 fn competing_write(db: &slate_db::Database<RocksStore>) {
     let other = db.begin(false).unwrap();
     db.collection("c")
@@ -120,6 +124,7 @@ fn competing_write(db: &slate_db::Database<RocksStore>) {
     other.commit().unwrap();
 }
 
+#[cfg(feature = "rocksdb")]
 #[test]
 fn transact_retries_conflict_then_succeeds() {
     let dir = tempfile::tempdir().unwrap();
