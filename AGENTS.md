@@ -42,7 +42,7 @@ cargo test -p slate-db -p slate-store --features slate-db/rocksdb
 Workflow recipes live in `.claude/skills/`. Invoke by name when the matching activity comes up.
 
 - **commit** — pre-flight gates, forbidden-pattern audit, message style, staging, `Co-Authored-By` trailer. Use when the user asks to commit.
-- **bench** — `needs-bench` label workflow, affected-bench map, manual before/after runs, noise thresholds, README sync. Use when opening a PR, or when running, adding, or interpreting benchmarks.
+- **bench** — `needs-bench` label workflow, the `tools/bench/run.py` runner, affected-bench map, manual before/after runs, noise thresholds, README sync. Use when opening a PR, or when running, adding, or interpreting benchmarks.
 - **docs** — affected-doc map (architecture, roadmap, README), roadmap hygiene, "update in same commit" rule. Use at the end of a feature or refactor before committing.
 
 ## Docs layout
