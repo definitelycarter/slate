@@ -5,7 +5,7 @@ description: Use when running, adding, or interpreting benchmarks in this repo. 
 
 # Benchmarks in slate
 
-Benchmarks are **requested by label**, not run on every change. When opening a PR, check its files against the map and add `needs-bench` if anything matches (§2). Run benchmarks by hand only for urgent cases (§3).
+Benchmarks are **requested by label**, not run on every change. When opening a PR, look up its files in the map and add `needs-bench` only if that selects at least one benchmark (§2). Run benchmarks by hand only for urgent cases (§3).
 
 **Never benchmark while anything else is building or testing on the machine.** It ruins the numbers for both. Check first, and wait if this prints anything:
 
@@ -60,7 +60,7 @@ If any file maps to a harness, add the label:
 gh pr edit <number> --add-label needs-bench
 ```
 
-Add it too if the map says nothing but you expect a performance effect. `bench-done` means the commit named in the results was benchmarked. If later commits match the map, swap the label back to `needs-bench`.
+Add it too if the map says nothing but you expect a performance effect. `bench-done` means the commit named in the results was benchmarked. If the map selects a benchmark for later commits, swap the label back to `needs-bench`.
 
 ## 3. Manual before/after, for urgent cases
 

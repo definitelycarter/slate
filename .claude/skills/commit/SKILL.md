@@ -37,7 +37,7 @@ Test code (`#[cfg(test)]` blocks, `tests/` dirs, `*_test.rs`, `*_tests.rs`) is e
 
 ## 4. Performance check (when applicable)
 
-Don't benchmark every commit. Performance is checked per PR: when opening one, follow the **bench skill** to check the map and add `needs-bench`. Run benchmarks before committing only in urgent cases, or when the change is itself about performance.
+Don't benchmark every commit. Performance is checked per PR: when opening one, follow the **bench skill** to check the map and add `needs-bench` if it selects a benchmark. Run benchmarks before committing only in urgent cases, or when the change is itself about performance.
 
 When you do have numbers:
 

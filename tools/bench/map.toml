@@ -100,7 +100,7 @@ run = ["slate-engine/engine"]
 paths = ["crates/slate-engine/src/vector.rs"]
 run = ["slate-db/vector", "slate-db/write"]
 
-[[rule]] # Encoding, KV layer, index sync
+[[rule]] # Encoding, KV layer (vector scans and index upkeep included), index sync
 paths = ["crates/slate-engine/src/**"]
 run = [
     "slate-engine/engine",
@@ -108,6 +108,7 @@ run = [
     "slate-db/distinct",
     "slate-db/find",
     "slate-db/query",
+    "slate-db/vector",
     "slate-db/write",
 ]
 

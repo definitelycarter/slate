@@ -12,7 +12,7 @@ These apply whenever you write Rust in this repo, not just at commit time.
 
 - Do not automatically commit or push — wait for explicit user approval.
 - Run `cargo fmt` and `cargo test` before proposing a commit.
-- When opening a PR, check its files against `tools/bench/map.toml` and add the `needs-bench` label if any match.
+- When opening a PR, look up its files in `tools/bench/map.toml` and add the `needs-bench` label only if the map selects at least one benchmark. Every file matches a rule, but some rules, such as docs, have `run = []`.
 
 ## Commands
 
