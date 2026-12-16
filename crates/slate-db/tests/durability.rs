@@ -1,9 +1,13 @@
 //! Database-level durability + integrity surface (Threads A & C of the
 //! Durability & Crash Safety RFC), exercised through the public `slate-db` API.
 
+#[cfg(feature = "rocksdb")]
+use slate_db::Durability;
 use slate_db::v2::IndexOptions;
-use slate_db::{DEFAULT_CF, Database, DatabaseBuilder, Durability, IntegrityIssue};
-use slate_store::{MemoryStore, RocksStore};
+use slate_db::{DEFAULT_CF, Database, DatabaseBuilder, IntegrityIssue};
+use slate_store::MemoryStore;
+#[cfg(feature = "rocksdb")]
+use slate_store::RocksStore;
 
 fn seed_accounts<S: slate_store::Store + Send + Sync + 'static>(db: &Database<S>) {
     let txn = db.begin(false).unwrap();
@@ -89,6 +93,7 @@ fn repair_restores_clean_after_repair() {
     );
 }
 
+#[cfg(feature = "rocksdb")]
 #[test]
 fn builder_durability_default_round_trips_on_rocks() {
     let dir = tempfile::tempdir().unwrap();
@@ -119,6 +124,7 @@ fn builder_durability_default_round_trips_on_rocks() {
     assert!(db.verify(DEFAULT_CF, "accounts").unwrap().ok());
 }
 
+#[cfg(feature = "rocksdb")]
 #[test]
 fn begin_with_overrides_builder_default_on_rocks() {
     let dir = tempfile::tempdir().unwrap();

@@ -2,14 +2,18 @@
 //! headline payoff), exercised through the public `slate-db` API.
 //!
 //! Physical backup can only restore by the same backend; a logical dump is
-//! backend-neutral. The flagship test here exports a populated **redb** database
-//! and imports it into a fresh **RocksDB** one, asserting that both documents and
-//! catalog survive — the migration path physical backup can't serve.
+//! backend-neutral. The tests here export a populated **redb** database and import
+//! it into a fresh database on a different backend, asserting that both documents
+//! and catalog survive — the migration path physical backup can't serve. The
+//! in-memory destination always runs; the flagship **RocksDB** one needs the
+//! `rocksdb` feature.
 
 use bson::{Decimal128, doc, oid::ObjectId};
 use slate_db::v2::IndexOptions;
 use slate_db::{Database, DatabaseBuilder, ExportOptions, ImportOptions};
-use slate_store::{RedbStore, RocksStore, Store};
+#[cfg(feature = "rocksdb")]
+use slate_store::RocksStore;
+use slate_store::{MemoryStore, RedbStore, Store};
 use std::str::FromStr;
 
 /// Populate a database with two collections, indexes (one unique), custom
@@ -78,11 +82,11 @@ fn docs<S: Store>(db: &Database<S>, collection: &str, pk: &str) -> Vec<bson::Doc
     out
 }
 
-#[test]
-fn redb_to_rocksdb_round_trip() {
+/// Export a populated redb database, import it into `dst_store`, and assert that
+/// documents, catalog, and index-driven queries all survive the move.
+fn assert_round_trip_from_redb<S: Store + Send + Sync + 'static>(dst_store: S) {
     let src_dir = tempfile::tempdir().unwrap();
     let dump_dir = tempfile::tempdir().unwrap();
-    let dst_dir = tempfile::tempdir().unwrap();
 
     // Source: a populated redb database.
     let src = DatabaseBuilder::new()
@@ -96,10 +100,8 @@ fn redb_to_rocksdb_round_trip() {
         .unwrap();
     assert_eq!(report.total_documents(), 5);
 
-    // Destination: a fresh RocksDB database — a different backend entirely.
-    let dst = DatabaseBuilder::new()
-        .open(RocksStore::open(dst_dir.path()).unwrap())
-        .unwrap();
+    // Destination: a fresh database on a different backend entirely.
+    let dst = DatabaseBuilder::new().open(dst_store).unwrap();
     let imported = dst
         .import(dump_dir.path(), ImportOptions::default())
         .unwrap();
@@ -118,7 +120,7 @@ fn redb_to_rocksdb_round_trip() {
         assert_eq!(s, d, "schema mismatch for {collection}");
     }
 
-    // The rebuilt `city` index drives a query on the RocksDB side.
+    // The rebuilt `city` index drives a query on the destination side.
     let txn = dst.begin(true).unwrap();
     let names: Vec<String> = dst
         .collection("users")
@@ -129,4 +131,16 @@ fn redb_to_rocksdb_round_trip() {
         .collect();
     txn.rollback().unwrap();
     assert_eq!(names, vec!["ada".to_string(), "alan".to_string()]);
+}
+
+#[test]
+fn redb_to_memory_round_trip() {
+    assert_round_trip_from_redb(MemoryStore::new());
+}
+
+#[cfg(feature = "rocksdb")]
+#[test]
+fn redb_to_rocksdb_round_trip() {
+    let dst_dir = tempfile::tempdir().unwrap();
+    assert_round_trip_from_redb(RocksStore::open(dst_dir.path()).unwrap());
 }

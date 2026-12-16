@@ -16,6 +16,10 @@ bench-internals = []
 # a host enables tracing for the whole query stack with one flag. Zero cost when
 # off — `tracing` is not pulled in.
 trace = ["dep:tracing", "slate-executor/trace"]
+# Opts this crate's test suite into its RocksDB cases. OFF by default because it
+# compiles the vendored RocksDB C++ (slow); CI turns it on for full coverage.
+# The library itself is generic over `Store` and does not need this.
+rocksdb = ["slate-store/rocksdb"]
 
 [dependencies]
 slate-engine = { path = "../slate-engine" }
@@ -47,9 +51,10 @@ rand = { version = "0.8", features = ["small_rng"], optional = true }
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
 rand = "0.8"
-# `memory` for the bulk of the suite; `rocksdb`/`redb` for the durability +
-# crash-recovery tests, which need a persistent backend to survive a reopen.
-slate-store = { path = "../slate-store", features = ["memory", "rocksdb", "redb"] }
+# `memory` for the bulk of the suite; `redb` for the tests that need a persistent
+# backend to survive a reopen. RocksDB is deliberately NOT here: dev-dependency
+# features can't be turned off, so it lives behind this crate's `rocksdb` feature.
+slate-store = { path = "../slate-store", features = ["memory", "redb"] }
 # Cosmos golden-replay parity (tests/cosmos_golden.rs): compare slate's
 # relaxed-extjson output against committed Cosmos goldens.
 serde_json = "1"

@@ -31,16 +31,16 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --features slate-db/rocksdb -- -D warnings
 
       # Runs the full unit + integration suite, including the hermetic Cosmos
       # golden replay (crates/slate-db/tests/cosmos_golden.rs, which asserts on
-      # divergence). slate-db's dev-dependencies enable slate-store's `rocksdb`
-      # + `redb` features for the durability / crash-recovery tests, so this
-      # step (like the Clippy step's `--all-targets`) compiles the vendored
-      # RocksDB via bindgen, relying on the runner's preinstalled libclang.
+      # divergence). slate-db's RocksDB tests are opt-in to keep local builds
+      # fast, so `slate-db/rocksdb` is enabled here (and for Clippy) to keep
+      # them covered. That compiles the vendored RocksDB via bindgen, relying
+      # on the runner's preinstalled libclang.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --features slate-db/rocksdb
 
   wasm:
     name: wasm32 build
