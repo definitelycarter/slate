@@ -1,0 +1,208 @@
+# Which benchmarks does a change need? Read by people, Claude and scripts.
+#
+# For each changed file, the FIRST rule with a matching path wins, so narrow
+# rules sit above broad ones. Take the union over all changed files. For a
+# rename, look up both the old and the new path.
+#
+#   run = []               needs no benchmark
+#   run = "all"            every harness, RocksDB included (a full run)
+#   run = ["crate/bench"]  those harnesses
+#   no rule matches        "all": unrecognised code is never skipped silently
+#
+# Paths are relative to the repo root. `*` stays within one folder; `**` spans
+# any depth, including none. Harness names are `[[bench]]` targets; their
+# required features live in each crate's Cargo.toml, not here.
+#
+# RocksDB harnesses (`rocks`, `durability`) belong only to RocksDB rules: they
+# compile the vendored C++, which is very slow.
+
+# ── Nothing to measure ──────────────────────────────────────
+
+[[rule]] # Docs, agent files, CI and repo tooling
+paths = [
+    "**/*.md",
+    "**/.gitignore",
+    ".claude/**",
+    ".github/**",
+    "book/**",
+    "tasks/**",
+    "tools/**",
+]
+run = []
+
+[[rule]] # Never compiled into a benchmark
+paths = [
+    "crates/*/tests/**",
+    "crates/*/examples/**",
+    "crates/slate-cli/src/**",
+    "crates/slate-uniffi/src/**",
+    "crates/slate-uniffi/uniffi-bindgen.rs",
+    "crates/slate-wasm/src/**",
+]
+run = []
+
+# ── Everything ──────────────────────────────────────────────
+
+[[rule]] # Dependencies, build profiles and toolchain
+paths = [
+    "Cargo.lock",
+    "**/Cargo.toml",
+    "**/build.rs",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".cargo/**",
+]
+run = "all"
+
+# ── slate-store ─────────────────────────────────────────────
+
+[[rule]] # RocksDB backend
+paths = [
+    "crates/slate-store/src/rocks/**",
+    "crates/slate-store/benches/rocks.rs",
+    "crates/slate-store/benches/durability.rs",
+]
+run = ["slate-store/rocks", "slate-store/durability"]
+
+[[rule]] # redb backend
+paths = ["crates/slate-store/src/redb_store/**", "crates/slate-store/benches/redb.rs"]
+run = ["slate-store/redb"]
+
+[[rule]]
+paths = ["crates/slate-store/benches/memory.rs"]
+run = ["slate-store/memory"]
+
+[[rule]]
+paths = ["crates/slate-store/benches/common/**"]
+run = ["slate-store/memory", "slate-store/redb"]
+
+[[rule]] # Memory backend: the store under every engine and database benchmark
+paths = ["crates/slate-store/src/memory/**"]
+run = ["slate-store/memory", "slate-engine/engine", "slate-db/find", "slate-db/write"]
+
+[[rule]] # Shared store traits and errors
+paths = ["crates/slate-store/src/*.rs"]
+run = [
+    "slate-store/memory",
+    "slate-store/redb",
+    "slate-engine/engine",
+    "slate-db/find",
+    "slate-db/write",
+]
+
+# ── slate-engine ────────────────────────────────────────────
+
+[[rule]]
+paths = ["crates/slate-engine/benches/**"]
+run = ["slate-engine/engine"]
+
+[[rule]]
+paths = ["crates/slate-engine/src/vector.rs"]
+run = ["slate-db/vector", "slate-db/write"]
+
+[[rule]] # Encoding, KV layer, index sync
+paths = ["crates/slate-engine/src/**"]
+run = [
+    "slate-engine/engine",
+    "slate-executor/nodes",
+    "slate-db/distinct",
+    "slate-db/find",
+    "slate-db/query",
+    "slate-db/write",
+]
+
+# ── Values, expressions and parsing ─────────────────────────
+
+[[rule]]
+paths = ["crates/slate-rawbson/benches/**"]
+run = ["slate-rawbson/scan"]
+
+[[rule]]
+paths = ["crates/slate-rawbson/src/**"]
+run = [
+    "slate-rawbson/scan",
+    "slate-engine/engine",
+    "slate-eval/apply",
+    "slate-executor/nodes",
+    "slate-db/find",
+    "slate-db/query",
+    "slate-db/write",
+]
+
+[[rule]] # UPDATE apply step
+paths = ["crates/slate-eval/src/apply/**", "crates/slate-eval/benches/**"]
+run = ["slate-eval/apply"]
+
+[[rule]] # Vector distance
+paths = ["crates/slate-eval/src/vector.rs", "crates/slate-eval/src/functions/vectordistance.rs"]
+run = ["slate-db/vector"]
+
+[[rule]] # Evaluator, and the types it is built on
+paths = [
+    "crates/slate-ast/src/**",
+    "crates/slate-eval/src/**",
+    "crates/slate-udf/src/**",
+    "crates/slate-value/src/**",
+]
+run = [
+    "slate-eval/apply",
+    "slate-executor/nodes",
+    "slate-sql/sql",
+    "slate-db/find",
+    "slate-db/query",
+]
+
+[[rule]]
+paths = ["crates/slate-sql/benches/**"]
+run = ["slate-sql/sql"]
+
+[[rule]] # SQL front end
+paths = ["crates/slate-sql/src/**"]
+run = ["slate-sql/sql", "slate-db/query"]
+
+[[rule]] # Mongo-style front end
+paths = ["crates/slate-query/src/**"]
+run = ["slate-db/find"]
+
+# ── Planning and execution ──────────────────────────────────
+
+[[rule]]
+paths = ["crates/slate-planner/src/**"]
+run = [
+    "slate-executor/nodes",
+    "slate-db/distinct",
+    "slate-db/find",
+    "slate-db/query",
+    "slate-db/vector",
+]
+
+[[rule]]
+paths = ["crates/slate-executor/benches/**", "crates/slate-executor/src/bench.rs"]
+run = ["slate-executor/nodes"]
+
+[[rule]]
+paths = ["crates/slate-executor/src/**"]
+run = [
+    "slate-executor/nodes",
+    "slate-db/distinct",
+    "slate-db/find",
+    "slate-db/query",
+    "slate-db/vector",
+    "slate-db/write",
+]
+
+[[rule]] # Write hooks
+paths = ["crates/slate-trigger/src/**", "crates/slate-validator/src/**"]
+run = ["slate-db/write"]
+
+# ── slate-db ────────────────────────────────────────────────
+
+[[rule]]
+paths = ["crates/slate-db/src/**", "crates/slate-db/benches/**"]
+run = [
+    "slate-db/distinct",
+    "slate-db/find",
+    "slate-db/query",
+    "slate-db/vector",
+    "slate-db/write",
+]

@@ -1,62 +1,80 @@
 ---
 name: bench
-description: Use when running, adding, or interpreting benchmarks in this repo. Covers the targeted before/after workflow, an affected-bench map by source area, noise thresholds, and the full-sweep release check.
+description: Use when running, adding, or interpreting benchmarks in this repo. Also use when opening a PR, to decide whether it needs the needs-bench label. Covers the label workflow, the affected-bench map, manual before/after runs, noise thresholds, and the full-sweep release check.
 ---
 
 # Benchmarks in slate
 
-We benchmark **targeted before/after** by default: capture the affected benches on `main`, make the change, capture them again, compare. Always running the full suite is too slow to be a habit, so it gets reserved for periodic full sweeps and releases.
+Benchmarks are **requested by label**, not run on every change. When opening a PR, check its files against the map and add `needs-bench` if anything matches (§2). Run benchmarks by hand only for urgent cases (§3).
+
+**Never benchmark while anything else is building or testing on the machine.** It ruins the numbers for both. Check first, and wait if this prints anything:
+
+```bash
+pgrep -ax 'cargo|rustc'
+```
 
 ## 1. What benches exist
 
-| Crate           | Bench harness | What it measures                            |
-|-----------------|---------------|---------------------------------------------|
-| `slate-db`      | `executor`    | Plan node execution / pipeline cost         |
-| `slate-db`      | `planner`     | Plan building cost                          |
-| `slate-db`      | `query`       | End-to-end query (parse → plan → execute)   |
-| `slate-db`      | `mutation`    | Insert/update/delete paths                  |
-| `slate-eval`    | `apply`       | UPDATE apply step (in-place byte edit vs rebuild) |
-| `slate-engine`  | `engine`      | KV layer: record encoding, index sync, scan |
-| `slate-store`   | `memory`      | Memory backend write/scan                   |
-| `slate-store`   | `rocks`       | RocksDB backend write/scan                  |
-| `slate-store`   | `redb`        | redb backend write/scan                     |
+| Crate            | Harness      | Features needed   | What it measures                                     |
+|------------------|--------------|-------------------|------------------------------------------------------|
+| `slate-db`       | `find`       | `bench-internals` | Mongo-style finds: scans, indexes, sorts, projection |
+| `slate-db`       | `query`      | `bench-internals` | SQL queries, compound indexes, UDFs                  |
+| `slate-db`       | `distinct`   | `bench-internals` | Distinct, indexed and not                            |
+| `slate-db`       | `vector`     | `bench-internals` | Vector kNN at each stored width                      |
+| `slate-db`       | `write`      | `bench-internals` | Bulk insert, validators, triggers                    |
+| `slate-executor` | `nodes`      | `bench-internals` | Each plan node in isolation                          |
+| `slate-eval`     | `apply`      | none              | UPDATE apply step                                    |
+| `slate-sql`      | `sql`        | none              | Lex, parse and execute one query                     |
+| `slate-rawbson`  | `scan`       | none              | Raw BSON field lookup                                |
+| `slate-engine`   | `engine`     | none              | KV layer: records, index sync, scans                 |
+| `slate-store`    | `memory`     | `memory` (default) | Memory backend                                      |
+| `slate-store`    | `redb`       | `redb`            | redb backend                                         |
+| `slate-store`    | `rocks`      | `rocksdb`         | RocksDB backend (slow to compile)                    |
+| `slate-store`    | `durability` | `rocksdb,redb`    | Commit cost per durability level (slow to compile)   |
 
 Run a single harness:
 
 ```bash
-cargo bench -p <crate> --bench <name>
+cargo bench -p <crate> --bench <name> [--features <features>]
 ```
 
-## 2. Affected-bench map
+Naming a harness without its features is an error, but a bare `cargo bench` **silently skips** every harness whose features are off. See §7 for the full command.
 
-Use this to pick which benches to run. **Widen when uncertain** — running an extra bench is cheaper than missing a regression.
+## 2. The map and the label
 
-| Code area touched                                          | Run benches                          |
-|------------------------------------------------------------|--------------------------------------|
-| `slate-db/src/planner/`                                    | `planner`, `query`                   |
-| `slate-db/src/executor/`                                   | `executor`, `query`                  |
-| `slate-db/src/mutation/`                                   | `mutation`                           |
-| `slate-eval/src/apply/`                                    | `apply`                              |
-| `slate-db/src/parser/`, `expression/`, `statement/`        | `query` (parse is in the hot path)   |
-| `slate-db/src/cursor.rs`, `collection.rs`, `database.rs`   | `executor`, `mutation`, `query`      |
-| `slate-engine/src/encoding/`                               | `engine`, `executor`, `mutation`, all `slate-store` |
-| `slate-engine/src/kv/`, `index_sync.rs`                    | `engine`, `mutation`, all `slate-store` |
-| `slate-store/src/<backend>.rs`                             | that backend's bench + `mutation`    |
-| `slate-trigger` / `slate-validator`, hook firing           | `mutation`, `write` (hooks fire on writes) |
-| Cross-cutting: error types, traits in `lib.rs`             | run the parent crate's full set      |
+`tools/bench/map.toml` maps changed files to harnesses; its header explains the matching rules. In short:
 
-If a change touches multiple rows, take the union.
+- Docs-only changes run nothing. So do tests, examples, CI files, and the CLI and binding sources, which no benchmark compiles.
+- Unrecognised code, `Cargo.lock`, any `Cargo.toml`, and toolchain changes run everything.
+- RocksDB harnesses run only for RocksDB changes or a full run.
 
-## 3. The before/after workflow
-
-Use criterion's `--save-baseline` so you don't have to keep the `main` checkout around.
+When opening a PR, list its files and look each one up:
 
 ```bash
-# On main (or a clean base), before the change
-git switch main
+git diff --no-renames --name-only origin/main...HEAD
+```
+
+If any file maps to a harness, add the label:
+
+```bash
+gh pr edit <number> --add-label needs-bench
+```
+
+Add it too if the map says nothing but you expect a performance effect. `bench-done` means the commit named in the results was benchmarked. If later commits match the map, swap the label back to `needs-bench`.
+
+## 3. Manual before/after, for urgent cases
+
+Use this when a result can't wait for the label, such as a suspected regression in a fix that must merge now. Pick harnesses from the map.
+
+Use criterion's `--save-baseline` to compare two commits. Both runs must share one target directory, because that's where criterion stores the baseline.
+
+```bash
+export CARGO_TARGET_DIR=$PWD/target
+
+# In a worktree at the merge base with main
 cargo bench -p <crate> --bench <name> -- --save-baseline before
 
-# Switch to your branch, make the change, then:
+# In the worktree with your change
 cargo bench -p <crate> --bench <name> -- --baseline before
 ```
 
@@ -117,7 +135,7 @@ The change% is "this run vs. whatever ran last under this exact benchmark ID" in
    harness = false
    ```
 
-3. Add a row to the "What benches exist" table above and, if it covers a new area, to the affected-bench map.
+3. Add a row to the "What benches exist" table above, and add the harness to the matching rules in `tools/bench/map.toml`.
 4. Run it once on `main` and save the baseline so future before/after runs have something to compare to.
 
 A new bench should measure one specific operation. If you find yourself wanting to add five `bench_*` functions to one file, split it — easier to interpret diffs and easier to skip irrelevant ones.
@@ -128,18 +146,20 @@ Run the full suite:
 
 - Before tagging a release.
 - After a large refactor that touched cross-cutting code (encoding, error types, trait signatures).
-- Any time the affected-bench map felt ambiguous and you want a sanity check.
+- Any time the map felt ambiguous and you want a sanity check.
 
 ```bash
-cargo bench
+cargo bench --workspace --bench '*' \
+  --features slate-db/bench-internals,slate-executor/bench-internals,slate-store/redb,slate-store/rocksdb
 ```
 
-This is slow (multiple minutes). Don't put it in a pre-commit hook.
+This is very slow, and it compiles RocksDB. Don't put it in a pre-commit hook.
 
 ## 8. Failure modes to avoid
 
-- Running `cargo bench` (everything) when only one harness is affected — wastes minutes per commit.
+- Benchmarking every commit by hand instead of labelling the PR.
+- Benchmarking while another build or test is running.
+- Assuming a bare `cargo bench` ran everything — it skips feature-gated harnesses without saying so.
 - Trusting a single sub-5% delta — re-run before believing it.
-- Forgetting to save the `main` baseline before switching branches, then having to checkout `main`, re-bench, and switch back.
 - Updating README numbers in a separate commit from the change that moved them.
 - Including bench numbers in commit bodies when they didn't materially move (noise).

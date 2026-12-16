@@ -12,6 +12,7 @@ These apply whenever you write Rust in this repo, not just at commit time.
 
 - Do not automatically commit or push — wait for explicit user approval.
 - Run `cargo fmt` and `cargo test` before proposing a commit.
+- When opening a PR, check its files against `tools/bench/map.toml` and add the `needs-bench` label if any match.
 
 ## Commands
 
@@ -19,8 +20,9 @@ These apply whenever you write Rust in this repo, not just at commit time.
 cargo build   # build everything
 cargo test    # run all tests except the RocksDB ones
 cargo fmt     # format
-cargo bench   # full bench suite (slow — usually run a single harness instead)
 ```
+
+See the **bench** skill for benchmark commands. A bare `cargo bench` skips most harnesses.
 
 ### Avoid building RocksDB
 
@@ -40,7 +42,7 @@ cargo test -p slate-db -p slate-store --features slate-db/rocksdb
 Workflow recipes live in `.claude/skills/`. Invoke by name when the matching activity comes up.
 
 - **commit** — pre-flight gates, forbidden-pattern audit, message style, staging, `Co-Authored-By` trailer. Use when the user asks to commit.
-- **bench** — affected-bench map by source area, before/after baseline workflow, noise thresholds, README sync. Use when running, adding, or interpreting benchmarks.
+- **bench** — `needs-bench` label workflow, affected-bench map, manual before/after runs, noise thresholds, README sync. Use when opening a PR, or when running, adding, or interpreting benchmarks.
 - **docs** — affected-doc map (architecture, roadmap, README), roadmap hygiene, "update in same commit" rule. Use at the end of a feature or refactor before committing.
 
 ## Docs layout

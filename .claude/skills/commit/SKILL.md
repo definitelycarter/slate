@@ -37,9 +37,9 @@ Test code (`#[cfg(test)]` blocks, `tests/` dirs, `*_test.rs`, `*_tests.rs`) is e
 
 ## 4. Performance check (when applicable)
 
-If the diff touches a perf-sensitive area (planner, executor, encoding, kv, storage backends, mutation paths, vm), follow the **bench skill** — it has the affected-bench map, the before/after workflow, and the noise threshold.
+Don't benchmark every commit. Performance is checked per PR: when opening one, follow the **bench skill** to check the map and add `needs-bench`. Run benchmarks before committing only in urgent cases, or when the change is itself about performance.
 
-Two rules that intersect with committing specifically:
+When you do have numbers:
 
 - **Material regressions (> ~10%) must be surfaced to the user before committing** — never commit through one silently.
 - **README numbers stay in sync.** If a bench result quoted in `README.md` moved materially, update it in this same commit (precedent: `52d64db`). When a number moved materially, include the before/after in the commit body (e.g. `scan 20k: 142ms → 98ms (-31%)`).
