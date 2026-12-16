@@ -11,8 +11,8 @@
 
 ## Problem
 
-Physical backup copies a backend's native files (RocksDB checkpoint, redb file
-copy) and can only be restored *by the same backend*. That leaves three needs
+Physical backup produces a backend's native files (RocksDB checkpoint, redb
+snapshot copy) and can only be restored *by the same backend*. That leaves three needs
 unmet:
 
 1. **Cross-backend migration** — move a database from redb to RocksDB (or to
