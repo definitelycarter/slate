@@ -132,13 +132,15 @@ The in-memory implementation (feature-gated behind `memory`) is designed for eph
 **Architecture** (inspired by SurrealDB's [echodb](https://github.com/surrealdb/echodb)):
 
 - **`imbl::OrdMap`** per column family — immutable B-tree with structural sharing. Snapshot clones are O(1), not O(n). Ordered keys give sorted iteration for `scan_prefix` and `delete_range`.
-- **`arc_swap::ArcSwap`** per column family — lock-free atomic pointer swap. Readers load the current pointer without blocking. Writers swap in a new pointer on commit.
+- **One `arc_swap::ArcSwap`** over the map of all column families — lock-free atomic pointer swap. Readers load the current pointer without blocking. A commit swaps in the new state once, for every column family it touched.
 - **`std::sync::Mutex`** write lock — serializes writers. Acquired at `begin(false)`, released on commit/rollback.
 
 **Concurrency model:**
 
-- Readers snapshot via `ArcSwap::load` (lock-free) and see a consistent point-in-time view.
-- Writers acquire the mutex, clone the OrdMap (cheap via structural sharing), mutate locally, and atomically swap on commit.
+- `begin` snapshots every column family at once via `ArcSwap::load` (lock-free), so a transaction sees one point in time no matter when it first touches a column family.
+- Writers acquire the mutex, mutate a cheap copy (structural sharing), and publish it with one swap on commit. A commit spanning several column families is seen whole or not at all.
+- Column families created or dropped inside a transaction take effect for others at commit, and not at all on rollback.
+- `create_cf`, `drop_cf` and `delete_range` on the store itself take the same write lock, so they wait for an open write transaction and can't overwrite its commit.
 - Multiple concurrent readers never block each other or writers.
 - A reader that started before a commit continues seeing old data (snapshot isolation).
 
