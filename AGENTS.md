@@ -28,10 +28,11 @@ Compiling the vendored RocksDB C++ is very slow, so it is off by default. Use th
 memory and redb stores for day-to-day work, and don't enable a `rocksdb` feature
 (or `--all-features`) unless the change touches RocksDB behavior or the user asks.
 
-CI always runs the RocksDB tests. To run them locally:
+CI always runs the RocksDB tests, in their own `rocksdb` job. To run the same
+tests locally:
 
 ```bash
-cargo test -p slate-db --features rocksdb
+cargo test -p slate-db -p slate-store --features slate-db/rocksdb
 ```
 
 ## Skills
