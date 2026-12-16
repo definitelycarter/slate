@@ -37,6 +37,25 @@ let store = MemoryStore::new();          // RedbStore::open(path)? to persist
 let db = DatabaseBuilder::new().open(store)?;
 ```
 
+### Choosing a store
+
+| Store | Persists | Concurrent write transactions | Commit can conflict |
+|---|---|---|---|
+| `MemoryStore` | no | one at a time; others wait at `begin` | no |
+| `RedbStore` | yes | one at a time; others wait at `begin` | no |
+| `RocksStore` | yes | many | yes, so you must retry |
+
+Readers never wait for writers on any of them.
+
+- **redb** suits most embedded apps: pure Rust, with nothing to retry. A long write
+  transaction holds up every other writer, so keep them short.
+- **RocksDB** suits many threads writing different documents. If two transactions
+  write the same data, the second to commit fails with `DbError::Conflict` and must
+  run again, which [`db.transact`](./architecture-database.md#concurrency-and-the-transaction-contract)
+  does for you. It does not catch two transactions that each *read* what the other
+  *changes*: see [write skew](./architecture-database.md#write-skew-on-rocksdb)
+  before relying on a rule that spans documents.
+
 ## Transactions
 
 Every operation runs inside a transaction. `begin(read_only)` returns one;
@@ -51,7 +70,8 @@ let txn = db.begin(true)?;    // true = read-only snapshot
 // … reads …
 ```
 
-A write transaction is exclusive; readers see a consistent snapshot.
+Readers see a consistent snapshot. Whether write transactions take turns or run
+concurrently depends on the [store](#choosing-a-store).
 
 ## Collections and the primary key
 

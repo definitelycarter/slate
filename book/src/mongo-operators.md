@@ -56,6 +56,10 @@ Multiple operators in one sub-document AND together (`price > 25 AND price < 400
 Comparisons are **type-bracketed** like SQL — a number bound only matches numbers,
 a string bound only strings. (Not available on explicit `.[]` array paths.)
 
+Numbers compare as `f64`, for equality too, so integers beyond 2^53 can match their
+neighbours. The same filters select what an update or delete changes: see
+[Large integers](./querying.md#large-integers).
+
 ### `$exists`
 
 ```slate-find

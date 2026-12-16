@@ -74,3 +74,88 @@ fn rocksdb_reads_observe_a_consistent_begin_snapshot() {
     let after = db.begin(true).unwrap();
     assert_eq!(read_n(&db, &after, "x"), 1);
 }
+
+/// Whether any document in `c` still has `n = 1`, other than `id` itself.
+fn another_is_set(
+    db: &Database<RocksStore>,
+    txn: &DatabaseTransaction<'_, RocksStore>,
+    id: &str,
+) -> bool {
+    ["x", "y"]
+        .into_iter()
+        .filter(|other| *other != id)
+        .any(|other| read_n(db, txn, other) == 1)
+}
+
+fn update(
+    db: &Database<RocksStore>,
+    txn: &DatabaseTransaction<'_, RocksStore>,
+    id: &str,
+    spec: bson::Document,
+) {
+    let result = db
+        .collection("c")
+        .find(doc! { "_id": id })
+        .update(spec)
+        .execute(txn)
+        .unwrap();
+    assert_eq!(result.affected, 1);
+}
+
+/// `x` and `y` both set, under the rule "at least one stays set", plus a `guard`.
+fn write_skew_db() -> (Database<RocksStore>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DatabaseBuilder::new()
+        .open(RocksStore::open(dir.path()).unwrap())
+        .unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("c").execute(&txn).unwrap();
+    db.collection("c")
+        .insert_many(vec![
+            doc! { "_id": "x", "n": 1i64 },
+            doc! { "_id": "y", "n": 1i64 },
+            doc! { "_id": "guard", "n": 0i64 },
+        ])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    (db, dir)
+}
+
+/// Documents a limit, not a goal: only writes are checked at commit, so two
+/// transactions that each read what the other changes both succeed, and together
+/// break a rule each of them checked.
+#[test]
+fn rocksdb_allows_write_skew() {
+    let (db, _dir) = write_skew_db();
+
+    let a = db.begin(false).unwrap();
+    let b = db.begin(false).unwrap();
+    assert!(another_is_set(&db, &a, "x"));
+    assert!(another_is_set(&db, &b, "y"));
+    update(&db, &a, "x", doc! { "$set": { "n": 0i64 } });
+    update(&db, &b, "y", doc! { "$set": { "n": 0i64 } });
+    a.commit().unwrap();
+    b.commit().unwrap();
+
+    let after = db.begin(true).unwrap();
+    assert_eq!(read_n(&db, &after, "x"), 0);
+    assert_eq!(read_n(&db, &after, "y"), 0);
+}
+
+/// The documented remedy: have both transactions change one shared document, which
+/// turns the read dependency into a write-write conflict.
+#[test]
+fn rocksdb_write_skew_is_caught_by_a_shared_write() {
+    let (db, _dir) = write_skew_db();
+
+    let a = db.begin(false).unwrap();
+    let b = db.begin(false).unwrap();
+    for (txn, id) in [(&a, "x"), (&b, "y")] {
+        assert!(another_is_set(&db, txn, id));
+        update(&db, txn, id, doc! { "$set": { "n": 0i64 } });
+        update(&db, txn, "guard", doc! { "$inc": { "n": 1i64 } });
+    }
+    a.commit().unwrap();
+    assert!(b.commit().unwrap_err().is_conflict());
+}

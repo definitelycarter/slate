@@ -122,6 +122,24 @@ slate evaluates all numbers — `Int32`, `Int64`, `Double`, and `Decimal128` (`$
 - **`SUM`/`AVG` return a double; `MIN`/`MAX` return the original `Decimal128`.**
 - **Comparison and sort use the `f64` value** — exact for realistic magnitudes, diverging only beyond ~15–17 significant digits.
 
+#### Large integers
+
+An `f64` holds every integer up to 2^53 (9,007,199,254,740,992) exactly. Beyond that, neighbouring integers round to the same `f64`, and slate treats them as equal:
+
+```rust
+// Two documents: n = 9007199254740992 (2^53) and n = 9007199254740993 (2^53 + 1).
+accounts.find(doc! { "n": 9007199254740993_i64 });                             // matches both
+accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     // deletes both
+```
+
+**This applies to updates and deletes as well as reads**, in `find` and SQL alike, with or without an index. It is deliberate: an index has to return the same rows as a full scan, so it uses the same `f64` comparison.
+
+- **Store large IDs as strings** (snowflake IDs, 64-bit hashes, external keys). Strings compare exactly.
+- The stored integer is never rounded; only comparisons are. The one exception is a [covered scan](#covered-scans), which answers from the index and returns the rounded value.
+- **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v`), which looks up the stored key directly. Ranges, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
+- That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types.
+- A [unique index](#unique-indexes) currently accepts two such neighbours as different values, even though a filter can't tell them apart.
+
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable, so a `WHERE` over them matches nothing. One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
 ### Iterating results
@@ -202,6 +220,8 @@ target isn't registered — to check at startup rather than at query time.
 
 Indexes are created per collection via `collection.indexes().create(field, IndexOptions::default())`. The order of indexed fields in the collection's handle determines **priority** — when multiple indexed fields appear in an AND group, the first one in the list wins.
 
+Indexes hold numbers as `f64`, so integers beyond 2^53 can match their neighbours, in updates and deletes too. Store large IDs as strings; see [Large integers](#large-integers).
+
 ```rust
 // indexes: ["user_id", "status"]
 // user_id is priority 1, status is priority 2
@@ -258,7 +278,7 @@ index on (user.id, status):
 
 The rule is **exact-path match**: a referenced path is served only if it string-equals an indexed component or the pk. Covering therefore fires for any combination of indexed columns and the pk — including a *subset* of a compound index's columns — and a dotted index (`meta.note`) reconstructs the nested shape (`{meta: {note}}`). It **bails to a normal fetch** the moment a query touches anything the entry can't reproduce — the whole row (`SELECT c`), an unindexed field, or a parent / sibling / extension of an indexed path (`c.meta`, `c.meta.tag`, `c.meta.note.x` against an index on `meta.note`). A reference *anywhere* the query reads — projection, residual `WHERE`, `ORDER BY`, — counts, so a sort or filter on a non-indexed field keeps the fetch.
 
-`EXPLAIN` surfaces the decision: a covered scan prints `covering` and has no `KeyLookup` line. Covering is a physical-plan choice, invisible to results — a covered query returns exactly what the same query returns without the index.
+`EXPLAIN` surfaces the decision: a covered scan prints `covering` and has no `KeyLookup` line. Covering is a physical-plan choice, invisible to results — a covered query returns exactly what the same query returns without the index. The one exception is an integer beyond 2^53, which a covered scan returns [rounded](#large-integers).
 
 
 ### Vector Search
