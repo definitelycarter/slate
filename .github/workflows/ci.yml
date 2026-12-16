@@ -1,7 +1,10 @@
 name: CI
 
+# Pushes only run on main: a branch with an open PR is covered by `pull_request`,
+# so running on its pushes too would repeat the whole suite.
 on:
   push:
+    branches: [main]
   pull_request:
 
 # Cancel superseded runs on the same ref (saves runner time on rapid pushes).
@@ -30,17 +33,42 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
 
+      # RocksDB stays off in this job: compiling the vendored C++ takes minutes,
+      # so everything that needs it lives in the parallel `rocksdb` job below.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features slate-db/rocksdb -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Runs the full unit + integration suite, including the hermetic Cosmos
-      # golden replay (crates/slate-db/tests/cosmos_golden.rs, which asserts on
-      # divergence). slate-db's RocksDB tests are opt-in to keep local builds
-      # fast, so `slate-db/rocksdb` is enabled here (and for Clippy) to keep
-      # them covered. That compiles the vendored RocksDB via bindgen, relying
-      # on the runner's preinstalled libclang.
+      # Runs the unit + integration suite, including the hermetic Cosmos golden
+      # replay (crates/slate-db/tests/cosmos_golden.rs, which asserts on
+      # divergence). slate-db's dev-dependencies enable slate-store's `redb`
+      # feature, so a workspace-wide run covers slate-store's redb tests too.
       - name: Test
-        run: cargo test --workspace --features slate-db/rocksdb
+        run: cargo test --workspace
+
+  # The RocksDB half of `check`, limited to the two crates with RocksDB code in
+  # their tests. `slate-db/rocksdb` also turns on slate-store's `rocksdb` feature,
+  # so this runs slate-store's tests/rocks_store.rs as well as slate-db's RocksDB
+  # cases, and `--all-targets` lints slate-store's RocksDB benches. Compiles the
+  # vendored RocksDB via bindgen, relying on the runner's preinstalled libclang.
+  rocksdb:
+    name: rocksdb clippy + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy -p slate-db -p slate-store --all-targets --features slate-db/rocksdb -- -D warnings
+
+      - name: Test
+        run: cargo test -p slate-db -p slate-store --features slate-db/rocksdb
 
   wasm:
     name: wasm32 build
