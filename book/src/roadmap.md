@@ -241,7 +241,7 @@ uninstrumented:
 ## Storage & Durability
 
 - **Hot Backup** — *done.* Online `Database::backup(path)` behind `BackupStore`
-  (RocksDB checkpoint, redb file copy; MemoryStore errors). Restore is offline.
+  (RocksDB checkpoint, redb snapshot copy; MemoryStore errors). Restore is offline.
   This is the *physical* same-backend snapshot; the *logical* dump/reload is
   Logical Export / Import below.
 - **[Logical Export / Import](./rfcs/logical-export-import.md)** — *done (BSON path).*

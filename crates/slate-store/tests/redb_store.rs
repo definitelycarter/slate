@@ -1,5 +1,7 @@
 #![cfg(feature = "redb")]
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use slate_store::{BackupStore, Durability, RedbStore, Store, Transaction};
 
 fn temp_store() -> (RedbStore, tempfile::TempDir) {
@@ -759,6 +761,213 @@ fn backup_and_restore() {
     let cf = txn.cf(CF).unwrap();
     assert_eq!(&*txn.get(&cf, b"name").unwrap().unwrap(), b"Alice");
     assert_eq!(&*txn.get(&cf, b"score").unwrap().unwrap(), b"100");
+}
+
+/// The generation every key of a `write_generation` commit carries, or a panic
+/// if the keys disagree (a torn backup) or any are missing.
+fn assert_one_generation(store: &RedbStore, keys: u32) -> Vec<u8> {
+    let txn = store.begin(true).unwrap();
+    let mut generation: Option<Vec<u8>> = None;
+    for name in [CF, "other"] {
+        let cf = txn.cf(name).unwrap();
+        let rows: Vec<_> = txn
+            .scan_prefix(&cf, b"")
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), keys as usize, "{name} lost rows");
+        for (_, value) in rows {
+            let expected = generation.get_or_insert_with(|| value.clone());
+            assert_eq!(expected, &value, "{name} mixes two commits");
+        }
+    }
+    generation.unwrap()
+}
+
+/// Rewrite every key in both column families to `generation`, in one commit.
+fn write_generation(store: &RedbStore, keys: u32, generation: u64) {
+    let txn = store.begin(false).unwrap();
+    for name in [CF, "other"] {
+        let cf = txn.cf(name).unwrap();
+        for key in 0..keys {
+            txn.put(
+                &cf,
+                &key.to_be_bytes(),
+                &generation.to_be_bytes().repeat(16),
+            )
+            .unwrap();
+        }
+    }
+    txn.commit().unwrap();
+}
+
+/// `backup` is documented as safe on a live database: with another thread
+/// committing throughout, every backup must open and hold exactly one commit.
+#[test]
+fn backup_is_consistent_while_a_writer_commits() {
+    const KEYS: u32 = 3;
+    const BACKUPS: usize = 16;
+
+    let (store, _dir) = temp_store();
+    store.create_cf("other").unwrap();
+    write_generation(&store, KEYS, 0);
+
+    // Grow the file, then free the pages. A byte-for-byte copy of a file this size
+    // overlaps several commits, which is what tears it, while there is little live
+    // data to slow the test down. Shrinking this stops the test catching that.
+    store.create_cf("bulk").unwrap();
+    let txn = store.begin(false).unwrap();
+    let cf = txn.cf("bulk").unwrap();
+    for key in 0..8000u32 {
+        txn.put(&cf, &key.to_be_bytes(), &[7; 4096]).unwrap();
+    }
+    txn.commit().unwrap();
+    store.drop_cf("bulk").unwrap();
+
+    let backup_dir = tempfile::tempdir().unwrap();
+    let path = |i: usize| backup_dir.path().join(format!("backup-{i}.redb"));
+    let stop = AtomicBool::new(false);
+    let commits = AtomicU64::new(0);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                let generation = commits.load(Ordering::Relaxed) + 1;
+                write_generation(&store, KEYS, generation);
+                commits.store(generation, Ordering::Relaxed);
+            }
+        });
+        // Collected rather than unwrapped, so a failure can't leave the writer
+        // running and hang the scope.
+        let results: Vec<_> = (0..BACKUPS).map(|i| store.backup(&path(i))).collect();
+        stop.store(true, Ordering::Relaxed);
+        for result in results {
+            result.unwrap();
+        }
+    });
+
+    let mut unopenable = 0;
+    let mut generations = std::collections::HashSet::new();
+    for i in 0..BACKUPS {
+        match RedbStore::open(&path(i)) {
+            Ok(backup) => {
+                generations.insert(assert_one_generation(&backup, KEYS));
+            }
+            Err(e) => {
+                eprintln!("backup {i}: {e}");
+                unopenable += 1;
+            }
+        }
+    }
+    assert_eq!(
+        unopenable, 0,
+        "{unopenable} of {BACKUPS} backups won't open"
+    );
+    assert!(
+        generations.len() > 1,
+        "the writer never ran between backups"
+    );
+}
+
+/// Everything in `dir`, to prove a failed backup left nothing behind.
+fn file_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// A backup that fails partway (here, on a table slate can't read) must not
+/// leave a file that could pass for a backup, nor damage an earlier good one.
+#[test]
+fn failed_backup_leaves_no_file_and_keeps_the_previous_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live.redb");
+    {
+        let store = RedbStore::open(&live).unwrap();
+        store.create_cf(CF).unwrap();
+        let txn = store.begin(false).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        txn.put(&cf, b"k", b"v").unwrap();
+        txn.commit().unwrap();
+    }
+
+    let backups = tempfile::tempdir().unwrap();
+    let previous = backups.path().join("previous.redb");
+    RedbStore::open(&live).unwrap().backup(&previous).unwrap();
+    assert_eq!(file_names(backups.path()), ["previous.redb"]);
+
+    // Sorts after `test`, so the copy has already written a table when it fails.
+    {
+        let raw = redb::Database::create(&live).unwrap();
+        let txn = raw.begin_write().unwrap();
+        txn.open_table(redb::TableDefinition::<&str, u64>::new("zzz"))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let store = RedbStore::open(&live).unwrap();
+    store
+        .backup(&backups.path().join("new.redb"))
+        .expect_err("a foreign table can't be copied");
+    store
+        .backup(&previous)
+        .expect_err("a foreign table can't be copied");
+
+    assert_eq!(file_names(backups.path()), ["previous.redb"]);
+    let restored = RedbStore::open(&previous).unwrap();
+    let txn = restored.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(txn.get(&cf, b"k").unwrap().unwrap(), b"v");
+}
+
+#[test]
+fn backup_replaces_an_existing_backup() {
+    let (store, dir) = temp_store();
+    let dest = dir.path().join("backup.redb");
+    for value in [b"old", b"new"] {
+        let txn = store.begin(false).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        txn.put(&cf, b"k", value).unwrap();
+        txn.commit().unwrap();
+        store.backup(&dest).unwrap();
+    }
+    let restored = RedbStore::open(&dest).unwrap();
+    let txn = restored.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(txn.get(&cf, b"k").unwrap().unwrap(), b"new");
+}
+
+#[test]
+fn backup_onto_the_live_file_is_refused() {
+    let (store, dir) = temp_store();
+    let live = dir.path().join("test.redb");
+    store
+        .backup(&live)
+        .expect_err("must not replace the live file");
+    assert_eq!(file_names(dir.path()), ["test.redb"]);
+    drop(store);
+    RedbStore::open(&live)
+        .unwrap()
+        .begin(true)
+        .unwrap()
+        .cf(CF)
+        .unwrap();
+}
+
+/// The backup holds the same data, so it must not be readable by more users.
+#[cfg(unix)]
+#[test]
+fn backup_keeps_the_database_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (store, dir) = temp_store();
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
+    let live = dir.path().join("test.redb");
+    std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let dest = dir.path().join("backup.redb");
+    store.backup(&dest).unwrap();
+    assert_eq!(mode(&dest), mode(&live));
 }
 
 // ── Durability ───────────────────────────────────────────────

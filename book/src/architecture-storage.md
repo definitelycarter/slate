@@ -71,8 +71,13 @@ when `S: BackupStore`.
 
 - **RocksDB** — `rocksdb::Checkpoint::create_checkpoint()`. Hardlinks SST files for
   a near-instant, consistent snapshot while the DB is live.
-- **redb** — `std::fs::copy`. redb's CoW B-tree design keeps the file in a
-  consistent state at all times.
+- **redb** — copies every table through one read transaction into a new redb file,
+  so the backup is the last commit before it began, and writers carry on meanwhile.
+  (Copying the live file's bytes is not safe: a commit rewrites pages and the header
+  underneath the copy.) The copy is built in a `.partial` file beside the
+  destination and renamed into place once complete and synced, so a failed backup
+  leaves the destination as it was. It takes longer than a file copy, and the live
+  file can grow during it, because the snapshot's pages can't be reused until it ends.
 - **MemoryStore** — returns `StoreError::Storage` (nothing on disk to back up).
 
 Restore is offline: open the backup directory (RocksDB) or file (redb) as a new store.
@@ -227,7 +232,7 @@ file is protected exactly as well as the platform's encryption protects it:
 
 Because protection lives **below** the key/value layer, it covers *everything* on
 disk uniformly — record values, the index keyspace, the `_id`s embedded in record
-keys, the WAL, and the redb backup file copy alike.
+keys, the WAL, and the redb backup file alike.
 
 **Why below the keyspace, and why not value-only encryption.** Slate is an *indexed*
 store, and that rules out the obvious application-level approach. Index entries are

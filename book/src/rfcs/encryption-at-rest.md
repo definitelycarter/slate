@@ -54,9 +54,9 @@ interception layer and no crypto dependency in the tree.
 
 - **redb (pure-Rust default)** — `RedbStore::open` (`crates/slate-store/src/redb_store/store.rs:17-23`)
   is `Database::create(path)` with no options; redb memory-maps the file with no
-  pluggable cipher. **No native encryption exists.** Its `backup` (`redb_store/store.rs:109-114`)
-  is a raw `std::fs::copy` of the file — so whatever protects the live file must
-  also protect the copy.
+  pluggable cipher. **No native encryption exists.** Its `backup`
+  (`RedbStore::backup`) writes a second, plaintext redb file — so whatever protects
+  the live file must also protect the copy.
 - **RocksDB** — `RocksStore::open` (`crates/slate-store/src/rocks/store.rs:18-33`)
   sets only `create_if_missing` / `create_missing_column_families` on
   `rocksdb::Options`. RocksDB's C++ encryption `Env` exists, but the `rust-rocksdb`
@@ -142,9 +142,9 @@ differ, and it is per-embedding:
 If alternative 2 is ever pursued, the open surface needs a key seam — a
 `with_encryption(KeyProvider)` on the builder or an `open_encrypted(path, key)`
 constructor threaded through the bindings (today `SlateDatabase::open` takes only a
-path). Key **rotation** and the redb **raw-copy backup** (`redb_store/store.rs:109-114`,
-which inherits the file's protection — fine for OS/page-level, fatal for
-value-level) must be in that design.
+path). Key **rotation** and the redb **backup** (`RedbStore::backup`, which
+copies keys and values as the store returns them, so a page-level cipher must be
+applied to the new file too) must be in that design.
 
 ## Recommendation
 
