@@ -174,9 +174,11 @@ attempts out injects a sleep/backoff via `RetryPolicy::with_backoff` and
 budget is exhausted.
 
 **`delete_range` is the one non-transactional operation.** `Store::delete_range`
-prunes a key range *outside* any transaction: in-flight transaction iterators
-(holding a snapshot) won't see the deletes, and — because it takes no part in
-conflict detection — a transaction can re-insert keys it just wiped. It exists
+prunes a key range *outside* any transaction: in-flight read transactions
+(holding a snapshot) won't see the deletes. On memory and redb it takes its turn
+as a writer, so it waits for an open write transaction to finish; calling it on
+the thread that holds one deadlocks. On RocksDB it doesn't wait and takes no part
+in conflict detection, so a transaction can re-insert keys it just wiped. It exists
 because a coarse range prune is far cheaper than a transactional one; use it for
 user-scoped pruning (e.g. clearing one user's cache), not for global cleanup
 while transactions are in flight.

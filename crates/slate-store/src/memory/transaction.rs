@@ -1,14 +1,15 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Arc, MutexGuard};
 
 use imbl::ordmap::RangedIter;
 
 use crate::error::StoreError;
-use crate::store::{Store, Transaction, increment_prefix};
+use crate::store::{Transaction, increment_prefix};
 
-use super::store::{ColumnFamily, MemoryStore, range_to_ord_bounds};
+use super::store::{
+    ColumnFamilies, ColumnFamily, MemoryStore, cf_mut, cf_not_found, ensure_cf, range_to_ord_bounds,
+};
 
 // ── Lazy prefix iterator ─────────────────────────────────────
 
@@ -140,86 +141,48 @@ pub struct MemoryCf {
     pub(crate) name: String,
 }
 
-/// Lazily-loaded snapshot of column families.
-struct Snapshot {
-    data: HashMap<String, Arc<ColumnFamily>>,
-}
-
-impl Snapshot {
-    fn new() -> Self {
-        Self {
-            data: HashMap::new(),
-        }
-    }
-
-    /// Ensure a CF is loaded into the snapshot.
-    fn ensure(&mut self, store: &MemoryStore, cf: &str) -> Result<(), StoreError> {
-        if !self.data.contains_key(cf) {
-            match store.snapshot_cf(cf) {
-                Some(data) => {
-                    self.data.insert(cf.to_string(), data);
-                }
-                None => {
-                    return Err(StoreError::Storage(format!(
-                        "column family not found: {cf}"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn get_cf(&self, cf: &str) -> Result<&Arc<ColumnFamily>, StoreError> {
-        self.data
-            .get(cf)
-            .ok_or_else(|| StoreError::Storage(format!("column family not found: {cf}")))
-    }
-
-    fn get_cf_mut(&mut self, cf: &str) -> Result<&mut ColumnFamily, StoreError> {
-        let arc = self
-            .data
-            .get_mut(cf)
-            .ok_or_else(|| StoreError::Storage(format!("column family not found: {cf}")))?;
-        Ok(Arc::make_mut(arc))
-    }
-}
-
 pub struct MemoryTransaction<'a> {
-    snapshot: RefCell<Option<Snapshot>>,
-    /// CFs that have been written to.
-    dirty: RefCell<HashSet<String>>,
+    /// Every column family as of `begin`, plus this transaction's own writes.
+    state: RefCell<ColumnFamilies>,
     store: &'a MemoryStore,
-    read_only: bool,
-    /// Write lock held for the duration of a write transaction.
-    _write_guard: Option<MutexGuard<'a, ()>>,
+    /// The write lock, held from before the snapshot until after the commit;
+    /// `None` for a read-only transaction. Holding it throughout is what lets
+    /// `commit` publish `state` whole, with nothing to merge or check.
+    write_guard: Option<MutexGuard<'a, ()>>,
 }
 
 impl<'a> MemoryTransaction<'a> {
     pub(crate) fn new_read_only(store: &'a MemoryStore) -> Self {
         Self {
-            snapshot: RefCell::new(Some(Snapshot::new())),
-            dirty: RefCell::new(HashSet::new()),
+            state: RefCell::new(store.snapshot()),
             store,
-            read_only: true,
-            _write_guard: None,
+            write_guard: None,
         }
     }
 
     pub(crate) fn new_writable(store: &'a MemoryStore, guard: MutexGuard<'a, ()>) -> Self {
         Self {
-            snapshot: RefCell::new(Some(Snapshot::new())),
-            dirty: RefCell::new(HashSet::new()),
+            state: RefCell::new(store.snapshot()),
             store,
-            read_only: false,
-            _write_guard: Some(guard),
+            write_guard: Some(guard),
         }
     }
 
     fn check_writable(&self) -> Result<(), StoreError> {
-        if self.read_only {
+        if self.write_guard.is_none() {
             return Err(StoreError::ReadOnly);
         }
         Ok(())
+    }
+
+    /// Run `read` on a column family, as this transaction sees it.
+    fn with_cf<T>(
+        &self,
+        name: &str,
+        read: impl FnOnce(&Arc<ColumnFamily>) -> T,
+    ) -> Result<T, StoreError> {
+        let state = self.state.borrow();
+        state.get(name).map(read).ok_or_else(|| cf_not_found(name))
     }
 }
 
@@ -227,26 +190,19 @@ impl<'a> Transaction for MemoryTransaction<'a> {
     type Cf = MemoryCf;
 
     fn cf(&self, name: &str) -> Result<Self::Cf, StoreError> {
-        let mut snap = self.snapshot.borrow_mut();
-        let snap = snap.as_mut().ok_or(StoreError::TransactionConsumed)?;
-        snap.ensure(self.store, name)?;
-        Ok(MemoryCf {
+        self.with_cf(name, |_| MemoryCf {
             name: name.to_string(),
         })
     }
 
     fn get(&self, cf: &Self::Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        let snap = self.snapshot.borrow();
-        let snap = snap.as_ref().ok_or(StoreError::TransactionConsumed)?;
-        let data = snap.get_cf(&cf.name)?;
-        Ok(data.get(key).cloned())
+        self.with_cf(&cf.name, |data| data.get(key).cloned())
     }
 
     fn multi_get(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        let snap = self.snapshot.borrow();
-        let snap = snap.as_ref().ok_or(StoreError::TransactionConsumed)?;
-        let data = snap.get_cf(&cf.name)?;
-        Ok(keys.iter().map(|k| data.get(*k).cloned()).collect())
+        self.with_cf(&cf.name, |data| {
+            keys.iter().map(|k| data.get(*k).cloned()).collect()
+        })
     }
 
     fn scan_prefix<'b>(
@@ -255,9 +211,7 @@ impl<'a> Transaction for MemoryTransaction<'a> {
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'b>, StoreError>
     {
-        let snap = self.snapshot.borrow();
-        let snap_ref = snap.as_ref().ok_or(StoreError::TransactionConsumed)?;
-        let data = Arc::clone(snap_ref.get_cf(&cf.name)?);
+        let data = self.with_cf(&cf.name, Arc::clone)?;
         Ok(Box::new(PrefixIter::forward(data, prefix.to_vec())))
     }
 
@@ -267,9 +221,7 @@ impl<'a> Transaction for MemoryTransaction<'a> {
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'b>, StoreError>
     {
-        let snap = self.snapshot.borrow();
-        let snap_ref = snap.as_ref().ok_or(StoreError::TransactionConsumed)?;
-        let data = Arc::clone(snap_ref.get_cf(&cf.name)?);
+        let data = self.with_cf(&cf.name, Arc::clone)?;
         Ok(Box::new(PrefixIter::reverse(data, prefix.to_vec())))
     }
 
@@ -280,29 +232,23 @@ impl<'a> Transaction for MemoryTransaction<'a> {
         reverse: bool,
     ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'b>, StoreError>
     {
-        let snap = self.snapshot.borrow();
-        let snap_ref = snap.as_ref().ok_or(StoreError::TransactionConsumed)?;
-        let data = Arc::clone(snap_ref.get_cf(&cf.name)?);
+        let data = self.with_cf(&cf.name, Arc::clone)?;
         let bounds = range_to_ord_bounds(&range);
         Ok(Box::new(RangeIter::new(data, bounds, reverse)))
     }
 
     fn put(&self, cf: &Self::Cf, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         self.check_writable()?;
-        self.dirty.borrow_mut().insert(cf.name.clone());
-        let mut snap = self.snapshot.borrow_mut();
-        let snap = snap.as_mut().ok_or(StoreError::TransactionConsumed)?;
-        let data = snap.get_cf_mut(&cf.name)?;
+        let mut state = self.state.borrow_mut();
+        let data = cf_mut(&mut state, &cf.name)?;
         data.insert(key.to_vec(), value.to_vec());
         Ok(())
     }
 
     fn put_batch(&self, cf: &Self::Cf, entries: &[(&[u8], &[u8])]) -> Result<(), StoreError> {
         self.check_writable()?;
-        self.dirty.borrow_mut().insert(cf.name.clone());
-        let mut snap = self.snapshot.borrow_mut();
-        let snap = snap.as_mut().ok_or(StoreError::TransactionConsumed)?;
-        let data = snap.get_cf_mut(&cf.name)?;
+        let mut state = self.state.borrow_mut();
+        let data = cf_mut(&mut state, &cf.name)?;
         for (key, value) in entries {
             data.insert(key.to_vec(), value.to_vec());
         }
@@ -311,20 +257,16 @@ impl<'a> Transaction for MemoryTransaction<'a> {
 
     fn delete(&self, cf: &Self::Cf, key: &[u8]) -> Result<(), StoreError> {
         self.check_writable()?;
-        self.dirty.borrow_mut().insert(cf.name.clone());
-        let mut snap = self.snapshot.borrow_mut();
-        let snap = snap.as_mut().ok_or(StoreError::TransactionConsumed)?;
-        let data = snap.get_cf_mut(&cf.name)?;
+        let mut state = self.state.borrow_mut();
+        let data = cf_mut(&mut state, &cf.name)?;
         data.remove(key);
         Ok(())
     }
 
     fn delete_batch(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<(), StoreError> {
         self.check_writable()?;
-        self.dirty.borrow_mut().insert(cf.name.clone());
-        let mut snap = self.snapshot.borrow_mut();
-        let snap = snap.as_mut().ok_or(StoreError::TransactionConsumed)?;
-        let data = snap.get_cf_mut(&cf.name)?;
+        let mut state = self.state.borrow_mut();
+        let data = cf_mut(&mut state, &cf.name)?;
         for key in keys {
             data.remove(*key);
         }
@@ -333,59 +275,25 @@ impl<'a> Transaction for MemoryTransaction<'a> {
 
     fn create_cf(&self, name: &str) -> Result<(), StoreError> {
         self.check_writable()?;
-        // Create the CF in the backing store if absent (idempotent); existing
-        // data is preserved.
-        self.store.create_cf(name)?;
-        let mut snap_ref = self.snapshot.borrow_mut();
-        let snap = snap_ref.as_mut().ok_or(StoreError::TransactionConsumed)?;
-        // Load the CF's committed data into the snapshot. Inserting a blank CF
-        // here would shadow a sibling collection sharing this column family and
-        // overwrite it on commit (column families are keyed only by name-prefix,
-        // so multiple collections coexist in one CF).
-        snap.ensure(self.store, name)?;
-        self.dirty.borrow_mut().insert(name.to_string());
+        // Idempotent: collections share column families, so an existing one keeps
+        // its data.
+        ensure_cf(&mut self.state.borrow_mut(), name);
         Ok(())
     }
 
     fn drop_cf(&self, name: &str) -> Result<(), StoreError> {
         self.check_writable()?;
-        self.store.drop_cf(name)?;
-        let mut snap_ref = self.snapshot.borrow_mut();
-        let snap = snap_ref.as_mut().ok_or(StoreError::TransactionConsumed)?;
-        snap.data.remove(name);
-        self.dirty.borrow_mut().remove(name);
+        self.state.borrow_mut().remove(name);
         Ok(())
     }
 
     fn commit(self) -> Result<(), StoreError> {
-        let snapshot = self
-            .snapshot
-            .into_inner()
-            .ok_or(StoreError::TransactionConsumed)?;
-
-        if self.read_only {
-            return Err(StoreError::ReadOnly);
-        }
-
-        let dirty_set = self.dirty.into_inner();
-        let dirty: HashMap<String, Arc<ColumnFamily>> = snapshot
-            .data
-            .into_iter()
-            .filter(|(name, _)| dirty_set.contains(name))
-            .collect();
-
-        if dirty.is_empty() {
-            return Ok(());
-        }
-
-        self.store.commit(dirty);
+        let guard = self.write_guard.ok_or(StoreError::ReadOnly)?;
+        self.store.publish(self.state.into_inner(), &guard);
         Ok(())
     }
 
     fn rollback(self) -> Result<(), StoreError> {
-        if self.snapshot.into_inner().is_none() {
-            return Err(StoreError::TransactionConsumed);
-        }
         Ok(())
     }
 }

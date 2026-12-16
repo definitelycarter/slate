@@ -82,8 +82,12 @@ pub trait Store {
     /// Deletes all keys in the given range within a column family.
     ///
     /// This operates outside of transactions — concurrent transaction iterators
-    /// won't see the deletes (they hold a snapshot), but they also won't conflict
-    /// on commit, meaning a transaction could re-insert keys that were just wiped.
+    /// won't see the deletes (they hold a snapshot).
+    ///
+    /// The single-writer backends (memory, redb) wait for an open write
+    /// transaction first, so calling this on the thread that holds one deadlocks.
+    /// RocksDB neither waits nor conflicts on commit, meaning a transaction could
+    /// re-insert keys that were just wiped.
     ///
     /// Best used for user-level pruning (e.g. clearing a single user's cache),
     /// not global operations while transactions are in flight.
