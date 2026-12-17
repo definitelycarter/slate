@@ -51,6 +51,8 @@ rand = { version = "0.8", features = ["small_rng"], optional = true }
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
 rand = "0.8"
+# Builds a `slate_eval::TypeMismatch` to test its mapping to `DbError`.
+slate-eval = { path = "../slate-eval" }
 # `memory` for the bulk of the suite; `redb` for the tests that need a persistent
 # backend to survive a reopen. RocksDB is deliberately NOT here: dev-dependency
 # features can't be turned off, so it lives behind this crate's `rocksdb` feature.

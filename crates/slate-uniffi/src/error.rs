@@ -37,6 +37,13 @@ pub enum SlateError {
     LimitExceeded {
         message: String,
     },
+    /// An update operator met a stored value of the wrong type (`$inc` on a
+    /// string, `$push` onto a non-array, a dotted path through a non-document).
+    /// The failing document was left unchanged. The message names the
+    /// operator, the path, and the type found.
+    TypeMismatch {
+        message: String,
+    },
 }
 
 impl fmt::Display for SlateError {
@@ -52,6 +59,7 @@ impl fmt::Display for SlateError {
             SlateError::LimitExceeded { message } => {
                 write!(f, "resource limit exceeded: {message}")
             }
+            SlateError::TypeMismatch { message } => write!(f, "{message}"),
         }
     }
 }
@@ -90,6 +98,29 @@ impl From<DbError> for SlateError {
                 message: "the query exceeded its time deadline".to_string(),
             },
             DbError::LimitExceeded(msg) => SlateError::LimitExceeded { message: msg },
+            err @ DbError::TypeMismatch { .. } => SlateError::TypeMismatch {
+                message: err.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_mismatch_keeps_its_own_variant_and_message() {
+        let err = DbError::TypeMismatch {
+            operator: "$inc".to_string(),
+            path: "n".to_string(),
+            field: "n".to_string(),
+            found: "string".to_string(),
+        };
+        let want = err.to_string();
+        match SlateError::from(err) {
+            SlateError::TypeMismatch { message } => assert_eq!(message, want),
+            other => panic!("expected TypeMismatch, got {other:?}"),
         }
     }
 }

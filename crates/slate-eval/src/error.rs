@@ -23,3 +23,90 @@ impl std::error::Error for EvalError {}
 
 /// Crate-wide result alias.
 pub type Result<T> = std::result::Result<T, EvalError>;
+
+/// An update operator found a stored value of a type it can't work on: `$inc` on
+/// a non-number, `$push`/`$lpush`/`$pop` on a non-array, or a dotted path that
+/// runs through something other than a document. The document is left as it
+/// was (the error is raised before anything is written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeMismatch {
+    /// The update operator that failed.
+    pub operator: slate_ast::UpdateOp,
+    /// The update's target path, dotted (`"a.b"`).
+    pub path: String,
+    /// The field holding the value of the wrong type: `path` itself when the
+    /// operator rejects the stored value, or a prefix of it when the path runs
+    /// through a non-document.
+    pub field: String,
+    /// The BSON type found at `field`, by its Mongo `$type` name (`"string"`).
+    pub found: &'static str,
+}
+
+impl fmt::Display for TypeMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} on '{}': '{}' holds type {}",
+            self.operator.name(),
+            self.path,
+            self.field,
+            self.found
+        )
+    }
+}
+
+impl std::error::Error for TypeMismatch {}
+
+/// An error from applying an `UPDATE`'s assignments to a document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApplyError {
+    /// Evaluating an assignment's right-hand side failed.
+    Eval(EvalError),
+    /// An operator met a stored value of the wrong type.
+    TypeMismatch(TypeMismatch),
+}
+
+impl fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ApplyError::Eval(e) => e.fmt(f),
+            ApplyError::TypeMismatch(e) => write!(f, "type mismatch: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ApplyError {}
+
+impl From<EvalError> for ApplyError {
+    fn from(e: EvalError) -> Self {
+        ApplyError::Eval(e)
+    }
+}
+
+/// The Mongo `$type` name of a BSON element type, for [`TypeMismatch::found`].
+pub fn bson_type_name(t: bson::spec::ElementType) -> &'static str {
+    use bson::spec::ElementType as T;
+    match t {
+        T::Double => "double",
+        T::String => "string",
+        T::EmbeddedDocument => "object",
+        T::Array => "array",
+        T::Binary => "binData",
+        T::Undefined => "undefined",
+        T::ObjectId => "objectId",
+        T::Boolean => "bool",
+        T::DateTime => "date",
+        T::Null => "null",
+        T::RegularExpression => "regex",
+        T::DbPointer => "dbPointer",
+        T::JavaScriptCode => "javascript",
+        T::Symbol => "symbol",
+        T::JavaScriptCodeWithScope => "javascriptWithScope",
+        T::Int32 => "int",
+        T::Timestamp => "timestamp",
+        T::Int64 => "long",
+        T::Decimal128 => "decimal",
+        T::MaxKey => "maxKey",
+        T::MinKey => "minKey",
+    }
+}

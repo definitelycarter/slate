@@ -14,9 +14,12 @@
 //! - **scalar / undefined results** — `$set` to a scalar, `$inc`, `$rename`'s
 //!   set-from-field, and `$unset` (an undefined result removes the field),
 //!   including a value that grows/shrinks/retypes the slot, and creating a
-//!   missing field;
+//!   missing field. An undefined result from `$inc`/`$lpush` over a present
+//!   field is a type mismatch error, and from `$rename`'s set over a missing
+//!   source is a no-op;
 //! - **`$push` / `$pop` over the field's own array** — appended/dropped at the
-//!   array tail without re-encoding the array.
+//!   array tail without re-encoding the array (a non-array field is a type
+//!   mismatch error).
 //!
 //! The byte technique mirrors the (now-removed) `slate-mutation` raw engine:
 //! overwrite in place when the new value keeps the same BSON type and width,
@@ -27,10 +30,11 @@
 use bson::raw::{RawBsonRef, RawDocument, RawDocumentBuf};
 use bson::spec::ElementType;
 use bson::{Bson, Document};
-use slate_ast::{Assignment, Expression};
+use slate_ast::{Assignment, Expression, UpdateOp};
 use slate_rawbson::{RawField, RawFieldLoc, skip_bson_value};
 
-use crate::error::{EvalError, Result};
+use super::{ApplyResult, checks_stored_type, mismatch};
+use crate::error::{ApplyError, EvalError, bson_type_name};
 use crate::raweval::{self, RawValue, RowEnv};
 
 /// The outcome of attempting the in-place fast path.
@@ -50,7 +54,7 @@ pub(crate) fn try_apply(
     alias: &str,
     assignments: &[Assignment],
     params: &Document,
-) -> Result<Outcome> {
+) -> ApplyResult<Outcome> {
     // The fast path evaluates the RHS through `raweval` with no params binding.
     // If the caller supplied query parameters, defer to the rebuild (which
     // threads them through the owned evaluator). UPDATE never passes params.
@@ -83,15 +87,27 @@ pub(crate) fn try_apply(
         match recognize_array_op(&a.value, alias, field) {
             // Tier 2: append/drop at the array tail.
             Some(ArrayOp::Push(value_expr)) => {
-                if !apply_push(&mut bytes, &env, field, value_expr)? {
+                if !apply_push(&mut bytes, &env, a, value_expr)? {
                     return Ok(Outcome::Fallback);
                 }
             }
-            Some(ArrayOp::Pop) => apply_pop(&mut bytes, field),
+            Some(ArrayOp::Pop) => apply_pop(&mut bytes, a)?,
             // Tier 1: a scalar (or undefined) result edits/removes the slot.
             None => {
                 let val = raweval::eval(&a.value, &env)?;
                 if val.is_undefined() {
+                    // `$rename` from a missing field leaves the target alone.
+                    if a.op == UpdateOp::RenameTarget {
+                        continue;
+                    }
+                    // `$inc` (or `$lpush`) yields undefined only for a stored
+                    // value of the wrong type. No duplicate targets, so the
+                    // working bytes still hold the original value here.
+                    if checks_stored_type(a.op)
+                        && let Some(loc) = locate(&bytes, field)
+                    {
+                        return Err(mismatch(a, 0, bson_type_name(loc.element_type())));
+                    }
                     remove_field(&mut bytes, field);
                 } else if let Some((etype, value)) = encode_scalar(&val) {
                     set_field(&mut bytes, field, etype, &value);
@@ -114,8 +130,8 @@ pub(crate) fn try_apply(
     Ok(Outcome::Done(Some(buf)))
 }
 
-fn bson_err(message: String) -> EvalError {
-    EvalError { message }
+fn bson_err(message: String) -> ApplyError {
+    ApplyError::Eval(EvalError { message })
 }
 
 // ── Recognizing the array operators ─────────────────────────────────────────
@@ -287,15 +303,15 @@ fn append_element(bytes: &mut Vec<u8>, elem: Vec<u8>) {
 
 /// Apply `rpush(c.field, value_expr)`. Returns `Ok(false)` (fall back) only when
 /// the element isn't a splice-able scalar; every other case is handled in place:
-/// missing field → singleton array, array → tail append, non-array → remove the
-/// field (mirroring `rpush`'s undefined-on-non-array result), undefined value →
-/// no-op (`rpush` leaves the array unchanged).
+/// missing field → singleton array, array → tail append, non-array → a type
+/// mismatch error, undefined value → no-op (`rpush` leaves the array unchanged).
 fn apply_push(
     bytes: &mut Vec<u8>,
     env: &RowEnv,
-    field: &str,
+    a: &Assignment,
     value_expr: &Expression,
-) -> Result<bool> {
+) -> ApplyResult<bool> {
+    let field = &a.path[0];
     let elem = raweval::eval(value_expr, env)?;
     if elem.is_undefined() {
         return Ok(true);
@@ -313,7 +329,7 @@ fn apply_push(
                 return Ok(false);
             }
         }
-        Some(_) => remove_field(bytes, field),
+        Some(loc) => return Err(mismatch(a, 0, bson_type_name(loc.element_type()))),
     }
     Ok(true)
 }
@@ -351,13 +367,14 @@ fn array_append(bytes: &mut Vec<u8>, loc: RawFieldLoc, etype: ElementType, value
 }
 
 /// Apply `pop(c.field)`: array → drop the last element (empty array unchanged),
-/// non-array → remove the field (`pop` yields undefined), missing → no-op.
-fn apply_pop(bytes: &mut Vec<u8>, field: &str) {
-    match locate(bytes, field) {
+/// non-array → a type mismatch error, missing → no-op.
+fn apply_pop(bytes: &mut Vec<u8>, a: &Assignment) -> ApplyResult<()> {
+    match locate(bytes, &a.path[0]) {
         Some(loc) if loc.element_type() == ElementType::Array => drop_last(bytes, loc),
-        Some(_) => remove_field(bytes, field),
+        Some(loc) => return Err(mismatch(a, 0, bson_type_name(loc.element_type()))),
         None => {}
     }
+    Ok(())
 }
 
 /// Drop the last element of the array at `loc`, shifting the array terminator
@@ -578,6 +595,7 @@ mod tests {
         Assignment {
             path: field.split('.').map(String::from).collect(),
             value: Expression::Value(value),
+            op: UpdateOp::Set,
         }
     }
 

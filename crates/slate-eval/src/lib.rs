@@ -24,7 +24,7 @@ pub mod value;
 pub mod vector;
 
 pub use apply::apply_assignments;
-pub use error::{EvalError, Result};
+pub use error::{ApplyError, EvalError, Result, TypeMismatch};
 pub use eval::compare_bson;
 pub use value::Value;
 pub use vector::VectorMetric;

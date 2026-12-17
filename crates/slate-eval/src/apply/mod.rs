@@ -16,26 +16,44 @@
 //! paths return `None` when nothing changed, so the write node can drop an
 //! untouched row, and produce byte-identical output (pinned by
 //! `inplace_matches_rebuild`).
+//!
+//! **Type mismatches.** The functions `$inc`/`$push`/`$lpush`/`$pop` desugar to
+//! return *undefined* on a stored value of the wrong type, as every SQL function
+//! does. Each [`Assignment`] carries its [`UpdateOp`], so both paths can tell that
+//! apart from a removal: an undefined result from one of those operators over a
+//! present value is an [`ApplyError::TypeMismatch`]. So is a dotted path through
+//! anything but a document or a missing field (a scalar, null, or an array —
+//! array-element paths aren't supported yet), except that `$unset` through a
+//! scalar is a no-op, as in MongoDB. `$rename` from a missing field changes
+//! nothing. The error fails the whole document before anything is written.
 
 mod inplace;
 
 use bson::raw::RawDocument;
 use bson::{Bson, Document, RawDocumentBuf};
-use slate_ast::Assignment;
+use slate_ast::{Assignment, UpdateOp};
 
-use crate::error::{EvalError, Result};
+use crate::error::{ApplyError, EvalError, TypeMismatch, bson_type_name};
 use crate::eval::{Env, eval};
 use crate::value::Value;
 
-fn bson_err(e: impl std::fmt::Display) -> EvalError {
-    EvalError {
+/// The result of applying an update to one document.
+pub type ApplyResult<T> = std::result::Result<T, ApplyError>;
+
+fn bson_err(e: impl std::fmt::Display) -> ApplyError {
+    ApplyError::Eval(EvalError {
         message: format!("update apply: {e}"),
-    }
+    })
 }
 
 /// Apply `assignments` to `old`, evaluating each right-hand side against the
 /// original document bound to `alias`. Returns the new document, or `None` if it
 /// is byte-identical to `old`.
+///
+/// An operator that meets a stored value of the wrong type (`$inc` on a string,
+/// `$push` onto a non-array, a dotted path through a non-document) fails the
+/// whole document with [`ApplyError::TypeMismatch`]: nothing is returned to
+/// write, so one document is all or nothing.
 ///
 /// Tries the in-place byte path first and falls back to a full rebuild for the
 /// shapes it doesn't handle; the two are semantically identical (and produce the
@@ -45,11 +63,34 @@ pub fn apply_assignments(
     alias: &str,
     assignments: &[Assignment],
     params: &Document,
-) -> Result<Option<RawDocumentBuf>> {
+) -> ApplyResult<Option<RawDocumentBuf>> {
     match inplace::try_apply(old, alias, assignments, params)? {
         inplace::Outcome::Done(out) => Ok(out),
         inplace::Outcome::Fallback => rebuild(old, alias, assignments, params),
     }
+}
+
+/// Whether `op` desugars to a function that returns *undefined* when the stored
+/// value has the wrong type. For these, an undefined result over a *present*
+/// value is a type mismatch, not a removal. (Over a missing value only `$pop`
+/// is undefined, and that is a no-op, as in MongoDB.)
+pub(crate) fn checks_stored_type(op: UpdateOp) -> bool {
+    matches!(
+        op,
+        UpdateOp::Inc | UpdateOp::Push | UpdateOp::LPush | UpdateOp::Pop
+    )
+}
+
+/// The error for `assignment` meeting a value of type `found` at the first
+/// `depth + 1` segments of its path.
+pub(crate) fn mismatch(assignment: &Assignment, depth: usize, found: &'static str) -> ApplyError {
+    let end = (depth + 1).min(assignment.path.len());
+    ApplyError::TypeMismatch(TypeMismatch {
+        operator: assignment.op,
+        path: assignment.path.join("."),
+        field: assignment.path[..end].join("."),
+        found,
+    })
 }
 
 /// The naive apply: deserialize, mutate the owned document, re-serialize.
@@ -58,7 +99,7 @@ fn rebuild(
     alias: &str,
     assignments: &[Assignment],
     params: &Document,
-) -> Result<Option<RawDocumentBuf>> {
+) -> ApplyResult<Option<RawDocumentBuf>> {
     let original: Document = bson::deserialize_from_slice(old.as_bytes()).map_err(bson_err)?;
     // One immutable copy for evaluating each RHS; the original is moved into the
     // mutable working copy. (The in-place path avoids both.)
@@ -68,9 +109,27 @@ fn rebuild(
     for assignment in assignments {
         let binds = [(alias, &snapshot)];
         let env = Env::new(&binds, params);
-        match eval(&assignment.value, &env)? {
-            Value::Undefined => remove_path(&mut doc, &assignment.path),
-            Value::Defined(value) => set_path(&mut doc, &assignment.path, value),
+        let path = &assignment.path;
+        let blocked = match eval(&assignment.value, &env)? {
+            Value::Defined(value) => set_path(&mut doc, path, 0, value),
+            // `$rename` from a missing field leaves the target alone.
+            Value::Undefined if assignment.op == UpdateOp::RenameTarget => Ok(()),
+            Value::Undefined => {
+                if checks_stored_type(assignment.op)
+                    && let Bson::Document(orig) = &snapshot
+                    && let Some(found) = get_path(orig, path)
+                {
+                    return Err(mismatch(
+                        assignment,
+                        path.len().saturating_sub(1),
+                        bson_type_name(found.element_type()),
+                    ));
+                }
+                remove_path(&mut doc, path, 0)
+            }
+        };
+        if let Err(Blocked { depth, found }) = blocked {
+            return Err(mismatch(assignment, depth, found));
         }
     }
 
@@ -83,37 +142,73 @@ fn rebuild(
     ))
 }
 
-/// Set `value` at a dotted `path`, creating intermediate documents as needed.
-fn set_path(doc: &mut Document, path: &[String], value: Bson) {
-    match path {
-        [] => {}
+/// A dotted path ran into a value it can't go through: the segment at `depth`
+/// holds a `found` instead of a document.
+struct Blocked {
+    depth: usize,
+    found: &'static str,
+}
+
+/// Set `value` at the dotted `path` (from segment `depth` on), creating missing
+/// intermediate documents. An intermediate that exists but isn't a document —
+/// a scalar, null, or an array — is [`Blocked`]: replacing it would lose data,
+/// and paths into arrays aren't supported yet.
+fn set_path(doc: &mut Document, path: &[String], depth: usize, value: Bson) -> Result<(), Blocked> {
+    match &path[depth.min(path.len())..] {
+        [] => Ok(()),
         [key] => {
-            doc.insert(key.clone(), value);
+            doc.insert(key.as_str(), value);
+            Ok(())
         }
-        [key, rest @ ..] => {
-            if !matches!(doc.get(key), Some(Bson::Document(_))) {
-                doc.insert(key.clone(), Bson::Document(Document::new()));
+        [key, ..] => match doc.get_mut(key) {
+            Some(Bson::Document(child)) => set_path(child, path, depth + 1, value),
+            Some(other) => Err(Blocked {
+                depth,
+                found: bson_type_name(other.element_type()),
+            }),
+            None => {
+                let mut child = Document::new();
+                set_path(&mut child, path, depth + 1, value)?;
+                doc.insert(key.as_str(), Bson::Document(child));
+                Ok(())
             }
-            if let Some(Bson::Document(child)) = doc.get_mut(key) {
-                set_path(child, rest, value);
-            }
-        }
+        },
     }
 }
 
-/// Remove the leaf of a dotted `path` (a no-op if any segment is absent).
-fn remove_path(doc: &mut Document, path: &[String]) {
-    match path {
-        [] => {}
+/// Remove the leaf of the dotted `path` (from segment `depth` on). A missing
+/// segment, or one through a scalar, is a no-op (as in MongoDB); one through an
+/// array is [`Blocked`] until paths into arrays are supported.
+fn remove_path(doc: &mut Document, path: &[String], depth: usize) -> Result<(), Blocked> {
+    match &path[depth.min(path.len())..] {
+        [] => Ok(()),
         [key] => {
             doc.remove(key);
+            Ok(())
         }
-        [key, rest @ ..] => {
-            if let Some(Bson::Document(child)) = doc.get_mut(key) {
-                remove_path(child, rest);
-            }
+        [key, ..] => match doc.get_mut(key) {
+            Some(Bson::Document(child)) => remove_path(child, path, depth + 1),
+            Some(Bson::Array(_)) => Err(Blocked {
+                depth,
+                found: bson_type_name(bson::spec::ElementType::Array),
+            }),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// The value at the dotted `path`, walking documents only (an array or scalar
+/// along the way means "not there").
+fn get_path<'a>(doc: &'a Document, path: &[String]) -> Option<&'a Bson> {
+    let (last, parents) = path.split_last()?;
+    let mut cur = doc;
+    for key in parents {
+        match cur.get(key) {
+            Some(Bson::Document(child)) => cur = child,
+            _ => return None,
         }
     }
+    cur.get(last)
 }
 
 #[cfg(test)]
@@ -132,6 +227,7 @@ mod tests {
         Assignment {
             path: path.split('.').map(String::from).collect(),
             value: slate_ast::Expression::Value(value),
+            op: UpdateOp::Set,
         }
     }
 
@@ -145,6 +241,7 @@ mod tests {
                 Assignment {
                     path: vec!["b".into()],
                     value: slate_ast::Expression::Identifier("undefined".into()),
+                    op: UpdateOp::Unset,
                 },
             ],
         );
@@ -165,6 +262,7 @@ mod tests {
                 }),
                 rhs: Box::new(slate_ast::Expression::Value(Bson::Int32(1))),
             },
+            op: UpdateOp::Set,
         };
         // `Int + Int` stays integer but normalizes to Int64 (Cosmos number model).
         assert_eq!(apply(old, &[inc]), Some(doc! { "_id": "1", "n": 42_i64 }));
@@ -191,62 +289,79 @@ mod tests {
     // its bytes must equal the rebuild's. Builders below mirror the exact
     // expression shapes `slate_query::translate` emits for each Mongo operator.
 
-    fn field_ref(field: &str) -> Expression {
-        Expression::Member {
-            base: Box::new(Expression::Identifier("c".into())),
-            field: field.into(),
-        }
+    fn split(field: &str) -> Vec<String> {
+        field.split('.').map(String::from).collect()
+    }
+
+    /// `c.a.b` for the dotted `field`.
+    fn path_ref(field: &str) -> Expression {
+        field
+            .split('.')
+            .fold(Expression::Identifier("c".into()), |base, part| {
+                Expression::Member {
+                    base: Box::new(base),
+                    field: part.into(),
+                }
+            })
     }
 
     fn unset(field: &str) -> Assignment {
         Assignment {
-            path: vec![field.into()],
+            path: split(field),
             value: Expression::Identifier("undefined".into()),
+            op: UpdateOp::Unset,
         }
     }
 
     fn inc(field: &str, delta: Bson) -> Assignment {
         Assignment {
-            path: vec![field.into()],
+            path: split(field),
             value: Expression::Function {
                 name: "inc".into(),
-                args: vec![field_ref(field), Expression::Value(delta)],
+                args: vec![path_ref(field), Expression::Value(delta)],
             },
+            op: UpdateOp::Inc,
         }
     }
 
-    fn array_fn(name: &str, field: &str, args_tail: Vec<Expression>) -> Assignment {
-        let mut args = vec![field_ref(field)];
+    fn array_fn(name: &str, op: UpdateOp, field: &str, args_tail: Vec<Expression>) -> Assignment {
+        let mut args = vec![path_ref(field)];
         args.extend(args_tail);
         Assignment {
-            path: vec![field.into()],
+            path: split(field),
             value: Expression::Function {
                 name: name.into(),
                 args,
             },
+            op,
         }
     }
 
     fn push(field: &str, v: Bson) -> Assignment {
-        array_fn("rpush", field, vec![Expression::Value(v)])
+        array_fn("rpush", UpdateOp::Push, field, vec![Expression::Value(v)])
     }
 
     fn lpush(field: &str, v: Bson) -> Assignment {
-        array_fn("lpush", field, vec![Expression::Value(v)])
+        array_fn("lpush", UpdateOp::LPush, field, vec![Expression::Value(v)])
     }
 
     fn pop(field: &str) -> Assignment {
-        array_fn("pop", field, vec![])
+        array_fn("pop", UpdateOp::Pop, field, vec![])
     }
 
     /// `$rename: { from: to }` desugars to set-new-from-old then unset-old.
     fn rename(from: &str, to: &str) -> Vec<Assignment> {
         vec![
             Assignment {
-                path: vec![to.into()],
-                value: field_ref(from),
+                path: split(to),
+                value: path_ref(from),
+                op: UpdateOp::RenameTarget,
             },
-            unset(from),
+            Assignment {
+                path: split(from),
+                value: Expression::Identifier("undefined".into()),
+                op: UpdateOp::RenameSource,
+            },
         ]
     }
 
@@ -287,12 +402,12 @@ mod tests {
             vec![inc("n", Bson::Int64(1))],
             vec![inc("score", Bson::Double(0.5))],
             vec![inc("counter", Bson::Int32(3))],
-            // $push: existing array, create, non-array → remove.
+            // $push: existing array, create, non-array → type mismatch.
             vec![push("tags", Bson::Int32(99))],
             vec![push("tags", Bson::String("z".into()))],
             vec![push("fresh", Bson::Int32(1))],
             vec![push("name", Bson::Int32(1))],
-            // $pop: array, empty, non-array → remove, missing → no-op.
+            // $pop: array, empty, non-array → type mismatch, missing → no-op.
             vec![pop("tags")],
             vec![pop("name")],
             vec![pop("missing")],
@@ -302,6 +417,13 @@ mod tests {
             vec![lpush("tags", Bson::Int32(0))],
             rename("name", "label"),
             vec![set("a", Bson::Int32(2)), set("a", Bson::Int32(3))],
+            // Type mismatches: $inc on a string, $lpush onto a non-array,
+            // $rename from a missing field, and a mismatch after a good write.
+            vec![inc("name", Bson::Int32(1))],
+            vec![inc("flag", Bson::Int32(1))],
+            vec![lpush("name", Bson::Int32(1))],
+            rename("missing", "name"),
+            vec![set("k", Bson::Int32(1)), inc("name", Bson::Int32(1))],
             // Multi-assignment.
             vec![
                 inc("n", Bson::Int32(5)),
@@ -315,12 +437,16 @@ mod tests {
     fn inplace_matches_rebuild() {
         let params = Document::new();
         let mut handled = 0usize;
+        let mut errored = 0usize;
         for old in corpus_docs() {
             for update in corpus_updates() {
-                let rebuilt = rebuild(&old, "c", &update, &params).unwrap();
-                match inplace::try_apply(&old, "c", &update, &params).unwrap() {
-                    inplace::Outcome::Done(got) => {
+                let rebuilt = rebuild(&old, "c", &update, &params);
+                match inplace::try_apply(&old, "c", &update, &params) {
+                    Ok(inplace::Outcome::Done(got)) => {
                         handled += 1;
+                        let rebuilt = rebuilt.unwrap_or_else(|e| {
+                            panic!("rebuild errored ({e}) where in-place succeeded: {update:?} on {old:?}")
+                        });
                         let got_bytes = got.as_ref().map(|b| b.as_bytes());
                         let want_bytes = rebuilt.as_ref().map(|b| b.as_bytes());
                         assert_eq!(
@@ -328,11 +454,24 @@ mod tests {
                             "in-place != rebuild for update {update:?} on {old:?}"
                         );
                     }
+                    // Both paths must reject the same document the same way.
+                    Err(e) => {
+                        errored += 1;
+                        assert_eq!(
+                            Err(e),
+                            rebuilt,
+                            "in-place error != rebuild for update {update:?} on {old:?}"
+                        );
+                    }
                     // Fallback: the rebuild is the sole path; nothing to compare.
-                    inplace::Outcome::Fallback => {}
+                    Ok(inplace::Outcome::Fallback) => {}
                 }
             }
         }
+        assert!(
+            errored > 5,
+            "expected in-place type mismatches, got {errored}"
+        );
         // Guard against the differential passing vacuously by always falling back.
         assert!(handled > 50, "expected many in-place cases, got {handled}");
     }
@@ -375,5 +514,272 @@ mod tests {
             falls_back(vec![set("a", Bson::Int32(1)), set("a", Bson::Int32(2))]),
             "duplicate field"
         );
+    }
+
+    // ── Type mismatches (#19, #30) ────────────────────────────────────────────
+    //
+    // One test per row of the MongoDB behaviour tables in #19 and #30. Each
+    // single-segment case runs on both paths and checks the in-place path really
+    // handled it (no fallback); a dotted path always takes the rebuild.
+
+    type Applied = ApplyResult<Option<Document>>;
+
+    fn decode(r: ApplyResult<Option<RawDocumentBuf>>) -> Applied {
+        r.map(|o| o.map(|raw| bson::deserialize_from_slice(raw.as_bytes()).unwrap()))
+    }
+
+    /// The rebuild's result.
+    fn via_rebuild(old: &RawDocumentBuf, a: &[Assignment]) -> Applied {
+        decode(rebuild(old, "c", a, &Document::new()))
+    }
+
+    /// The in-place path's result; panics if it falls back.
+    fn via_inplace(old: &RawDocumentBuf, a: &[Assignment]) -> Applied {
+        match inplace::try_apply(old, "c", a, &Document::new()) {
+            Ok(inplace::Outcome::Done(out)) => decode(Ok(out)),
+            Ok(inplace::Outcome::Fallback) => panic!("{a:?} fell back"),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Both paths give `want`.
+    fn on_both(old: RawDocumentBuf, a: &[Assignment], want: Applied) {
+        assert_eq!(via_inplace(&old, a), want, "in-place: {a:?}");
+        assert_eq!(via_rebuild(&old, a), want, "rebuild: {a:?}");
+    }
+
+    fn type_mismatch(op: UpdateOp, path: &str, field: &str, found: &'static str) -> Applied {
+        Err(ApplyError::TypeMismatch(TypeMismatch {
+            operator: op,
+            path: path.into(),
+            field: field.into(),
+            found,
+        }))
+    }
+
+    fn scalars() -> RawDocumentBuf {
+        rawdoc! { "_id": "1", "s": "text", "z": null, "b": true, "n": 5_i32, "tags": ["p", "q"] }
+    }
+
+    #[test]
+    fn inc_on_a_non_number_errors() {
+        for (field, found) in [
+            ("s", "string"),
+            ("z", "null"),
+            ("b", "bool"),
+            ("tags", "array"),
+        ] {
+            on_both(
+                scalars(),
+                &[inc(field, Bson::Int32(1))],
+                type_mismatch(UpdateOp::Inc, field, field, found),
+            );
+        }
+    }
+
+    #[test]
+    fn inc_on_missing_creates_the_field() {
+        on_both(
+            rawdoc! { "_id": "1" },
+            &[inc("n", Bson::Int32(2))],
+            Ok(Some(doc! { "_id": "1", "n": 2_i32 })),
+        );
+    }
+
+    #[test]
+    fn push_on_a_non_array_errors() {
+        for (field, found) in [("s", "string"), ("z", "null"), ("n", "int")] {
+            on_both(
+                scalars(),
+                &[push(field, Bson::Int32(1))],
+                type_mismatch(UpdateOp::Push, field, field, found),
+            );
+        }
+    }
+
+    #[test]
+    fn lpush_on_a_non_array_errors() {
+        // `$lpush` onto an array rebuilds, but a mismatch is caught in place.
+        for (field, found) in [("s", "string"), ("z", "null")] {
+            on_both(
+                scalars(),
+                &[lpush(field, Bson::Int32(1))],
+                type_mismatch(UpdateOp::LPush, field, field, found),
+            );
+        }
+    }
+
+    #[test]
+    fn push_on_missing_creates_an_array() {
+        on_both(
+            rawdoc! { "_id": "1" },
+            &[push("t", Bson::Int32(1))],
+            Ok(Some(doc! { "_id": "1", "t": [1_i32] })),
+        );
+        assert_eq!(
+            via_rebuild(&rawdoc! { "_id": "1" }, &[lpush("t", Bson::Int32(1))]),
+            Ok(Some(doc! { "_id": "1", "t": [1_i32] }))
+        );
+    }
+
+    #[test]
+    fn pop_on_a_non_array_errors() {
+        for (field, found) in [("s", "string"), ("z", "null")] {
+            on_both(
+                scalars(),
+                &[pop(field)],
+                type_mismatch(UpdateOp::Pop, field, field, found),
+            );
+        }
+    }
+
+    #[test]
+    fn pop_on_missing_changes_nothing() {
+        on_both(scalars(), &[pop("missing")], Ok(None));
+    }
+
+    #[test]
+    fn rename_from_a_missing_field_keeps_the_target() {
+        on_both(scalars(), &rename("missing", "s"), Ok(None));
+        // Dotted source and target take the rebuild.
+        let old = rawdoc! { "_id": "1", "a": { "b": 1_i32 } };
+        assert_eq!(via_rebuild(&old, &rename("x.y", "a.b")), Ok(None));
+    }
+
+    #[test]
+    fn rename_still_moves_a_present_field() {
+        on_both(
+            rawdoc! { "_id": "1", "a": 1_i32, "b": 2_i32 },
+            &rename("a", "b"),
+            Ok(Some(doc! { "_id": "1", "b": 1_i32 })),
+        );
+    }
+
+    #[test]
+    fn set_through_a_non_document_errors() {
+        for (parent, found) in [("s", "string"), ("z", "null"), ("n", "int"), ("b", "bool")] {
+            let path = format!("{parent}.x");
+            assert_eq!(
+                via_rebuild(&scalars(), &[set(&path, Bson::Int32(1))]),
+                type_mismatch(UpdateOp::Set, &path, parent, found),
+            );
+        }
+        // Deeper: the blocking field is named by its full prefix.
+        let old = rawdoc! { "_id": "1", "a": { "b": "text" } };
+        assert_eq!(
+            via_rebuild(&old, &[set("a.b.c", Bson::Int32(1))]),
+            type_mismatch(UpdateOp::Set, "a.b.c", "a.b", "string"),
+        );
+    }
+
+    #[test]
+    fn set_through_missing_creates_documents() {
+        assert_eq!(
+            via_rebuild(&scalars(), &[set("m.x.y", Bson::Int32(1))]),
+            Ok(Some(
+                doc! { "_id": "1", "s": "text", "z": null, "b": true, "n": 5_i32, "tags": ["p", "q"], "m": { "x": { "y": 1_i32 } } }
+            ))
+        );
+    }
+
+    #[test]
+    fn paths_through_an_array_error() {
+        for path in ["tags.0", "tags.4", "tags.x"] {
+            assert_eq!(
+                via_rebuild(&scalars(), &[set(path, Bson::Int32(1))]),
+                type_mismatch(UpdateOp::Set, path, "tags", "array"),
+            );
+        }
+        assert_eq!(
+            via_rebuild(&scalars(), &[inc("tags.0", Bson::Int32(1))]),
+            type_mismatch(UpdateOp::Inc, "tags.0", "tags", "array"),
+        );
+        assert_eq!(
+            via_rebuild(&scalars(), &[push("tags.0", Bson::Int32(1))]),
+            type_mismatch(UpdateOp::Push, "tags.0", "tags", "array"),
+        );
+        assert_eq!(
+            via_rebuild(&scalars(), &[pop("tags.0")]),
+            type_mismatch(UpdateOp::Pop, "tags.0", "tags", "array"),
+        );
+        // `$unset` into an array too (until array-element paths land, #53).
+        assert_eq!(
+            via_rebuild(&scalars(), &[unset("tags.0")]),
+            type_mismatch(UpdateOp::Unset, "tags.0", "tags", "array"),
+        );
+        // `$rename` from an array element: the source removal is refused.
+        assert_eq!(
+            via_rebuild(&scalars(), &rename("tags.0", "t")),
+            type_mismatch(UpdateOp::RenameSource, "tags.0", "tags", "array"),
+        );
+    }
+
+    #[test]
+    fn other_operators_through_a_scalar() {
+        // `$inc`/`$push`/`$rename` targets need to create the path: error.
+        assert_eq!(
+            via_rebuild(&scalars(), &[inc("s.x", Bson::Int32(1))]),
+            type_mismatch(UpdateOp::Inc, "s.x", "s", "string"),
+        );
+        assert_eq!(
+            via_rebuild(&scalars(), &[lpush("z.x", Bson::Int32(1))]),
+            type_mismatch(UpdateOp::LPush, "z.x", "z", "null"),
+        );
+        assert_eq!(
+            via_rebuild(&scalars(), &rename("n", "s.x")),
+            type_mismatch(UpdateOp::RenameTarget, "s.x", "s", "string"),
+        );
+        // A dotted `$inc` onto a nested non-number names the leaf.
+        let old = rawdoc! { "_id": "1", "a": { "b": "text" } };
+        assert_eq!(
+            via_rebuild(&old, &[inc("a.b", Bson::Int32(1))]),
+            type_mismatch(UpdateOp::Inc, "a.b", "a.b", "string"),
+        );
+        // `$pop` through a scalar finds nothing to pop: no change, as for a
+        // missing field.
+        assert_eq!(via_rebuild(&scalars(), &[pop("s.x")]), Ok(None));
+    }
+
+    #[test]
+    fn unset_through_a_scalar_changes_nothing() {
+        for path in ["s.x", "z.x", "n.x", "missing.x"] {
+            assert_eq!(via_rebuild(&scalars(), &[unset(path)]), Ok(None), "{path}");
+        }
+    }
+
+    #[test]
+    fn one_document_is_all_or_nothing() {
+        // A good `$set` alongside a failing `$inc`: the whole document fails, so
+        // there is nothing for the write node to store.
+        let want = type_mismatch(UpdateOp::Inc, "s", "s", "string");
+        on_both(
+            scalars(),
+            &[set("a", Bson::Int32(1)), inc("s", Bson::Int32(1))],
+            want.clone(),
+        );
+        // The failing assignment first, then a good one: same result.
+        on_both(
+            scalars(),
+            &[inc("s", Bson::Int32(1)), set("a", Bson::Int32(1))],
+            want.clone(),
+        );
+        // A dotted `$set` sends the whole update to the rebuild.
+        assert_eq!(
+            via_rebuild(
+                &scalars(),
+                &[set("m.x", Bson::Int32(1)), inc("s", Bson::Int32(1))]
+            ),
+            want
+        );
+        // And the public entry point (in-place first, then rebuild) agrees.
+        assert!(matches!(
+            apply_assignments(
+                &scalars(),
+                "c",
+                &[set("m.x", Bson::Int32(1)), inc("s", Bson::Int32(1))],
+                &Document::new()
+            ),
+            Err(ApplyError::TypeMismatch(_))
+        ));
     }
 }

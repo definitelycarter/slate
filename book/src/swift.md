@@ -257,13 +257,17 @@ do {
     print("Bad query: \(message)")
 } catch SlateError.Serialization(let message) {
     print("Malformed document: \(message)")
+} catch SlateError.TypeMismatch(let message) {
+    print("Update hit a field of the wrong type: \(message)")
 }
 ```
 
 Malformed BSON bytes throw instead of crashing the app, however deep the bad
 length header sits: a malformed document (to insert, upsert or replace with)
 throws `SlateError.Serialization`, and a malformed filter or update throws
-`SlateError.InvalidQuery`.
+`SlateError.InvalidQuery`. An update operator that meets a stored value of the
+wrong type (`$inc` on a string, `$push` onto a non-array, a dotted path through a
+scalar) throws `SlateError.TypeMismatch` and leaves the document unchanged.
 
 ## Design Notes
 

@@ -419,13 +419,57 @@ pub enum UpsertMode {
 /// One field assignment of a [`Statement::Update`]: write `value` to the dotted
 /// `path` on each matched document. `value` is an ordinary [`Expression`]
 /// evaluated against the current document, so the Mongo operators reduce to it:
-/// `$set` → a literal, `$inc` → `path + k`, `$push` → `rpush(path, v)`. A `value`
-/// that evaluates to *undefined* removes the field (so `$unset` is `= undefined`,
-/// and `$rename` desugars to two assignments).
+/// `$set` → a literal, `$inc` → `inc(path, k)`, `$push` → `rpush(path, v)`. A
+/// `value` that evaluates to *undefined* removes the field (so `$unset` is
+/// `= undefined`, and `$rename` desugars to two assignments).
+///
+/// `op` records which update operator produced the assignment. The functions
+/// `$inc`/`$push`/`$lpush`/`$pop` desugar to return *undefined* on a value of the
+/// wrong type (like every SQL function), so the update path uses `op` to tell
+/// "the operator rejected the stored value" (an error) from "remove the field".
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assignment {
     pub path: Vec<String>,
     pub value: Expression,
+    pub op: UpdateOp,
+}
+
+/// The update operator an [`Assignment`] came from. It decides what an
+/// *undefined* result means and which stored types the operator accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOp {
+    /// `$set` (or a bare field): write the value.
+    Set,
+    /// `$unset`: remove the field.
+    Unset,
+    /// `$inc`: the stored value must be a number (or missing).
+    Inc,
+    /// `$push`: the stored value must be an array (or missing).
+    Push,
+    /// `$lpush`: the stored value must be an array (or missing).
+    LPush,
+    /// `$pop`: the stored value must be an array (or missing).
+    Pop,
+    /// `$rename`'s write to the new field. An undefined value (the source is
+    /// missing) leaves the target alone instead of removing it.
+    RenameTarget,
+    /// `$rename`'s removal of the old field.
+    RenameSource,
+}
+
+impl UpdateOp {
+    /// The Mongo operator name (`"$inc"`), for error messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            UpdateOp::Set => "$set",
+            UpdateOp::Unset => "$unset",
+            UpdateOp::Inc => "$inc",
+            UpdateOp::Push => "$push",
+            UpdateOp::LPush => "$lpush",
+            UpdateOp::Pop => "$pop",
+            UpdateOp::RenameTarget | UpdateOp::RenameSource => "$rename",
+        }
+    }
 }
 
 #[cfg(test)]

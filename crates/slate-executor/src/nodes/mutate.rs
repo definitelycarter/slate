@@ -4,6 +4,12 @@
 //! the result written to its target path (an undefined result removes the field)
 //! via `slate-eval`, then the rebuilt document is written back. Yields the
 //! mutated documents; documents left unchanged are dropped.
+//!
+//! A type mismatch (`$inc` on a string, a dotted path through a scalar) comes
+//! back from `apply_assignments` before `txn.put`, so a failing document is
+//! never half-updated. The error ends the stream: `update_many` stops at the
+//! first failing document, and documents written before it stay written in the
+//! open transaction (as in MongoDB), for the caller to commit or roll back.
 
 use std::rc::Rc;
 

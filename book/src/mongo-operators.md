@@ -170,22 +170,30 @@ error rather than silently mismatching.
 `update_one` / `update_many` take an update document. Each operator reduces to
 "write an expression to a path"; a **bare (non-`$`) field is an implicit `$set`**.
 The primary-key field cannot be mutated (the planner rejects it). Unknown `$`
-operators error.
+operators error. An operator that meets a stored value of the wrong type returns
+`DbError::TypeMismatch` and leaves the document unchanged; see
+[Type mismatches](#type-mismatches).
 
 ### `$set`
 
 ```json
 { "$set": { "status": "archived", "meta.reviewed": true } }
 ```
-Writes each value to its (dot-notation) path, creating intermediate fields as
-needed.
+Writes each value to its (dot-notation) path, creating missing intermediate
+documents as needed. A path through a field that exists but isn't a document —
+`"a.b"` where `a` is a string, number, bool or null — is a type mismatch, so the
+value in `a` is never overwritten. So is a path into an array (`"tags.0"`,
+`"tags.x"`): array-element paths aren't supported yet.
 
 ### `$unset`
 
 ```json
 { "$unset": { "tempFlag": "" } }
 ```
-Removes the field (assigns `undefined`).
+Removes the field (assigns `undefined`). Removing a missing field, or a path
+through a scalar (`"a.b"` where `a` is a string), changes nothing, as in MongoDB.
+A path into an array (`"tags.0"`) is a type mismatch for now: MongoDB sets that
+element to null, which Slate can't do yet.
 
 ### `$inc`
 
@@ -194,7 +202,9 @@ Removes the field (assigns `undefined`).
 ```
 Type-preserving numeric increment — desugars to [`INC(c.field, delta)`](./functions.md#inccurrent-delta).
 Unlike SQL `+` (which widens to double), `$inc` keeps the field's integer type, and
-a missing field starts from zero. The amount must be a number.
+a missing field starts from zero. The amount must be a number, and so must the
+stored value: `$inc` on a string, bool, null or any other non-number is a type
+mismatch.
 
 ### `$push` / `$lpush`
 
@@ -204,7 +214,8 @@ a missing field starts from zero. The amount must be a number.
 ```
 Append (`$push` → [`RPUSH`](./functions.md#rpusharr-value)) or prepend (`$lpush` →
 [`LPUSH`](./functions.md#lpusharr-value)) a value to an array; a missing array
-becomes a single-element array.
+becomes a single-element array. A stored value that isn't an array (including
+null) is a type mismatch.
 
 ### `$pop`
 
@@ -213,7 +224,8 @@ becomes a single-element array.
 ```
 Removes the last element of the array — desugars to [`POP(c.field)`](./functions.md#poparr).
 The value must be `1`; MongoDB's `-1` (remove the first element) is not supported
-and is rejected.
+and is rejected. Popping a missing field changes nothing; a stored value that
+isn't an array (including null) is a type mismatch.
 
 ### `$rename`
 
@@ -221,4 +233,38 @@ and is rejected.
 { "$rename": { "fullName": "name" } }
 ```
 Renames a field by setting the new path from the old value, then unsetting the old
-field.
+field. If the old field is missing, nothing changes: an existing field at the new
+path is kept.
+
+### Type mismatches
+
+Where MongoDB refuses an update because of the type of a stored value, so does
+Slate, with `DbError::TypeMismatch { operator, path, field, found }`: the
+operator (`"$inc"`), the update's target path, the field holding the wrong type
+(the path itself, or the part of it that isn't a document), and the type found,
+by its MongoDB `$type` name (`"string"`, `"null"`, `"array"`, …). MongoDB reports
+these as `TypeMismatch`, `BadValue` or `PathNotViable`; Slate has one variant.
+
+| Update | Stored value | Result |
+|---|---|---|
+| `$inc` | not a number | type mismatch |
+| `$push` / `$lpush` / `$pop` | not an array (null included) | type mismatch |
+| any operator but `$unset`, on `"a.b"` | `a` a scalar or null | type mismatch |
+| any operator, on `"tags.0"` or `"tags.x"` | `tags` an array | type mismatch (until array-element paths land) |
+| `$unset` on `"a.b"` | `a` a scalar | no change |
+| `$inc` / `$push` / `$lpush` / `$set` | missing | creates the field (and parents) |
+| `$pop` / `$unset` | missing | no change |
+| `$rename` from a missing field | — | no change |
+
+**One document is all or nothing.** The error is raised while the new document
+is built, before it is written, so a document with one failing operator keeps
+every field as it was — including the ones the other operators would have set.
+
+**`update_many` stops at the first failing document.** Documents it updated
+before that one keep their changes in the open transaction, and the documents
+after it are not attempted — as in MongoDB. Roll the transaction back to undo
+the earlier ones, or commit to keep them.
+
+The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still
+return `undefined` for an argument of the wrong type, like every other function;
+only the update path turns that into an error.

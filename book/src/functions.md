@@ -360,7 +360,7 @@ SELECT VALUE NUMBERBIN(37.752, 10)
 
 ### `INC(current, delta)`
 Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which widens to double per Cosmos's model).
-- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined.
+- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error).
 - **Example:** `INC(6, 1)` → `7`
 
 ```slate-sql
@@ -824,7 +824,9 @@ SELECT VALUE OBJECTTOARRAY({ "a": "12345", "b": "67890" })
 ## Mutation helpers
 
 These back the Mongo update operators; they are also callable directly. A non-array
-target yields `undefined`.
+target yields `undefined`. (The update operators themselves reject a stored value
+of the wrong type with an error instead: see
+[Type mismatches](./mongo-operators.md#type-mismatches).)
 
 ### `LPUSH(arr, value)`
 Prepends a value to the front of an array; backs `$push` (prepend variant).

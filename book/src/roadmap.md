@@ -229,6 +229,10 @@ uninstrumented:
 - **[Decimal128 in Query Evaluation](./rfcs/decimal128-evaluation.md)** — *done.*
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes
   untouched.
+- **Array-element update paths** — *planned* (#53). `$set`/`$inc`/`$unset` on
+  `"tags.0"` (set the element, pad past the end with nulls, `$unset` to null, as
+  MongoDB does). Until then an update path into an array is a
+  `DbError::TypeMismatch`, so the array is never replaced.
 
 ## Constraints & Logic
 
@@ -346,15 +350,16 @@ Targeted hardening tests, on the memory and redb stores:
   unknown and malformed Mongo filter and update operators, missing collections
   for reads, writes and index creation, and unique-key violations each return
   their `DbError` variant, and a rejected write leaves the data untouched.
-  Dropping a missing collection or index is idempotent by design.
+  Dropping a missing collection or index is idempotent by design. An update
+  operator on a stored value of the wrong type (`$inc` on a string, `$push` onto
+  a non-array, a dotted path through a scalar or an array) returns
+  `DbError::TypeMismatch` and leaves the document alone; it used to delete or
+  overwrite the field.
 - **`ClientPool`** — dropped: slate has no connection pool to test.
 
 Known bugs these found, each pinned by an `#[ignore]`d test until a design
 decision lands:
 
-- `$inc` on a non-numeric field, and `$push`/`$lpush` onto a non-array, delete
-  the field: the `INC`/`RPUSH`/`LPUSH` helpers return `undefined` on a type
-  mismatch (documented SQL behavior).
 - A unique index lets `1`, `1_i64` and `1.0` (and `-0.0` and `0`) coexist,
   though equality treats them as one value; fixing it changes the on-disk
   unique key.
