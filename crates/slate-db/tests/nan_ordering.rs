@@ -2,10 +2,17 @@
 //!
 //! Ordering follows MongoDB: NaN equals NaN and sorts below every other
 //! number, `-Infinity` included, and above null. So NaN is its own GROUP BY
-//! group, `MIN` returns NaN, and `MAX` skips it unless every value is NaN.
-//! Before the fix NaN compared equal to every number, so results depended on
-//! the order documents were read in; each case here runs over several
-//! insertion orders, with and without a single-field index on `v`.
+//! group, `MIN` over numbers returns NaN, and `MAX` skips it unless every value
+//! is NaN. Before the fix NaN compared equal to every number, so results
+//! depended on the order documents were read in; each case here runs over
+//! several insertion orders.
+//!
+//! Each ordering query filters on a scalar field `g` (`WHERE c.g = 'a'`), so it
+//! runs both as a full `Scan` and, with an index on `g`, through an
+//! `IndexScan`; [`plan_check`] asserts which one the planner chose. A NaN can't
+//! be a filter on `v` itself without excluding the NaN rows. The compound
+//! `[g, v]` variant is ignored until #18 / PR #60: the compound index has no
+//! entry for a NaN component, so those rows drop out.
 //!
 //! `WHERE` is deliberately *not* changed: a NaN operand stays incomparable
 //! (`NaN = NaN` is false). The last section pins that behaviour as it was
@@ -18,20 +25,68 @@ use slate_store::MemoryStore;
 
 // ── Helpers ─────────────────────────────────────────────────────
 
-fn open(index: bool, docs: Vec<Document>) -> Database<MemoryStore> {
+/// How the ordering tests index the collection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Setup {
+    /// No index: every query is a `Scan`.
+    NoIndex,
+    /// A single-field index on the filter field `g`.
+    G,
+    /// A compound `[g, v]` index (ignored until #18 / PR #60).
+    GV,
+}
+
+const SETUPS: [Setup; 2] = [Setup::NoIndex, Setup::G];
+
+/// The filter every ordering query applies, in SQL and in `find` form.
+const WHERE_G: &str = "c.g = 'a'";
+fn filter_g() -> Document {
+    doc! { "g": "a" }
+}
+
+/// Seed `t` with `docs` (each given `g: "a"` unless it has a `g`), plus decoys
+/// under `g: "0"` that every query's filter must exclude.
+fn open(setup: Setup, docs: Vec<Document>) -> Database<MemoryStore> {
     let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
     let txn = db.begin(false).unwrap();
     db.collections().create("t").execute(&txn).unwrap();
-    if index {
-        db.collection("t")
-            .indexes()
-            .create("v", IndexOptions::default())
+    let coll = db.collection("t");
+    let idx = coll.indexes();
+    match setup {
+        Setup::NoIndex => {}
+        Setup::G => idx
+            .create("g", IndexOptions::default())
             .execute(&txn)
-            .unwrap();
+            .unwrap(),
+        Setup::GV => idx
+            .create(["g", "v"], IndexOptions::default())
+            .execute(&txn)
+            .unwrap(),
     }
-    db.collection("t").insert_many(docs).execute(&txn).unwrap();
+    let mut docs: Vec<Document> = docs
+        .into_iter()
+        .map(|mut d| {
+            if !d.contains_key("g") {
+                d.insert("g", "a");
+            }
+            d
+        })
+        .collect();
+    docs.push(doc! { "_id": "decoy_nan", "g": "0", "v": f64::NAN });
+    docs.push(doc! { "_id": "decoy", "g": "0", "v": -1 });
+    coll.insert_many(docs).execute(&txn).unwrap();
     txn.commit().unwrap();
     db
+}
+
+/// Assert the plan reads through the index `setup` provides, or none.
+fn plan_check(setup: Setup, plan: &str, ctx: &str) {
+    let ok = match setup {
+        Setup::NoIndex => !plan.contains("IndexScan"),
+        Setup::G => plan.contains("IndexScan") && !plan.contains("CompoundIndexScan"),
+        Setup::GV => plan.contains("CompoundIndexScan"),
+    };
+    assert!(ok, "{ctx}: {setup:?} chose\n{plan}");
 }
 
 /// A value as a string that is the same for numerically equal values
@@ -53,56 +108,77 @@ fn show(v: Option<&Bson>) -> String {
         Some(Bson::Int32(n)) => num(*n as f64),
         Some(Bson::Int64(n)) => num(*n as f64),
         Some(Bson::Double(f)) => num(*f),
+        Some(Bson::String(s)) => s.clone(),
         Some(other) => format!("{other:?}"),
     }
 }
 
-fn sql_docs(db: &Database<MemoryStore>, sql: &str) -> Vec<Document> {
+/// Run `sql`, after checking its plan against `setup`.
+fn sql_rows(db: &Database<MemoryStore>, setup: Setup, sql: &str) -> Vec<Bson> {
     let txn = db.begin(true).unwrap();
-    db.collection("t")
-        .query(sql)
-        .iter::<Document>(&txn)
-        .unwrap()
-        .map(|r| r.unwrap())
+    let coll = db.collection("t");
+    let q = coll.query(sql);
+    plan_check(setup, &q.explain(&txn).unwrap(), sql);
+    q.iter::<Bson>(&txn).unwrap().map(|r| r.unwrap()).collect()
+}
+
+fn sql_docs(db: &Database<MemoryStore>, setup: Setup, sql: &str) -> Vec<Document> {
+    sql_rows(db, setup, sql)
+        .into_iter()
+        .map(|b| match b {
+            Bson::Document(d) => d,
+            other => panic!("{sql}: expected a document, got {other:?}"),
+        })
         .collect()
 }
 
-fn sql_one(db: &Database<MemoryStore>, sql: &str) -> String {
-    let txn = db.begin(true).unwrap();
-    let out: Vec<Bson> = db
-        .collection("t")
-        .query(sql)
-        .iter::<Bson>(&txn)
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+fn sql_one(db: &Database<MemoryStore>, setup: Setup, sql: &str) -> String {
+    let out = sql_rows(db, setup, sql);
     assert_eq!(out.len(), 1, "{sql}: {out:?}");
     show(out.first())
 }
 
 /// `v` in `ORDER BY c.v` order, through SQL.
-fn sql_sorted(db: &Database<MemoryStore>, dir: &str) -> Vec<String> {
-    sql_docs(db, &format!("SELECT c._id, c.v FROM c ORDER BY c.v {dir}"))
+fn sql_sorted(db: &Database<MemoryStore>, setup: Setup, dir: &str) -> Vec<String> {
+    let sql = format!("SELECT c._id, c.v FROM c WHERE {WHERE_G} ORDER BY c.v {dir}");
+    sql_docs(db, setup, &sql)
         .iter()
         .map(|d| show(d.get("v")))
         .collect()
 }
 
-/// `v` in `find({}).sort({v: dir})` order.
-fn find_sorted(db: &Database<MemoryStore>, dir: SortDirection) -> Vec<String> {
+/// Rows of a `find(filter)` sorted by `keys`, after checking its plan.
+fn find_rows(
+    db: &Database<MemoryStore>,
+    setup: Setup,
+    filter: Document,
+    keys: &[(&str, SortDirection)],
+) -> Vec<Document> {
     let txn = db.begin(true).unwrap();
-    db.collection("t")
-        .find(doc! {})
-        .sort("v", dir)
-        .iter_raw(&txn)
+    let coll = db.collection("t");
+    let mut q = coll.find(filter);
+    for (field, dir) in keys {
+        q = q.sort(field, *dir);
+    }
+    plan_check(setup, &q.explain(&txn).unwrap(), &format!("find {keys:?}"));
+    q.iter_raw(&txn)
         .unwrap()
-        .map(|r| show(Document::try_from(r.unwrap().as_ref()).unwrap().get("v")))
+        .map(|r| Document::try_from(r.unwrap().as_ref()).unwrap())
+        .collect()
+}
+
+/// `v` in `find({g: "a"}).sort({v: dir})` order.
+fn find_sorted(db: &Database<MemoryStore>, setup: Setup, dir: SortDirection) -> Vec<String> {
+    find_rows(db, setup, filter_g(), &[("v", dir)])
+        .iter()
+        .map(|d| show(d.get("v")))
         .collect()
 }
 
 /// `GROUP BY c.v` as sorted `value:count` strings.
-fn groups(db: &Database<MemoryStore>) -> Vec<String> {
-    let mut out: Vec<String> = sql_docs(db, "SELECT c.v AS v, COUNT(1) AS n FROM c GROUP BY c.v")
+fn groups(db: &Database<MemoryStore>, setup: Setup) -> Vec<String> {
+    let sql = format!("SELECT c.v AS v, COUNT(1) AS n FROM c WHERE {WHERE_G} GROUP BY c.v");
+    let mut out: Vec<String> = sql_docs(db, setup, &sql)
         .iter()
         .map(|d| format!("{}:{}", show(d.get("v")), d.get_i64("n").unwrap()))
         .collect();
@@ -132,8 +208,7 @@ fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 // ── The issue's table ───────────────────────────────────────────
 
 /// `{v: 5}`, `{v: NaN}`, `{v: 1}` in the three insertion orders from #67.
-#[test]
-fn issue_67_table_is_independent_of_insertion_order() {
+fn check_issue_table(setup: Setup) {
     let five = doc! { "_id": 1, "v": 5.0 };
     let nan = doc! { "_id": 2, "v": f64::NAN };
     let one = doc! { "_id": 3, "v": 1.0 };
@@ -142,20 +217,27 @@ fn issue_67_table_is_independent_of_insertion_order() {
         vec![one.clone(), five.clone(), nan.clone()],
         vec![nan, five, one],
     ];
+    let min = format!("SELECT VALUE MIN(c.v) FROM c WHERE {WHERE_G}");
+    let max = format!("SELECT VALUE MAX(c.v) FROM c WHERE {WHERE_G}");
     for docs in inputs {
-        for index in [false, true] {
-            let db = open(index, docs.clone());
-            let ctx = format!("index={index} docs={docs:?}");
-            let asc = strs(&["NaN", "1", "5"]);
-            let desc = strs(&["5", "1", "NaN"]);
-            assert_eq!(sql_sorted(&db, "ASC"), asc, "{ctx}");
-            assert_eq!(sql_sorted(&db, "DESC"), desc, "{ctx}");
-            assert_eq!(find_sorted(&db, SortDirection::Asc), asc, "{ctx}");
-            assert_eq!(find_sorted(&db, SortDirection::Desc), desc, "{ctx}");
-            assert_eq!(groups(&db), strs(&["1:1", "5:1", "NaN:1"]), "{ctx}");
-            assert_eq!(sql_one(&db, "SELECT VALUE MIN(c.v) FROM c"), "NaN", "{ctx}");
-            assert_eq!(sql_one(&db, "SELECT VALUE MAX(c.v) FROM c"), "5", "{ctx}");
-        }
+        let db = open(setup, docs.clone());
+        let ctx = format!("{setup:?} docs={docs:?}");
+        let asc = strs(&["NaN", "1", "5"]);
+        let desc = strs(&["5", "1", "NaN"]);
+        assert_eq!(sql_sorted(&db, setup, "ASC"), asc, "{ctx}");
+        assert_eq!(sql_sorted(&db, setup, "DESC"), desc, "{ctx}");
+        assert_eq!(find_sorted(&db, setup, SortDirection::Asc), asc, "{ctx}");
+        assert_eq!(find_sorted(&db, setup, SortDirection::Desc), desc, "{ctx}");
+        assert_eq!(groups(&db, setup), strs(&["1:1", "5:1", "NaN:1"]), "{ctx}");
+        assert_eq!(sql_one(&db, setup, &min), "NaN", "{ctx}");
+        assert_eq!(sql_one(&db, setup, &max), "5", "{ctx}");
+    }
+}
+
+#[test]
+fn issue_67_table_is_independent_of_insertion_order() {
+    for setup in SETUPS {
+        check_issue_table(setup);
     }
 }
 
@@ -186,28 +268,31 @@ const MIXED_ASC: [&str; 15] = [
     "inf",
 ];
 
-#[test]
-fn nan_sorts_below_negative_infinity_and_above_null() {
+fn check_mixed_sort(setup: Setup) {
     let mut desc = strs(&MIXED_ASC);
     desc.reverse();
     for docs in orders(&mixed_docs()) {
-        for index in [false, true] {
-            let db = open(index, docs.clone());
-            let ctx = format!("index={index} first={:?}", docs[0].get("_id"));
-            assert_eq!(sql_sorted(&db, "ASC"), strs(&MIXED_ASC), "{ctx}");
-            assert_eq!(sql_sorted(&db, "DESC"), desc, "{ctx}");
-            assert_eq!(
-                find_sorted(&db, SortDirection::Asc),
-                strs(&MIXED_ASC),
-                "{ctx}"
-            );
-            assert_eq!(find_sorted(&db, SortDirection::Desc), desc, "{ctx}");
-        }
+        let db = open(setup, docs.clone());
+        let ctx = format!("{setup:?} first={:?}", docs[0].get("_id"));
+        assert_eq!(sql_sorted(&db, setup, "ASC"), strs(&MIXED_ASC), "{ctx}");
+        assert_eq!(sql_sorted(&db, setup, "DESC"), desc, "{ctx}");
+        assert_eq!(
+            find_sorted(&db, setup, SortDirection::Asc),
+            strs(&MIXED_ASC),
+            "{ctx}"
+        );
+        assert_eq!(find_sorted(&db, setup, SortDirection::Desc), desc, "{ctx}");
     }
 }
 
 #[test]
-fn nan_is_its_own_group() {
+fn nan_sorts_below_negative_infinity_and_above_null() {
+    for setup in SETUPS {
+        check_mixed_sort(setup);
+    }
+}
+
+fn check_mixed_groups(setup: Setup) {
     let want = strs(&[
         "-2.5:1",
         "-inf:1",
@@ -221,22 +306,26 @@ fn nan_is_its_own_group() {
         "null:1",
     ]);
     for docs in orders(&mixed_docs()) {
-        for index in [false, true] {
-            let db = open(index, docs.clone());
-            assert_eq!(
-                groups(&db),
-                want,
-                "index={index} first={:?}",
-                docs[0].get("_id")
-            );
-        }
+        let db = open(setup, docs.clone());
+        assert_eq!(
+            groups(&db, setup),
+            want,
+            "{setup:?} first={:?}",
+            docs[0].get("_id")
+        );
     }
 }
 
 #[test]
-fn min_is_nan_and_max_skips_it() {
-    let min = "SELECT VALUE MIN(c.v) FROM c WHERE IS_NUMBER(c.v)";
-    let max = "SELECT VALUE MAX(c.v) FROM c WHERE IS_NUMBER(c.v)";
+fn nan_is_its_own_group() {
+    for setup in SETUPS {
+        check_mixed_groups(setup);
+    }
+}
+
+fn check_min_max(setup: Setup) {
+    let min = format!("SELECT VALUE MIN(c.v) FROM c WHERE {WHERE_G} AND IS_NUMBER(c.v)");
+    let max = format!("SELECT VALUE MAX(c.v) FROM c WHERE {WHERE_G} AND IS_NUMBER(c.v)");
     let cases: [(Vec<Bson>, &str, &str); 4] = [
         (
             vec![Bson::Int32(3), Bson::Double(f64::NAN), Bson::Int64(7)],
@@ -270,12 +359,37 @@ fn min_is_nan_and_max_skips_it() {
             .map(|(i, v)| doc! { "_id": i as i32, "v": v.clone() })
             .collect();
         for docs in orders(&docs) {
-            for index in [false, true] {
-                let db = open(index, docs.clone());
-                let ctx = format!("index={index} docs={docs:?}");
-                assert_eq!(sql_one(&db, min), want_min, "{ctx}");
-                assert_eq!(sql_one(&db, max), want_max, "{ctx}");
-            }
+            let db = open(setup, docs.clone());
+            let ctx = format!("{setup:?} docs={docs:?}");
+            assert_eq!(sql_one(&db, setup, &min), want_min, "{ctx}");
+            assert_eq!(sql_one(&db, setup, &max), want_max, "{ctx}");
+        }
+    }
+}
+
+#[test]
+fn min_is_nan_and_max_skips_it() {
+    for setup in SETUPS {
+        check_min_max(setup);
+    }
+}
+
+/// MIN/MAX order NaN below the numbers, but other types still take part by
+/// type rank: null ranks below every number, so it is the MIN.
+#[test]
+fn min_max_over_null_nan_and_a_number() {
+    let docs = vec![
+        doc! { "_id": 1, "v": Bson::Null },
+        doc! { "_id": 2, "v": f64::NAN },
+        doc! { "_id": 3, "v": 5 },
+    ];
+    let min = format!("SELECT VALUE MIN(c.v) FROM c WHERE {WHERE_G}");
+    let max = format!("SELECT VALUE MAX(c.v) FROM c WHERE {WHERE_G}");
+    for setup in SETUPS {
+        for docs in orders(&docs) {
+            let db = open(setup, docs.clone());
+            assert_eq!(sql_one(&db, setup, &min), "null", "{setup:?}");
+            assert_eq!(sql_one(&db, setup, &max), "5", "{setup:?}");
         }
     }
 }
@@ -289,26 +403,88 @@ fn grouped_min_max_with_nan() {
         doc! { "_id": 3, "g": "b", "v": 9_i64 },
         doc! { "_id": 4, "g": "b", "v": -1.5 },
     ];
-    for docs in orders(&docs) {
-        for index in [false, true] {
-            let db = open(index, docs.clone());
-            let mut got: Vec<String> = sql_docs(
-                &db,
-                "SELECT c.g AS g, MIN(c.v) AS lo, MAX(c.v) AS hi FROM c GROUP BY c.g",
-            )
-            .iter()
-            .map(|d| {
-                format!(
-                    "{}:{}..{}",
-                    d.get_str("g").unwrap(),
-                    show(d.get("lo")),
-                    show(d.get("hi"))
-                )
-            })
-            .collect();
+    let sql = "SELECT c.g AS g, MIN(c.v) AS lo, MAX(c.v) AS hi FROM c \
+               WHERE c.g >= 'a' GROUP BY c.g";
+    for setup in SETUPS {
+        for docs in orders(&docs) {
+            let db = open(setup, docs.clone());
+            let mut got: Vec<String> = sql_docs(&db, setup, sql)
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}:{}..{}",
+                        d.get_str("g").unwrap(),
+                        show(d.get("lo")),
+                        show(d.get("hi"))
+                    )
+                })
+                .collect();
             got.sort();
-            assert_eq!(got, strs(&["a:NaN..4", "b:-1.5..9"]), "index={index}");
+            assert_eq!(got, strs(&["a:NaN..4", "b:-1.5..9"]), "{setup:?}");
         }
+    }
+}
+
+// ── NaN in the second sort key ──────────────────────────────────
+
+fn multi_key_docs() -> Vec<Document> {
+    vec![
+        doc! { "_id": 1, "g": "a", "v": 5 },
+        doc! { "_id": 2, "g": "b", "v": f64::NAN },
+        doc! { "_id": 3, "g": "a", "v": f64::NAN },
+        doc! { "_id": 4, "g": "b", "v": Bson::Null },
+        doc! { "_id": 5, "g": "a", "v": 1.0 },
+        doc! { "_id": 6, "g": "b" },
+        doc! { "_id": 7, "g": "a", "v": f64::NEG_INFINITY },
+        doc! { "_id": 8, "g": "b", "v": 2_i64 },
+        doc! { "_id": 9, "g": "b", "v": -f64::NAN },
+    ]
+}
+
+const MULTI_ASC: [&str; 9] = [
+    "a/NaN",
+    "a/-inf",
+    "a/1",
+    "a/5",
+    "b/missing",
+    "b/null",
+    "b/NaN",
+    "b/NaN",
+    "b/2",
+];
+
+fn check_multi_key(setup: Setup) {
+    use SortDirection::{Asc, Desc};
+    let mut desc = strs(&MULTI_ASC);
+    desc.reverse();
+    let gv = |rows: Vec<Document>| -> Vec<String> {
+        rows.iter()
+            .map(|d| format!("{}/{}", show(d.get("g")), show(d.get("v"))))
+            .collect()
+    };
+    let sql = |dir: &str| {
+        format!("SELECT c.g, c.v FROM c WHERE c.g >= 'a' ORDER BY c.g {dir}, c.v {dir}")
+    };
+    let filter = || doc! { "g": { "$gte": "a" } };
+    for docs in orders(&multi_key_docs()) {
+        let db = open(setup, docs.clone());
+        let ctx = format!("{setup:?} first={:?}", docs[0].get("_id"));
+        assert_eq!(
+            gv(sql_docs(&db, setup, &sql("ASC"))),
+            strs(&MULTI_ASC),
+            "{ctx}"
+        );
+        assert_eq!(gv(sql_docs(&db, setup, &sql("DESC"))), desc, "{ctx}");
+        let find = |dir| gv(find_rows(&db, setup, filter(), &[("g", dir), ("v", dir)]));
+        assert_eq!(find(Asc), strs(&MULTI_ASC), "{ctx}");
+        assert_eq!(find(Desc), desc, "{ctx}");
+    }
+}
+
+#[test]
+fn nan_in_the_second_sort_key() {
+    for setup in SETUPS {
+        check_multi_key(setup);
     }
 }
 
@@ -321,30 +497,82 @@ fn sorted_distinct_puts_nan_first() {
         doc! { "_id": 3, "v": 1.5 },
         doc! { "_id": 4, "v": f64::NEG_INFINITY },
     ];
-    for docs in orders(&docs) {
-        for index in [false, true] {
-            let db = open(index, docs.clone());
+    for setup in SETUPS {
+        for docs in orders(&docs) {
+            let db = open(setup, docs.clone());
             let txn = db.begin(true).unwrap();
             for (dir, want) in [
                 (SortDirection::Asc, ["NaN", "-inf", "1.5", "5"]),
                 (SortDirection::Desc, ["5", "1.5", "-inf", "NaN"]),
             ] {
-                let got: Vec<String> = db
-                    .collection("t")
-                    .find(doc! {})
-                    .distinct("v")
-                    .sort(dir)
+                let coll = db.collection("t");
+                let q = coll.find(filter_g()).distinct("v").sort(dir);
+                let got: Vec<String> = q
                     .iter_raw(&txn)
                     .unwrap()
                     .map(|r| show(Some(&Bson::try_from(r.unwrap()).unwrap())))
                     .collect();
-                assert_eq!(got, strs(&want), "index={index} {dir:?}");
+                assert_eq!(got, strs(&want), "{setup:?} {dir:?}");
             }
         }
     }
 }
 
+/// DISTINCT dedups by exact stored value, not by the ordering's equality:
+/// two NaN payloads, and `1` vs `1.0`, stay distinct, while GROUP BY merges
+/// them.
+#[test]
+fn distinct_keeps_nan_payloads_and_widths_apart() {
+    let docs = vec![
+        doc! { "_id": 1, "v": f64::NAN },
+        doc! { "_id": 2, "v": -f64::NAN },
+        doc! { "_id": 3, "v": 1 },
+        doc! { "_id": 4, "v": 1.0 },
+    ];
+    for setup in SETUPS {
+        let db = open(setup, docs.clone());
+        let sql = format!("SELECT DISTINCT VALUE c.v FROM c WHERE {WHERE_G}");
+        let mut got: Vec<String> = sql_rows(&db, setup, &sql)
+            .iter()
+            .map(|b| show(Some(b)))
+            .collect();
+        got.sort();
+        assert_eq!(got, strs(&["1", "1", "NaN", "NaN"]), "{setup:?}");
+        assert_eq!(groups(&db, setup), strs(&["1:2", "NaN:2"]), "{setup:?}");
+    }
+}
+
+// ── Compound [g, v] index: blocked on #18 ───────────────────────
+
+#[test]
+#[ignore = "issue #18 / PR #60: compound index has no entry for a NaN component"]
+fn compound_g_v_index_orders_nan_like_a_scan() {
+    check_issue_table(Setup::GV);
+    check_mixed_sort(Setup::GV);
+    check_mixed_groups(Setup::GV);
+    check_min_max(Setup::GV);
+    check_multi_key(Setup::GV);
+}
+
 // ── WHERE with NaN: unchanged by #67 ────────────────────────────
+
+/// Seed `t` with `docs`, optionally indexing `v` itself (the WHERE pins need
+/// the NaN-bound behaviour of an index on the compared field).
+fn open_v(index: bool, docs: Vec<Document>) -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("t").execute(&txn).unwrap();
+    if index {
+        db.collection("t")
+            .indexes()
+            .create("v", IndexOptions::default())
+            .execute(&txn)
+            .unwrap();
+    }
+    db.collection("t").insert_many(docs).execute(&txn).unwrap();
+    txn.commit().unwrap();
+    db
+}
 
 fn where_docs() -> Vec<Document> {
     vec![
@@ -441,7 +669,7 @@ fn where_with_nan_is_unchanged_find() {
     ];
     for (filter, unindexed, indexed) in cases {
         for (index, want) in [(false, unindexed), (true, indexed)] {
-            let db = open(index, where_docs());
+            let db = open_v(index, where_docs());
             check(
                 find_ids(&db, &filter),
                 want,
@@ -491,7 +719,7 @@ fn where_with_nan_is_unchanged_sql() {
     ];
     for (pred, unindexed, indexed) in cases {
         for (index, want) in [(false, unindexed), (true, indexed)] {
-            let db = open(index, where_docs());
+            let db = open_v(index, where_docs());
             check(sql_ids(&db, pred), want, &format!("index={index} {pred}"));
         }
     }
