@@ -235,7 +235,8 @@ scalar or null (`"a.b"` where `a` is a string), is a type mismatch.
 ```
 Renames a field by setting the new path from the old value, then unsetting the old
 field. If the old field is missing, nothing changes: an existing field at the new
-path is kept.
+path is kept. Renaming from a path through a scalar or null (`"a.b"` where `a` is
+a string) is a type mismatch, and the target is kept.
 
 ### Type mismatches
 
@@ -252,10 +253,10 @@ these as `TypeMismatch`, `BadValue` or `PathNotViable`; Slate has one variant.
 | `$push` / `$lpush` / `$pop` | not an array (null included) | type mismatch |
 | any operator but `$unset`, on `"a.b"` | `a` a scalar or null | type mismatch |
 | any operator, on `"tags.0"` or `"tags.x"` | `tags` an array | type mismatch (until array-element paths land) |
-| `$unset` on `"a.b"` | `a` a scalar | no change (but `$pop` there is a type mismatch, as above) |
+| `$unset` on `"a.b"` | `a` a scalar | no change (`$pop` and `$rename` from `"a.b"` are type mismatches, as above) |
 | `$inc` / `$push` / `$lpush` / `$set` | missing | creates the field (and parents) |
 | `$pop` / `$unset` | missing | no change |
-| `$rename` from a missing field | — | no change |
+| `$rename` from a missing field (or a path through one) | — | no change; the target is kept |
 
 **One document is all or nothing.** The error is raised while the new document
 is built, before it is written, so a document with one failing operator keeps

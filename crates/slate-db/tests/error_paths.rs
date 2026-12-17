@@ -490,6 +490,10 @@ fn type_mismatches() -> Vec<(Document, &'static str, &'static str, &'static str)
         (doc! { "$inc": { "s.x": 1 } }, "$inc", "s", "string"),
         (doc! { "$push": { "n.x": 1 } }, "$push", "n", "int"),
         (doc! { "$rename": { "n": "s.x" } }, "$rename", "s", "string"),
+        // `$rename` from a path through a scalar; the target `n` is kept.
+        (doc! { "$rename": { "s.x": "y" } }, "$rename", "s", "string"),
+        (doc! { "$rename": { "s.x": "n" } }, "$rename", "s", "string"),
+        (doc! { "$rename": { "z.x": "n" } }, "$rename", "z", "null"),
         // A path into an array, until array-element paths land (#53).
         (doc! { "$set": { "tags.0": "z" } }, "$set", "tags", "array"),
         (doc! { "$set": { "tags.4": "z" } }, "$set", "tags", "array"),
@@ -576,6 +580,11 @@ fn check_missing_field_updates<S: Store + Send + Sync + 'static>(
             Some(Bson::String("str".into())),
         ),
         (doc! { "$unset": { "missing.x": "" } }, "missing", None),
+        (
+            doc! { "$rename": { "missing.x": "n" } },
+            "n",
+            Some(Bson::Int32(5)),
+        ),
     ];
     for (update, path, want) in cases {
         for (i, update) in on_both_paths(&update).into_iter().enumerate() {
