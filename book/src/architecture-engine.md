@@ -83,7 +83,7 @@ Two levels, think dynamic linking:
 - **The bag (code)** — a flat, database-scoped `name -> Arc<dyn Role>` map, populated by `register(name, closure)` (no transaction) or the pre-open `with_udf` / `with_validator` / `with_trigger`. This is the *shared library*: one function, reused everywhere.
 - **The binding (intent)** — a per-collection, durable `(cf, collection, name) -> func_name` mapping in the catalog, written by `create(name, func)` (transactional) and stored as a `runtime_tag::NATIVE` row whose bytes are the target function name. This is the *symbol reference*.
 
-Resolution links the two — a binding's target name is looked up in the bag at plan build (UDFs) or once per query (validators, triggers). A dangling binding (bound but never registered) is an unresolved symbol: a UDF fails its query, a validator or trigger aborts the write (fail-safe). Every role runs behind a `catch_unwind` panic boundary, so user code at the seam can't violate the no-panic contract.
+Resolution links the two — a binding's target name is looked up in the bag once per query (for UDFs, when the query's expressions are compiled). An unbound `udf.NAME` fails at plan time. A dangling binding (bound but never registered) is an unresolved symbol: a UDF fails its query when a row is evaluated, a validator or trigger aborts the write (fail-safe). Every role runs behind a `catch_unwind` panic boundary, so user code at the seam can't violate the no-panic contract.
 
 ### Per-role contracts
 

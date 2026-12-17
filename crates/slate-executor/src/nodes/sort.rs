@@ -3,8 +3,9 @@
 //! A *blocking* transform: it buffers the whole source, evaluates each row's
 //! sort keys against the row environment with the shared evaluator,
 //! sorts, then emits. The keys are compiled once per execution (see
-//! `raweval::compile`), so they resolve `udf.*` calls exactly as `WHERE` does. Because it consumes the source eagerly (which can fail),
-//! its `execute` is fallible. The value ordering is `slate_eval::eval::order_values`
+//! `raweval::compile`), so they resolve `udf.*` calls exactly as `WHERE` does.
+//! Because it consumes the source eagerly (which can fail), its `execute` is
+//! fallible. The value ordering is `slate_eval::eval::order_values`
 //! — the one definition shared with the in-memory engine, so `ORDER BY` can't
 //! drift.
 
