@@ -11,7 +11,8 @@
 //!
 //! ```text
 //! dump/
-//!   manifest.bson            ← collection defs: pk_path, ttl_path, indexes (+unique)
+//!   manifest.bson            ← collection defs: key paths, every index with its
+//!                              options, and the validator / trigger / UDF bindings
 //!   <cf>.<collection>.bson   ← one document stream per collection
 //! ```
 //!
@@ -22,24 +23,51 @@
 //!
 //! ## Indexes are rebuilt, not dumped
 //!
-//! The manifest records *which* fields are indexed, but index entries are never
-//! written to the dump. On import the collection is recreated with its index
-//! definitions and the documents are re-inserted, so the engine builds correctly
-//! encoded index entries for the *target* backend's current encoding version —
+//! The manifest records every index definition — secondary indexes with their
+//! component fields and uniqueness, vector indexes with their dimensionality,
+//! metric and element width — but index entries are never written to the dump.
+//! On import the collection is recreated with its index definitions and the
+//! documents are re-inserted, so the engine builds correctly encoded index entries for the *target* backend's current encoding version —
 //! the same "records are the source of truth" rebuild the index-encoding
 //! migration and [`repair`](crate::Database::repair) already rely on. That keeps
 //! the dump small and means an import can never carry stale index encodings.
+//!
+//! ## Bindings are recreated by name
+//!
+//! Validator, trigger and UDF bindings are stored as `(name, native function
+//! name)` pairs — the same symbol table `validators().list()` etc. return. Native
+//! code never travels in a dump: the importing process must register the same
+//! functions (`DatabaseBuilder::with_validator` / `with_trigger` / `with_udf`).
+//! A binding whose target is not registered is still recreated, exactly like
+//! binding to an unregistered function by hand — it is reported by
+//! [`Database::dangling_bindings`](crate::Database::dangling_bindings) and a
+//! dangling validator or trigger blocks writes to its collection (fail-safe).
+//!
+//! Bindings are recreated after the collection's documents are loaded, and take
+//! effect from the next transaction: the dumped documents are restored as data,
+//! so validators do not re-judge them and triggers do not re-fire.
+//!
+//! ## Format versions
+//!
+//! Version 2 (current) carries the full definition above. Version 1 dumps
+//! recorded only index identities plus the unique subset, and no vector indexes
+//! or bindings; they still import, with each identity split back into its
+//! component fields.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use slate_engine::{Catalog, VectorIndexSpec};
 use slate_store::Store;
 
 use crate::Database;
 use crate::error::DbError;
-use crate::v2::IndexOptions;
+use crate::v2::{
+    IndexOptions, TriggerFunction, UdfFunction, ValidatorFunction, VectorIndexOptions,
+};
 
 /// File name of the manifest within a dump directory.
 const MANIFEST_FILE: &str = "manifest.bson";
@@ -116,23 +144,55 @@ impl ImportReport {
 }
 
 /// One collection's full definition in the manifest. Everything import needs to
-/// recreate the collection before reloading its documents — its key paths and
-/// the fields it indexes (with the unique subset called out).
+/// recreate the collection before reloading its documents: its key paths, every
+/// index with its options, and its validator / trigger / UDF bindings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionDef {
     pub cf: String,
     pub name: String,
     pub pk_path: String,
     pub ttl_path: String,
-    /// Every indexed field (including the unique ones and the TTL path's index).
-    pub indexes: Vec<String>,
-    /// The subset of `indexes` that enforce uniqueness.
-    pub unique_indexes: Vec<String>,
+    /// Every secondary index, single-field or compound (including the TTL
+    /// path's index).
+    pub indexes: Vec<IndexDef>,
+    /// Every flat vector index, with its dimensionality, metric and element
+    /// width.
+    pub vector_indexes: Vec<VectorIndexSpec>,
+    /// Validator bindings.
+    pub validators: Vec<BindingDef>,
+    /// Trigger bindings.
+    pub triggers: Vec<BindingDef>,
+    /// UDF bindings (`udf.<name>` → native function).
+    pub functions: Vec<BindingDef>,
+}
+
+/// A secondary index definition: its component fields (one for a single-field
+/// index, several for a compound one, in key order) and whether it is unique.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexDef {
+    pub fields: Vec<String>,
+    pub unique: bool,
+}
+
+/// A native binding: the binding's `name` and the native function it targets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingDef {
+    pub name: String,
+    pub func: String,
+}
+
+impl BindingDef {
+    fn from_pairs(pairs: Vec<(String, String)>) -> Vec<Self> {
+        pairs
+            .into_iter()
+            .map(|(name, func)| Self { name, func })
+            .collect()
+    }
 }
 
 /// The catalog half of a dump: every collection's definition. Serialized to
-/// `manifest.bson`. Versioned so a future format change can be detected rather
-/// than misread.
+/// `manifest.bson`. Versioned so a format change is detected rather than
+/// misread; see the module docs for what each version carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     /// Format version. Bumped only on an incompatible layout change.
@@ -141,10 +201,60 @@ pub struct Manifest {
 }
 
 /// Current manifest format version.
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
+
+/// The version-1 manifest: index identities (compound ones joined with
+/// `\x01`) plus the unique subset, and nothing else. Read-only — kept so older
+/// dumps still import.
+#[derive(Debug, Deserialize)]
+struct ManifestV1 {
+    collections: Vec<CollectionDefV1>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CollectionDefV1 {
+    cf: String,
+    name: String,
+    pk_path: String,
+    ttl_path: String,
+    indexes: Vec<String>,
+    unique_indexes: Vec<String>,
+}
+
+impl From<CollectionDefV1> for CollectionDef {
+    fn from(v1: CollectionDefV1) -> Self {
+        let unique: HashSet<&str> = v1.unique_indexes.iter().map(String::as_str).collect();
+        let indexes = v1
+            .indexes
+            .iter()
+            .map(|identity| IndexDef {
+                fields: slate_engine::split_index_fields(identity),
+                unique: unique.contains(identity.as_str()),
+            })
+            .collect();
+        CollectionDef {
+            cf: v1.cf,
+            name: v1.name,
+            pk_path: v1.pk_path,
+            ttl_path: v1.ttl_path,
+            indexes,
+            vector_indexes: Vec::new(),
+            validators: Vec::new(),
+            triggers: Vec::new(),
+            functions: Vec::new(),
+        }
+    }
+}
+
+/// Just the `version` field, decoded first to pick the layout to read.
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u32,
+}
 
 impl Manifest {
-    /// Read and decode a manifest from `dir/manifest.bson`.
+    /// Read and decode a manifest from `dir/manifest.bson`, upgrading an older
+    /// format version to the current in-memory shape.
     fn read(dir: &Path) -> Result<Self, DbError> {
         let path = dir.join(MANIFEST_FILE);
         let mut bytes = Vec::new();
@@ -153,15 +263,26 @@ impl Manifest {
             .map_err(|e| {
                 DbError::InvalidDocument(format!("cannot read {}: {e}", path.display()))
             })?;
-        let manifest: Manifest = bson::deserialize_from_slice(&bytes)
-            .map_err(|e| DbError::InvalidDocument(format!("malformed manifest: {e}")))?;
-        if manifest.version != MANIFEST_VERSION {
-            return Err(DbError::InvalidDocument(format!(
-                "unsupported dump format version {} (expected {MANIFEST_VERSION})",
-                manifest.version
-            )));
+        let malformed =
+            |e: bson::error::Error| DbError::InvalidDocument(format!("malformed manifest: {e}"));
+        let probe: VersionProbe = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
+        match probe.version {
+            MANIFEST_VERSION => bson::deserialize_from_slice(&bytes).map_err(malformed),
+            1 => {
+                let v1: ManifestV1 = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
+                Ok(Manifest {
+                    version: MANIFEST_VERSION,
+                    collections: v1
+                        .collections
+                        .into_iter()
+                        .map(CollectionDef::from)
+                        .collect(),
+                })
+            }
+            other => Err(DbError::InvalidDocument(format!(
+                "unsupported dump format version {other} (expected 1 or {MANIFEST_VERSION})"
+            ))),
         }
-        Ok(manifest)
     }
 
     /// Serialize and write the manifest to `dir/manifest.bson`.
@@ -218,16 +339,8 @@ impl<S: Store> Database<S> {
         let mut defs = Vec::with_capacity(targets.len());
         let mut report = Vec::with_capacity(targets.len());
         for (cf, name) in &targets {
-            let schema = self.cf(cf).collection(name).schema(&txn)?;
+            defs.push(collection_def(self, &txn, cf, name)?);
             let count = write_collection_stream(dir, self, &txn, cf, name)?;
-            defs.push(CollectionDef {
-                cf: schema.cf,
-                name: schema.name,
-                pk_path: schema.pk_path,
-                ttl_path: schema.ttl_path,
-                indexes: schema.indexes,
-                unique_indexes: schema.unique_indexes,
-            });
             // Clone the two name strings into the report; `cf`/`name` are
             // borrowed from `targets` and still needed by later iterations.
             report.push((cf.clone(), name.clone(), count));
@@ -249,12 +362,14 @@ impl<S: Store> Database<S> {
     /// Import a logical dump from `dir` into this database.
     ///
     /// Reads `manifest.bson`, recreates each collection with its full definition
-    /// (key paths and indexes, including unique ones), then streams the dumped
-    /// documents back in — the engine rebuilds correctly-encoded index entries
-    /// for *this* backend as the documents land. The whole import runs in one
+    /// (key paths, secondary / compound / unique indexes and vector indexes),
+    /// then streams the dumped documents back in — the engine rebuilds
+    /// correctly-encoded index entries for *this* backend as the documents land. The whole import runs in one
     /// write transaction, so any failure (a malformed stream, a unique violation,
     /// an unexpected collision) rolls the entire import back rather than leaving
-    /// it half-applied.
+    /// it half-applied. Finally the collection's validator, trigger and UDF
+    /// bindings are recreated by name; see the module docs for how an
+    /// unregistered target behaves.
     ///
     /// A collection that already exists is reused (its definition is taken as
     /// given, the manifest's is not re-applied); [`ImportOptions::on_collision`]
@@ -282,12 +397,20 @@ impl<S: Store> Database<S> {
 
             // Clone the names to build a lookup key; the `HashSet` is keyed by
             // owned `(String, String)` and `def` is borrowed and reused below.
-            if !existing.contains(&(def.cf.clone(), def.name.clone())) {
+            let created = !existing.contains(&(def.cf.clone(), def.name.clone()));
+            if created {
                 create_collection_from_def(self, &txn, def)?;
             }
 
             let count =
                 read_collection_stream(dir, self, &txn, &def.cf, &def.name, options.on_collision)?;
+
+            // Bindings land after the documents: the dump is restored as data,
+            // not re-validated or re-triggered. (They take effect from the next
+            // transaction either way — the hook snapshot is frozen at `begin`.)
+            if created {
+                create_bindings_from_def(self, &txn, def)?;
+            }
             // Clone the names into the report; `def` is borrowed from the
             // manifest and reused by the remaining iterations.
             report.push((def.cf.clone(), def.name.clone(), count));
@@ -300,10 +423,43 @@ impl<S: Store> Database<S> {
     }
 }
 
+/// Read one collection's full definition from the catalog within `txn`.
+fn collection_def<S: Store>(
+    db: &Database<S>,
+    txn: &crate::database::Transaction<'_, S>,
+    cf: &str,
+    name: &str,
+) -> Result<CollectionDef, DbError> {
+    let handle = txn.engine_txn().collection(cf, name)?;
+    let unique: HashSet<&str> = handle.unique_indexes().iter().map(String::as_str).collect();
+    let indexes = handle
+        .indexes()
+        .iter()
+        .map(|identity| IndexDef {
+            fields: slate_engine::split_index_fields(identity),
+            unique: unique.contains(identity.as_str()),
+        })
+        .collect();
+    let collection = db.cf(cf).collection(name);
+    Ok(CollectionDef {
+        cf: handle.cf_name().to_string(),
+        name: handle.name().to_string(),
+        pk_path: handle.pk_path().to_string(),
+        ttl_path: handle.ttl_path().to_string(),
+        indexes,
+        // The specs are owned by the catalog snapshot; the manifest needs its
+        // own copy to serialize (one small struct per vector index).
+        vector_indexes: handle.vector_indexes().to_vec(),
+        validators: BindingDef::from_pairs(collection.validators().list(txn)?),
+        triggers: BindingDef::from_pairs(collection.triggers().list(txn)?),
+        functions: BindingDef::from_pairs(collection.functions().list(txn)?),
+    })
+}
+
 /// Recreate a collection from its manifest definition: the collection itself,
-/// then every index (unique ones as unique). The TTL path's index is auto-created
-/// by `create_collection`; creating it again is harmless (`IndexExists` is
-/// ignored by `create_collection`, and we skip it here too).
+/// then every secondary index (compound ones from their component fields,
+/// unique ones as unique) and every vector index with its options. The TTL
+/// path's index is auto-created by `create_collection`, so it is skipped here.
 fn create_collection_from_def<S: Store>(
     db: &Database<S>,
     txn: &crate::database::Transaction<'_, S>,
@@ -316,22 +472,56 @@ fn create_collection_from_def<S: Store>(
         .ttl_path(&def.ttl_path)
         .execute(txn)?;
 
-    let unique: std::collections::HashSet<&str> =
-        def.unique_indexes.iter().map(String::as_str).collect();
-    for field in &def.indexes {
+    let collection = db.cf(&def.cf).collection(&def.name);
+    let indexes = collection.indexes();
+    for index in &def.indexes {
         // The TTL index is auto-created with the collection; don't redefine it.
-        if field == &def.ttl_path {
+        if let [field] = index.fields.as_slice()
+            && field == &def.ttl_path
+        {
             continue;
         }
-        let options = if unique.contains(field.as_str()) {
+        let options = if index.unique {
             IndexOptions::unique()
         } else {
             IndexOptions::default()
         };
-        db.cf(&def.cf)
-            .collection(&def.name)
-            .indexes()
-            .create(field.as_str(), options)
+        indexes
+            .create(index.fields.as_slice(), options)
+            .execute(txn)?;
+    }
+    for spec in &def.vector_indexes {
+        let options = VectorIndexOptions::new(spec.dims, spec.metric, spec.dtype);
+        indexes.create(spec.path.as_str(), options).execute(txn)?;
+    }
+    Ok(())
+}
+
+/// Recreate a collection's validator, trigger and UDF bindings by name. A
+/// target that isn't registered in this process is bound anyway — bindings are
+/// lazy — and surfaces through `Database::dangling_bindings`.
+fn create_bindings_from_def<S: Store>(
+    db: &Database<S>,
+    txn: &crate::database::Transaction<'_, S>,
+    def: &CollectionDef,
+) -> Result<(), DbError> {
+    let collection = db.cf(&def.cf).collection(&def.name);
+    for b in &def.validators {
+        collection
+            .validators()
+            .create(&b.name, ValidatorFunction::from_name(&b.func))
+            .execute(txn)?;
+    }
+    for b in &def.triggers {
+        collection
+            .triggers()
+            .create(&b.name, TriggerFunction::from_name(&b.func))
+            .execute(txn)?;
+    }
+    for b in &def.functions {
+        collection
+            .functions()
+            .create(&b.name, UdfFunction::from_name(&b.func))
             .execute(txn)?;
     }
     Ok(())
@@ -876,6 +1066,70 @@ mod tests {
         let dst = mem_db();
         let err = dst.import(dir.path(), ImportOptions::default());
         assert!(matches!(err, Err(DbError::InvalidDocument(_))));
+    }
+
+    #[test]
+    fn imports_a_version_1_manifest() {
+        // A dump written before the format carried index options and bindings:
+        // index identities (a compound one joined with `\x01`) plus the unique
+        // subset. It must still import, with the compound identity split back
+        // into its components.
+        let dir = tempfile::tempdir().unwrap();
+        let compound = crate::join_index_fields(&["org".to_string(), "handle".to_string()]);
+        let manifest = doc! {
+            "version": 1,
+            "collections": [{
+                "cf": DEFAULT_CF, "name": "people", "pk_path": "_id", "ttl_path": "ttl",
+                "indexes": ["ttl", "city", compound.as_str()],
+                "unique_indexes": [compound.as_str()],
+            }],
+        };
+        std::fs::write(
+            dir.path().join(MANIFEST_FILE),
+            bson::serialize_to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let mut stream = Vec::new();
+        for d in [
+            doc! { "_id": "1", "city": "London", "org": "o1", "handle": "ada" },
+            doc! { "_id": "2", "city": "York", "org": "o2", "handle": "ada" },
+        ] {
+            stream.extend(bson::serialize_to_vec(&d).unwrap());
+        }
+        std::fs::write(
+            dir.path().join(stream_file_name(DEFAULT_CF, "people")),
+            stream,
+        )
+        .unwrap();
+
+        let dst = mem_db();
+        let report = dst.import(dir.path(), ImportOptions::default()).unwrap();
+        assert_eq!(report.total_documents(), 2);
+
+        let txn = dst.begin(false).unwrap();
+        let schema = dst.collection("people").schema(&txn).unwrap();
+        assert_eq!(schema.indexes.len(), 3);
+        assert_eq!(schema.unique_indexes, vec![compound.clone()]);
+        let plan = dst
+            .collection("people")
+            .query("SELECT VALUE c._id FROM c WHERE c.org = 'o1' AND c.handle = 'ada'")
+            .explain(&txn)
+            .unwrap();
+        assert!(plan.contains("CompoundIndexScan"), "{plan}");
+        let err = dst
+            .collection("people")
+            .insert_one(doc! { "_id": "3", "org": "o1", "handle": "ada" })
+            .execute(&txn);
+        assert!(matches!(err, Err(DbError::UniqueViolation { .. })));
+        txn.rollback().unwrap();
+
+        // Re-exporting writes the current version (read the raw field: `read`
+        // would report an upgraded v1 as current too).
+        let out = tempfile::tempdir().unwrap();
+        dst.export(out.path(), ExportOptions::default()).unwrap();
+        let bytes = std::fs::read(out.path().join(MANIFEST_FILE)).unwrap();
+        let probe: VersionProbe = bson::deserialize_from_slice(&bytes).unwrap();
+        assert_eq!(probe.version, MANIFEST_VERSION);
     }
 
     #[test]

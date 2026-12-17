@@ -118,6 +118,16 @@ pub struct VectorIndexOptions {
 }
 
 impl VectorIndexOptions {
+    /// Options from an explicit element width — for rebuilding a stored
+    /// definition (logical import), where the width is data, not a call site.
+    pub(crate) fn new(dims: u32, metric: VectorMetric, dtype: VectorDataType) -> Self {
+        Self {
+            dims,
+            metric,
+            dtype,
+        }
+    }
+
     /// A `float32` vector index of `dims` dimensions, built for `metric` — full
     /// precision, exact scan, no rescore.
     pub fn float32(dims: u32, metric: VectorMetric) -> Self {
