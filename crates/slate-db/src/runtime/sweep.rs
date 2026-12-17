@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -47,8 +47,13 @@ pub(crate) fn spawn<S: Store + Send + Sync + 'static>(
     let handle = thread::spawn(move || {
         loop {
             let (lock, cvar) = &*sweep_notify;
-            let guard = lock.lock().unwrap();
-            let _ = cvar.wait_timeout(guard, interval).unwrap();
+            // The mutex guards `()`, so a poisoned lock carries no broken state:
+            // recover the guard instead of killing the sweep thread.
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(
+                cvar.wait_timeout(guard, interval)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
             if sweep_flag.load(Ordering::Relaxed) {
                 break;
             }

@@ -38,10 +38,16 @@ pub(crate) struct CollectionMeta {
 }
 
 fn default_clock() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
+    millis_since_epoch(SystemTime::now())
+}
+
+/// Millis since the Unix epoch, negative for times before 1970 (e.g. a board
+/// without an RTC that booted before syncing its clock) instead of panicking.
+fn millis_since_epoch(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(since) => since.as_millis() as i64,
+        Err(before) => -(before.duration().as_millis() as i64),
+    }
 }
 
 // ── KvEngine ───────────────────────────────────────────────────
@@ -113,5 +119,23 @@ impl<S: Store> crate::traits::Engine for KvEngine<S> {
             now_millis,
             catalog_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn millis_since_epoch_after_epoch_is_positive() {
+        let t = UNIX_EPOCH + Duration::from_millis(1_234);
+        assert_eq!(millis_since_epoch(t), 1_234);
+    }
+
+    #[test]
+    fn millis_since_epoch_before_epoch_is_negative_not_a_panic() {
+        let t = UNIX_EPOCH - Duration::from_millis(5_000);
+        assert_eq!(millis_since_epoch(t), -5_000);
     }
 }
