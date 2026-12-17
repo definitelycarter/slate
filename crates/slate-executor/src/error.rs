@@ -3,13 +3,17 @@
 use std::fmt;
 
 use slate_engine::EngineError;
-use slate_eval::EvalError;
+use slate_eval::{ApplyError, EvalError, TypeMismatch};
 use slate_rawbson::RawMergeError;
 
 /// An error raised while executing a plan.
 #[derive(Debug)]
 pub enum ExecError {
     Eval(EvalError),
+    /// An update operator met a stored value of the wrong type (`$inc` on a
+    /// string, `$push` onto a non-array, a dotted path through a non-document).
+    /// Raised before the document is written, so it is left unchanged.
+    TypeMismatch(TypeMismatch),
     Engine(EngineError),
     Mutation(RawMergeError),
     /// A validator rejected a document, errored, or is bound to an unregistered
@@ -42,6 +46,7 @@ impl fmt::Display for ExecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ExecError::Eval(e) => write!(f, "evaluation error: {e}"),
+            ExecError::TypeMismatch(e) => write!(f, "type mismatch: {e}"),
             ExecError::Engine(e) => write!(f, "engine error: {e}"),
             ExecError::Mutation(e) => write!(f, "mutation error: {e}"),
             ExecError::Validation(m) => write!(f, "validation failed: {m}"),
@@ -75,6 +80,15 @@ impl From<RawMergeError> for ExecError {
 impl From<EvalError> for ExecError {
     fn from(e: EvalError) -> Self {
         ExecError::Eval(e)
+    }
+}
+
+impl From<ApplyError> for ExecError {
+    fn from(e: ApplyError) -> Self {
+        match e {
+            ApplyError::Eval(e) => ExecError::Eval(e),
+            ApplyError::TypeMismatch(e) => ExecError::TypeMismatch(e),
+        }
     }
 }
 

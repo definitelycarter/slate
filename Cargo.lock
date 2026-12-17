@@ -1386,6 +1386,7 @@ dependencies = [
  "serde_json",
  "slate-ast",
  "slate-engine",
+ "slate-eval",
  "slate-executor",
  "slate-planner",
  "slate-query",

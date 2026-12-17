@@ -13,7 +13,7 @@
 use bson::raw::{RawBsonRef, RawDocument};
 use slate_ast::{
     Assignment, BinOp, Expression, FromClause, FromSource, Literal, OrderByItem, Query,
-    SelectClause, SortDirection, UnaryOp,
+    SelectClause, SortDirection, UnaryOp, UpdateOp,
 };
 
 use crate::error::{Input, Result, TranslateError};
@@ -439,8 +439,8 @@ pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
             "$set" => set_op(value, &mut out)?,
             "$unset" => unset_op(value, &mut out)?,
             "$inc" => inc_op(value, &mut out)?,
-            "$push" => array_op("$push", "rpush", value, &mut out)?,
-            "$lpush" => array_op("$lpush", "lpush", value, &mut out)?,
+            "$push" => array_op("$push", value, &mut out)?,
+            "$lpush" => array_op("$lpush", value, &mut out)?,
             "$pop" => pop_op(value, &mut out)?,
             "$rename" => rename_op(value, &mut out)?,
             k if k.starts_with('$') => {
@@ -453,6 +453,7 @@ pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
             field => out.push(Assignment {
                 path: split_path(field),
                 value: value_expr(value)?,
+                op: UpdateOp::Set,
             }),
         }
     }
@@ -500,6 +501,7 @@ fn set_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
         out.push(Assignment {
             path: split_path(field.as_str()),
             value: value_expr(v)?,
+            op: UpdateOp::Set,
         });
     }
     Ok(())
@@ -511,6 +513,7 @@ fn unset_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
         out.push(Assignment {
             path: split_path(field.as_str()),
             value: undefined(),
+            op: UpdateOp::Unset,
         });
     }
     Ok(())
@@ -519,8 +522,8 @@ fn unset_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
 fn inc_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$inc")?.iter() {
         let (field, v) = entry.map_err(malformed_update)?;
-        // `INC` yields undefined for a non-numeric amount, and assigning
-        // undefined removes the field.
+        // `INC` yields undefined for a non-numeric amount; refuse it here so
+        // the update path only ever sees a type mismatch in the stored value.
         if !matches!(
             v,
             RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_)
@@ -537,13 +540,20 @@ fn inc_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
                 name: "inc".into(),
                 args: vec![path(field.as_str()), value_expr(v)?],
             },
+            op: UpdateOp::Inc,
         });
     }
     Ok(())
 }
 
-fn array_op(op: &str, func: &str, value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
-    for entry in op_subdoc(value, op)?.iter() {
+/// `$push` → `rpush(field, v)`, `$lpush` → `lpush(field, v)`.
+fn array_op(operator: &str, value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
+    let (func, op) = if operator == "$lpush" {
+        ("lpush", UpdateOp::LPush)
+    } else {
+        ("rpush", UpdateOp::Push)
+    };
+    for entry in op_subdoc(value, operator)?.iter() {
         let (field, v) = entry.map_err(malformed_update)?;
         out.push(Assignment {
             path: split_path(field.as_str()),
@@ -551,6 +561,7 @@ fn array_op(op: &str, func: &str, value: RawBsonRef, out: &mut Vec<Assignment>) 
                 name: func.into(),
                 args: vec![path(field.as_str()), value_expr(v)?],
             },
+            op,
         });
     }
     Ok(())
@@ -591,6 +602,7 @@ fn pop_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
                 name: "pop".into(),
                 args: vec![path(field.as_str())],
             },
+            op: UpdateOp::Pop,
         });
     }
     Ok(())
@@ -607,13 +619,17 @@ fn rename_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
         };
         // Set the new field from the old's current value, then remove the old.
         // (apply evaluates every RHS against the original doc, so order is moot.)
+        // A missing source makes the first value undefined; `RenameTarget` makes
+        // that a no-op rather than removing an existing target.
         out.push(Assignment {
             path: split_path(to),
             value: path(from.as_str()),
+            op: UpdateOp::RenameTarget,
         });
         out.push(Assignment {
             path: split_path(from.as_str()),
             value: undefined(),
+            op: UpdateOp::RenameSource,
         });
     }
     Ok(())
@@ -691,6 +707,41 @@ mod tests {
     /// that exact type via `Expression::Value`.
     fn lit_i(n: i32) -> Expression {
         Expression::Value(Bson::Int32(n))
+    }
+
+    #[test]
+    fn update_assignments_carry_their_operator() {
+        let update = RawDocumentBuf::try_from(&doc! {
+            "bare": 1,
+            "$set": { "a": 1 },
+            "$unset": { "b": "" },
+            "$inc": { "c": 1 },
+            "$push": { "d": 1 },
+            "$lpush": { "e": 1 },
+            "$pop": { "f": 1 },
+            "$rename": { "g": "h" },
+        })
+        .unwrap();
+        let got: Vec<(String, UpdateOp)> = update_to_assignments(&update)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.path.join("."), a.op))
+            .collect();
+        let want: Vec<(String, UpdateOp)> = [
+            ("bare", UpdateOp::Set),
+            ("a", UpdateOp::Set),
+            ("b", UpdateOp::Unset),
+            ("c", UpdateOp::Inc),
+            ("d", UpdateOp::Push),
+            ("e", UpdateOp::LPush),
+            ("f", UpdateOp::Pop),
+            ("h", UpdateOp::RenameTarget),
+            ("g", UpdateOp::RenameSource),
+        ]
+        .into_iter()
+        .map(|(p, op)| (p.to_string(), op))
+        .collect();
+        assert_eq!(got, want);
     }
 
     #[test]

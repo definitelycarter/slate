@@ -403,15 +403,9 @@ fn bad_updates_are_invalid_query_redb() {
 }
 
 /// `$inc` on a field that holds a non-number, and `$push` onto a non-array,
-/// report success and delete the field: the helpers they desugar to return
-/// `undefined` on a type mismatch, and assigning `undefined` removes a field.
-/// Mongo rejects both.
-///
-/// Ignored: `INC`/`RPUSH`/`LPUSH` are also SQL functions documented to return
-/// `undefined` on a mismatch, so making the update fail needs a design
-/// decision. See the PR that added this test.
+/// used to report success and delete the field. MongoDB rejects both and leaves
+/// the document alone, and so does Slate (#19).
 #[test]
-#[ignore = "known bug: $inc/$push on a mismatched field type delete the field"]
 fn type_mismatched_update_keeps_the_field() {
     let db = seeded(MemoryStore::new());
     let before = snapshot(&db, "t");
@@ -422,10 +416,282 @@ fn type_mismatched_update_keeps_the_field() {
     ] {
         let txn = db.begin(false).unwrap();
         let r = update_one(&db, &txn, update.clone());
-        assert!(is_invalid_query(&r), "{update:?}: {r:?}");
+        assert!(
+            matches!(r, Err(DbError::TypeMismatch { .. })),
+            "{update:?}: {r:?}"
+        );
         txn.commit().unwrap();
         assert_eq!(snapshot(&db, "t"), before, "{update:?} changed data");
     }
+}
+
+// ── Update type mismatches (#19, #30) ───────────────────────────
+
+/// `m` holds one document with a field of each type the cases below trip over.
+fn mismatch_db<S: Store + Send + Sync + 'static>(store: S) -> Database<S> {
+    let db = DatabaseBuilder::new().open(store).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("m").execute(&txn).unwrap();
+    db.collection("m")
+        .insert_many(vec![doc! {
+            "_id": 1, "s": "str", "z": Bson::Null, "b": true, "n": 5,
+            "tags": ["p", "q"], "d": { "e": 1 },
+        }])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+fn update_m<S: Store>(
+    db: &Database<S>,
+    txn: &DatabaseTransaction<'_, S>,
+    update: Document,
+) -> Result<u64, DbError> {
+    db.collection("m")
+        .find(doc! { "_id": 1 })
+        .update(update)
+        .execute(txn)
+        .map(|r| r.affected)
+}
+
+/// The update and a copy with an extra dotted `$set`, which sends the whole
+/// update down the rebuild path. Single-field updates take the in-place path,
+/// so each case runs on both.
+fn on_both_paths(update: &Document) -> [Document; 2] {
+    let mut rebuild = update.clone();
+    rebuild.insert("extra.y", 1);
+    [update.clone(), rebuild]
+}
+
+/// Each row of the tables in #19 and #30 where MongoDB returns an error, with
+/// the operator, the field holding the wrong type, and that type.
+fn type_mismatches() -> Vec<(Document, &'static str, &'static str, &'static str)> {
+    vec![
+        // `$inc` on a non-number.
+        (doc! { "$inc": { "s": 1 } }, "$inc", "s", "string"),
+        (doc! { "$inc": { "z": 1 } }, "$inc", "z", "null"),
+        (doc! { "$inc": { "b": 1 } }, "$inc", "b", "bool"),
+        (doc! { "$inc": { "d.e": 1, "s": 1 } }, "$inc", "s", "string"),
+        // `$push` / `$lpush` onto a non-array.
+        (doc! { "$push": { "s": 1 } }, "$push", "s", "string"),
+        (doc! { "$push": { "z": 1 } }, "$push", "z", "null"),
+        (doc! { "$lpush": { "s": 1 } }, "$lpush", "s", "string"),
+        (doc! { "$lpush": { "z": 1 } }, "$lpush", "z", "null"),
+        // `$pop` on a non-array.
+        (doc! { "$pop": { "s": 1 } }, "$pop", "s", "string"),
+        (doc! { "$pop": { "z": 1 } }, "$pop", "z", "null"),
+        // A dotted path through a non-document (#30).
+        (doc! { "$set": { "s.x": 1 } }, "$set", "s", "string"),
+        (doc! { "$set": { "z.x": 1 } }, "$set", "z", "null"),
+        (doc! { "$set": { "n.x": 1 } }, "$set", "n", "int"),
+        (doc! { "$inc": { "s.x": 1 } }, "$inc", "s", "string"),
+        (doc! { "$push": { "n.x": 1 } }, "$push", "n", "int"),
+        (doc! { "$rename": { "n": "s.x" } }, "$rename", "s", "string"),
+        // A path into an array, until array-element paths land (#53).
+        (doc! { "$set": { "tags.0": "z" } }, "$set", "tags", "array"),
+        (doc! { "$set": { "tags.4": "z" } }, "$set", "tags", "array"),
+        (doc! { "$set": { "tags.x": "z" } }, "$set", "tags", "array"),
+        (
+            doc! { "$unset": { "tags.0": "" } },
+            "$unset",
+            "tags",
+            "array",
+        ),
+        (doc! { "$inc": { "tags.0": 1 } }, "$inc", "tags", "array"),
+    ]
+}
+
+fn check_type_mismatches<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {
+    let (store, _dir) = make();
+    let db = mismatch_db(store);
+    let before = snapshot(&db, "m");
+    for (update, op, at, ty) in type_mismatches() {
+        for update in on_both_paths(&update) {
+            let txn = db.begin(false).unwrap();
+            let r = update_m(&db, &txn, update.clone());
+            assert!(
+                matches!(&r, Err(DbError::TypeMismatch { operator, field, found, .. })
+                    if operator == op && field == at && found == ty),
+                "{update:?}: {r:?}"
+            );
+            // Commit, so a half-applied document would show.
+            txn.commit().unwrap();
+            assert_eq!(snapshot(&db, "m"), before, "{update:?} changed data");
+        }
+    }
+}
+
+#[test]
+fn type_mismatches_leave_the_document_memory() {
+    check_type_mismatches(memory);
+}
+
+#[test]
+fn type_mismatches_leave_the_document_redb() {
+    check_type_mismatches(redb);
+}
+
+/// The rows of the tables where the field is missing, or where MongoDB quietly
+/// does nothing: each still succeeds.
+fn check_missing_field_updates<S: Store + Send + Sync + 'static>(
+    make: fn() -> (S, Option<TempDir>),
+) {
+    let (store, _dir) = make();
+    let db = mismatch_db(store);
+    let before = snapshot(&db, "m");
+    let field = |doc: &Document, path: &str| -> Option<Bson> {
+        let mut parts = path.split('.');
+        let first = doc.get(parts.next()?)?.clone();
+        parts.try_fold(first, |cur, p| cur.as_document()?.get(p).cloned())
+    };
+    // (update, path to read back, the value it should hold)
+    let cases: Vec<(Document, &str, Option<Bson>)> = vec![
+        (doc! { "$inc": { "c": 2 } }, "c", Some(Bson::Int32(2))),
+        (
+            doc! { "$push": { "l": 1 } },
+            "l",
+            Some(Bson::Array(vec![Bson::Int32(1)])),
+        ),
+        (
+            doc! { "$lpush": { "l": 1 } },
+            "l",
+            Some(Bson::Array(vec![Bson::Int32(1)])),
+        ),
+        (doc! { "$set": { "q.r": 1 } }, "q.r", Some(Bson::Int32(1))),
+        // No change: `$pop` on missing, `$rename` from missing (the target
+        // stays), `$unset` through a scalar or a missing field.
+        (doc! { "$pop": { "missing": 1 } }, "missing", None),
+        (
+            doc! { "$rename": { "missing": "s" } },
+            "s",
+            Some(Bson::String("str".into())),
+        ),
+        (
+            doc! { "$unset": { "s.x": "" } },
+            "s",
+            Some(Bson::String("str".into())),
+        ),
+        (doc! { "$unset": { "missing.x": "" } }, "missing", None),
+    ];
+    for (update, path, want) in cases {
+        for (i, update) in on_both_paths(&update).into_iter().enumerate() {
+            let txn = db.begin(false).unwrap();
+            update_m(&db, &txn, update.clone()).unwrap();
+            let doc = db
+                .collection("m")
+                .find(doc! { "_id": 1 })
+                .iter::<Document>(&txn)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(field(&doc, path), want, "{update:?}");
+            // The no-change rows leave the whole document as it was.
+            if i == 0 && want == field(&before[0], path) {
+                assert_eq!(doc, before[0], "{update:?} changed the document");
+            }
+            txn.rollback().unwrap();
+        }
+    }
+}
+
+#[test]
+fn missing_field_updates_succeed_memory() {
+    check_missing_field_updates(memory);
+}
+
+#[test]
+fn missing_field_updates_succeed_redb() {
+    check_missing_field_updates(redb);
+}
+
+/// One document is all or nothing: a good `$set` beside a failing `$inc` leaves
+/// the document as it was, on both update paths.
+#[test]
+fn one_failing_operator_fails_the_whole_document() {
+    let db = mismatch_db(MemoryStore::new());
+    let before = snapshot(&db, "m");
+    for update in [
+        // In place.
+        doc! { "$set": { "a": 1 }, "$inc": { "s": 1 } },
+        // Rebuild (the dotted path).
+        doc! { "$set": { "a.b": 1 }, "$inc": { "s": 1 } },
+        doc! { "$set": { "a.b": 1, "s.x": 1 } },
+    ] {
+        let txn = db.begin(false).unwrap();
+        let r = update_m(&db, &txn, update.clone());
+        assert!(
+            matches!(r, Err(DbError::TypeMismatch { .. })),
+            "{update:?}: {r:?}"
+        );
+        txn.commit().unwrap();
+        assert_eq!(snapshot(&db, "m"), before, "{update:?} changed data");
+    }
+}
+
+/// `update_many` stops at the first failing document. Documents updated before
+/// it keep their changes in the open transaction (as in MongoDB); the ones after
+/// it are not attempted. Rolling back undoes the lot.
+fn check_update_many_stops<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {
+    let (store, _dir) = make();
+    let db = DatabaseBuilder::new().open(store).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("u").execute(&txn).unwrap();
+    db.collection("u")
+        .insert_many(vec![
+            doc! { "_id": 1, "v": 1 },
+            doc! { "_id": 2, "v": "x" },
+            doc! { "_id": 3, "v": 3 },
+        ])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    let before = snapshot(&db, "u");
+
+    for update in on_both_paths(&doc! { "$inc": { "v": 1 } }) {
+        let txn = db.begin(false).unwrap();
+        let r = db
+            .collection("u")
+            .find(doc! {})
+            .update(update.clone())
+            .execute(&txn);
+        assert!(
+            matches!(&r, Err(DbError::TypeMismatch { field, found, .. })
+                if field == "v" && found == "string"),
+            "{update:?}: {r:?}"
+        );
+        let mut seen: Vec<Document> = db
+            .collection("u")
+            .find(doc! {})
+            .iter::<Document>(&txn)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        seen.sort_by_key(|d| format!("{:?}", d.get("_id")));
+        let values: Vec<_> = seen.iter().map(|d| d.get("v").cloned()).collect();
+        assert_eq!(
+            values,
+            vec![
+                Some(Bson::Int32(2)),
+                Some(Bson::String("x".into())),
+                Some(Bson::Int32(3)),
+            ],
+            "{update:?}"
+        );
+        txn.rollback().unwrap();
+        assert_eq!(snapshot(&db, "u"), before, "rollback kept changes");
+    }
+}
+
+#[test]
+fn update_many_stops_at_the_failing_document_memory() {
+    check_update_many_stops(memory);
+}
+
+#[test]
+fn update_many_stops_at_the_failing_document_redb() {
+    check_update_many_stops(redb);
 }
 
 // ── Missing collections ─────────────────────────────────────────

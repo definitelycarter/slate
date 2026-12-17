@@ -38,6 +38,25 @@ pub enum DbError {
     /// message names the node and the cap. Not retryable; raise the cap or add a
     /// `LIMIT`/index so the query streams instead of materializing.
     LimitExceeded(String),
+    /// An update operator met a stored value of the wrong type: `$inc` on a
+    /// non-number, `$push`/`$lpush`/`$pop` on a non-array, or a dotted path
+    /// through something other than a document (a scalar, null, or — until
+    /// array-element paths are supported — an array). MongoDB raises
+    /// `TypeMismatch`, `BadValue` or `PathNotViable` for these; Slate has one
+    /// variant. The failing document is left unchanged; in an `update_many`,
+    /// documents updated before it keep their changes in the open transaction.
+    TypeMismatch {
+        /// The update operator, by its Mongo name (`"$inc"`).
+        operator: String,
+        /// The update's target path, dotted (`"a.b"`).
+        path: String,
+        /// The field holding the value of the wrong type: `path` itself, or a
+        /// prefix of it when the path runs through a non-document.
+        field: String,
+        /// The BSON type found at `field`, by its Mongo `$type` name
+        /// (`"string"`, `"null"`, `"array"`, …).
+        found: String,
+    },
 }
 
 impl fmt::Display for DbError {
@@ -67,6 +86,33 @@ impl fmt::Display for DbError {
             ),
             DbError::Timeout => write!(f, "query timed out: exceeded its time deadline"),
             DbError::LimitExceeded(msg) => write!(f, "resource limit exceeded: {msg}"),
+            DbError::TypeMismatch {
+                operator,
+                path,
+                field,
+                found,
+            } => {
+                if field == path {
+                    let expected = if operator == "$inc" {
+                        "a number"
+                    } else {
+                        "an array"
+                    };
+                    write!(
+                        f,
+                        "type mismatch: {operator} on '{path}' expects {expected}, found {found}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "type mismatch: {operator} on '{path}' cannot go through '{field}', which holds {found}"
+                    )?;
+                    if found == "array" {
+                        write!(f, " (paths into arrays are not supported yet)")?;
+                    }
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -154,6 +200,12 @@ impl From<slate_executor::ExecError> for DbError {
         use slate_executor::ExecError as E;
         match e {
             E::Eval(ev) => DbError::InvalidQuery(ev.to_string()),
+            E::TypeMismatch(tm) => DbError::TypeMismatch {
+                operator: tm.operator.name().to_string(),
+                path: tm.path,
+                field: tm.field,
+                found: tm.found.to_string(),
+            },
             E::Engine(en) => en.into(),
             // `ExecError::Mutation` wraps a `slate_rawbson::RawMergeError` from the
             // upsert-merge path; surface its message without naming the type.
@@ -217,6 +269,54 @@ mod tests {
         let mapped: DbError = StoreError::Storage("disk gone".to_string()).into();
         assert!(!mapped.is_conflict(), "must not be a conflict: {mapped:?}");
         assert!(matches!(mapped, DbError::Store(_)));
+    }
+
+    #[test]
+    fn exec_type_mismatch_maps_to_db_type_mismatch() {
+        let err = slate_executor::ExecError::TypeMismatch(slate_eval::TypeMismatch {
+            operator: slate_ast::UpdateOp::Inc,
+            path: "n".to_string(),
+            field: "n".to_string(),
+            found: "string",
+        });
+        let mapped: DbError = err.into();
+        match &mapped {
+            DbError::TypeMismatch {
+                operator,
+                path,
+                field,
+                found,
+            } => {
+                assert_eq!(
+                    (
+                        operator.as_str(),
+                        path.as_str(),
+                        field.as_str(),
+                        found.as_str()
+                    ),
+                    ("$inc", "n", "n", "string")
+                );
+            }
+            other => panic!("expected TypeMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            mapped.to_string(),
+            "type mismatch: $inc on 'n' expects a number, found string"
+        );
+    }
+
+    #[test]
+    fn type_mismatch_through_a_non_document_names_the_blocking_field() {
+        let err = DbError::TypeMismatch {
+            operator: "$set".to_string(),
+            path: "tags.0".to_string(),
+            field: "tags".to_string(),
+            found: "array".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "type mismatch: $set on 'tags.0' cannot go through 'tags', which holds array (paths into arrays are not supported yet)"
+        );
     }
 
     #[test]

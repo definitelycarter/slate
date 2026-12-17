@@ -1303,7 +1303,7 @@ mod write_path {
     #[test]
     fn update_mutates_matching_documents() {
         // UPDATE SET age = c.age + 1 WHERE c.age > 40 → alan 41→42, grace 44→45.
-        use slate_ast::{Assignment, BinOp, Expression};
+        use slate_ast::{Assignment, BinOp, Expression, UpdateOp};
         let engine = seeded_people();
         write(
             &engine,
@@ -1319,6 +1319,7 @@ mod write_path {
                         }),
                         rhs: Box::new(Expression::Value(bson::Bson::Int32(1))),
                     },
+                    op: UpdateOp::Set,
                 }],
                 hooks: WriteHooks::default(),
                 source: matched_docs("c.age > 40"),

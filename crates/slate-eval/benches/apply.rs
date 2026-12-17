@@ -15,7 +15,7 @@ use std::hint::black_box;
 
 use bson::{Bson, Document, RawDocument, RawDocumentBuf};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use slate_ast::{Assignment, Expression};
+use slate_ast::{Assignment, Expression, UpdateOp};
 
 const ALIAS: &str = "c";
 
@@ -38,6 +38,7 @@ fn set(field: &str, value: Bson) -> Assignment {
     Assignment {
         path: path(field),
         value: Expression::Value(value),
+        op: UpdateOp::Set,
     }
 }
 
@@ -46,6 +47,7 @@ fn unset(field: &str) -> Assignment {
     Assignment {
         path: path(field),
         value: Expression::Identifier("undefined".into()),
+        op: UpdateOp::Unset,
     }
 }
 
@@ -57,6 +59,7 @@ fn inc(field: &str, delta: Bson) -> Assignment {
             name: "inc".into(),
             args: vec![field_ref(field), Expression::Value(delta)],
         },
+        op: UpdateOp::Inc,
     }
 }
 
@@ -68,6 +71,7 @@ fn push(field: &str, value: Bson) -> Assignment {
             name: "rpush".into(),
             args: vec![field_ref(field), Expression::Value(value)],
         },
+        op: UpdateOp::Push,
     }
 }
 
