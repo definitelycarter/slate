@@ -103,7 +103,7 @@ tools/bench/run.py --full --bench slate-db/write                  # main against
 ```
 
 - `--bench HARNESS`: a harness id (`slate-db/find`), or a bare bench name (`find`) when only one crate has it. Names are checked against the current checkout; a harness missing from either commit is listed under "Not compared". To run what the map gives some files, pass each id `--select` prints.
-- `--filter REGEX`: criterion's own filter, passed to every harness run. Only cases whose id matches are measured. A harness where nothing matches fails with "produced no results".
+- `--filter REGEX`: criterion's own filter, passed to every harness run. Only cases whose id matches are measured. A harness where nothing matches is skipped as soon as a run finds no matching case, and listed under "Not compared"; the other harnesses still run. Without a filter, a harness that produces no results is still an error.
 - `--quick`: two alternating rounds (`old new new old`), 4 runs instead of 7. Noise is still measured, from two old runs instead of four, so it is less reliable.
 - The report says what was narrowed. Comparing a commit with itself (`--compare HEAD HEAD --bench find`) is an A/A run: every change is noise.
 

@@ -506,10 +506,80 @@ class Benchmark(Quiet):
         self.assertEqual(outcome.limits, limits)
         self.assertEqual([r.case for r in outcome.results], ["case"])
 
+    def test_a_harness_the_filter_misses_is_skipped_and_the_rest_still_run(self):
+        def measure(binary, cwd, results, env, criterion_args=bench.CRITERION_ARGS):
+            self.measured.append((binary, criterion_args))
+            if binary.endswith("/sql"):
+                raise bench.NoMatch("sql has no case matching the filter")
+            return {"case": 100}
+
+        limits = bench.Limits(frozenset({"slate-db/find", "slate-sql/sql"}), "scan/")
+        with mock.patch.object(bench, "measure", measure):
+            outcome = self.repo.benchmark(B, A, lambda _known: set(limits.benches), limits)
+        # One run of sql, not its whole schedule; all of find's.
+        self.assertEqual([b for b, _ in self.measured].count("old/sql"), 1)
+        self.assertNotIn("new/sql", [b for b, _ in self.measured])
+        self.assertEqual(len(self.measured), 1 + len(bench.SCHEDULE))
+        self.assertEqual([r.harness for r in outcome.results], ["slate-db/find"])
+        self.assertEqual(outcome.skipped, ["slate-sql/sql (no case matches the filter)"])
+        text = bench.report(outcome, "`main`")
+        self.assertIn("Not compared: slate-sql/sql (no case matches the filter)", text)
+        self.assertIn("slate-db/find: case", text)
+
+    def test_other_benchmark_errors_still_stop_the_run(self):
+        with mock.patch.object(bench, "measure", side_effect=bench.BenchError("crashed")):
+            with self.assertRaisesRegex(bench.BenchError, "crashed"):
+                self.repo.benchmark(B, A, lambda _known: {"slate-db/find"}, bench.Limits(filter="x"))
+
     def test_default_is_the_full_schedule_without_a_filter(self):
         self.repo.benchmark(B, A, lambda _known: {"slate-db/find"})
         self.assertEqual(len(self.measured), len(bench.SCHEDULE))
         self.assertTrue(all(args == bench.CRITERION_ARGS for _, args in self.measured))
+
+
+class EmptyRun(Quiet):
+    """measure() when the binary ran but criterion wrote no results."""
+
+    def measure(self, criterion_args):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.object(bench, "build_running", return_value=False),
+            mock.patch.object(bench, "run_quietly", return_value=True),
+        ):
+            return bench.measure("/x/sql", ".", Path(d) / "results", {}, criterion_args)
+
+    def test_with_a_filter_it_is_a_miss(self):
+        with self.assertRaisesRegex(bench.NoMatch, "sql has no case matching the filter"):
+            self.measure(bench.Limits(filter="nope").criterion_args())
+
+    def test_without_a_filter_it_is_an_error(self):
+        with self.assertRaisesRegex(bench.BenchError, "sql produced no results") as caught:
+            self.measure(bench.CRITERION_ARGS)
+        self.assertNotIsInstance(caught.exception, bench.NoMatch)
+
+
+class Full(Quiet):
+    def setUp(self):
+        super().setUp()
+        self.repo = mock.Mock()
+        self.repo.git.return_value = A
+        self.repo.benchmark.return_value = bench.Outcome(B, A, [], [], 0)
+        patch = mock.patch.object(bench, "full_baseline", return_value=("release v1", B))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def chosen(self, limits):
+        with mock.patch("builtins.print"):
+            self.assertEqual(bench.bench_full(self.repo, limits), 0)
+        old, new, choose, passed = self.repo.benchmark.call_args.args
+        self.assertEqual((old, new, passed), (B, A, limits))
+        return choose(KNOWN)
+
+    def test_runs_everything_by_default(self):
+        self.assertEqual(self.chosen(bench.Limits()), set(KNOWN))
+
+    def test_bench_limits_the_harnesses(self):
+        self.assertEqual(self.chosen(bench.Limits(frozenset({"slate-db/write"}))), {"slate-db/write"})
 
 
 class Compare(Quiet):
@@ -533,6 +603,7 @@ class Compare(Quiet):
     def compare(self, limits=bench.Limits()):
         with mock.patch("builtins.print") as printed, mock.patch.object(bench, "log"):
             self.assertEqual(bench.bench_compare(self.repo, bench.load_rules(), "old", "new", limits), 0)
+        self.repo.fetch.assert_not_called()
         return printed
 
     def chosen(self):
@@ -603,6 +674,23 @@ class Git(Quiet):
         (report,) = self.repo.reports.iterdir()
         self.assertIn(f"compare-{self.head[:12]}-{self.head[:12]}-", report.name)
         self.assertIn("No benchmarks to compare", report.read_text())
+
+    def test_compare_picks_from_the_diff_between_local_refs_without_fetching(self):
+        mine = self.root / "mine"
+        changed = mine / "crates" / "slate-trigger" / "src" / "lib.rs"
+        changed.parent.mkdir(parents=True)
+        changed.write_text("// changed\n")
+        for args in (["add", "."], ["commit", "-q", "--no-gpg-sign", "-m", "two"]):
+            subprocess.run(["git", *args], cwd=mine, check=True, capture_output=True)
+        theirs = self.repo.git("rev-parse", "mine")
+        self.repo.fetch = mock.Mock()
+        self.repo.benchmark = mock.Mock(return_value=bench.Outcome(self.head, theirs, [], [], 0))
+        with mock.patch("builtins.print"), mock.patch.object(bench, "GitHub", side_effect=AssertionError("GitHub")):
+            self.assertEqual(bench.bench_compare(self.repo, bench.load_rules(), "main", "mine"), 0)
+        old, new, choose, _ = self.repo.benchmark.call_args.args
+        self.assertEqual((old, new), (self.head, theirs))
+        self.assertEqual(choose(KNOWN), {"slate-db/write"})
+        self.repo.fetch.assert_not_called()
 
     def test_full_mode_prefers_a_release_tag(self):
         saved = self.root / "baseline"
