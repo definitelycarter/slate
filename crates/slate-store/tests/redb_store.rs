@@ -1057,3 +1057,121 @@ fn set_durability_after_begin_commits() {
         Some(b"b".as_slice())
     );
 }
+
+// ── has_prefix ──────────────────────────────────────────────
+
+#[test]
+fn has_prefix_empty_cf_is_false() {
+    let (store, _dir) = temp_store();
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert!(!txn.has_prefix(&cf, b"ab").unwrap());
+    assert!(!txn.has_prefix(&cf, b"").unwrap());
+}
+
+#[test]
+fn has_prefix_matches_exact_key_and_longer_keys() {
+    let (store, _dir) = temp_store();
+    let txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"ab", b"v").unwrap();
+    txn.put(&cf, b"cd\x00\x01", b"v").unwrap();
+    txn.commit().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert!(
+        txn.has_prefix(&cf, b"ab").unwrap(),
+        "key equal to the prefix"
+    );
+    assert!(txn.has_prefix(&cf, b"a").unwrap());
+    assert!(
+        txn.has_prefix(&cf, b"cd").unwrap(),
+        "longer key under the prefix"
+    );
+    assert!(txn.has_prefix(&cf, b"cd\x00").unwrap());
+    assert!(
+        txn.has_prefix(&cf, b"").unwrap(),
+        "empty prefix matches any key"
+    );
+}
+
+#[test]
+fn has_prefix_ignores_neighbouring_keys() {
+    let (store, _dir) = temp_store();
+    let txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    // Just before the prefix (a shorter key) and just past it.
+    txn.put(&cf, b"a", b"v").unwrap();
+    txn.put(&cf, b"ac", b"v").unwrap();
+    txn.put(&cf, b"ab\xff", b"v").unwrap();
+    txn.commit().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert!(!txn.has_prefix(&cf, b"ab\x00").unwrap());
+    assert!(!txn.has_prefix(&cf, b"ab\xff\x00").unwrap());
+    assert!(!txn.has_prefix(&cf, b"aa").unwrap());
+    assert!(!txn.has_prefix(&cf, b"b").unwrap());
+    assert!(txn.has_prefix(&cf, b"ab").unwrap());
+}
+
+#[test]
+fn has_prefix_all_ff_prefix() {
+    let (store, _dir) = temp_store();
+    let txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"\xff\xfe", b"v").unwrap();
+    txn.commit().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert!(!txn.has_prefix(&cf, b"\xff\xff").unwrap());
+    assert!(txn.has_prefix(&cf, b"\xff").unwrap());
+}
+
+#[test]
+fn has_prefix_sees_delete_in_open_transaction() {
+    let (store, _dir) = temp_store();
+    let txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"ab1", b"v").unwrap();
+    txn.put(&cf, b"ac", b"v").unwrap();
+    txn.commit().unwrap();
+
+    let txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert!(txn.has_prefix(&cf, b"ab").unwrap());
+    txn.delete(&cf, b"ab1").unwrap();
+    assert!(
+        !txn.has_prefix(&cf, b"ab").unwrap(),
+        "a key deleted in this transaction is gone to it"
+    );
+    txn.rollback().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert!(
+        txn.has_prefix(&cf, b"ab").unwrap(),
+        "rollback keeps the key"
+    );
+}
+
+#[test]
+fn has_prefix_reads_own_writes() {
+    let (store, _dir) = temp_store();
+    let txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"ac", b"v").unwrap();
+    assert!(!txn.has_prefix(&cf, b"ab").unwrap());
+    txn.put(&cf, b"ab1", b"v").unwrap();
+    assert!(
+        txn.has_prefix(&cf, b"ab").unwrap(),
+        "an uncommitted put is visible to its own transaction"
+    );
+    txn.commit().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert!(txn.has_prefix(&cf, b"ab").unwrap());
+}

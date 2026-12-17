@@ -116,6 +116,14 @@ pub trait Transaction {
         cf: &Self::Cf,
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>;
+    /// Whether any key in the column family starts with `prefix`, as this
+    /// transaction sees it (its own uncommitted puts and deletes included).
+    ///
+    /// An existence check: backends override it with one seek that reads no
+    /// value and copies nothing. The default falls back to `scan_prefix`.
+    fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError> {
+        Ok(self.scan_prefix(cf, prefix)?.next().transpose()?.is_some())
+    }
     /// Scan the key `range` within a column family, in the given direction.
     ///
     /// Yields every `(key, value)` whose key falls in `range`, ascending when
