@@ -27,6 +27,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
@@ -43,10 +44,17 @@ CRITERION_ARGS = ["--bench", "--noplot", "--warm-up-time", "1", "--measurement-t
 BUILD_TOOLS = {"cargo", "rustc"}
 IDLE_WAIT_SECS = 3600
 MAX_COMMENT = 60_000  # GitHub's limit is 65,536
+RETRY_SECS = 900
+ATTEMPT_SECS = 60  # one GitHub call
+FETCH_SECS = 180  # one git fetch
 
 
 class BenchError(Exception):
     """This comparison failed; the PR should hear about it."""
+
+
+class GitHubError(BenchError):
+    """GitHub couldn't be reached or refused. The benchmarks didn't fail."""
 
 
 class Busy(Exception):
@@ -57,13 +65,58 @@ def log(message):
     print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
 
 
-def run(*args, cwd, env=None, stdin=None):
+def run(*args, cwd, env=None, stdin=None, timeout=None):
     """Run a command and return its stdout, or raise BenchError with its output."""
-    result = subprocess.run(args, cwd=cwd, env=env, input=stdin, capture_output=True, text=True)
-    if result.returncode != 0:
-        tail = (result.stderr.strip() or result.stdout.strip())[-3000:]
-        raise BenchError(f"`{' '.join(args[:3])}` exited with {result.returncode}:\n{tail}")
-    return result.stdout
+    name = " ".join(args[:3])
+    pipe = subprocess.PIPE
+    with subprocess.Popen(
+        args,
+        cwd=cwd,
+        env=env,
+        stdin=pipe if stdin is not None else subprocess.DEVNULL,
+        stdout=pipe,
+        stderr=pipe,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            out, err = process.communicate(stdin, timeout)
+        except BaseException as error:
+            stop_group(process)
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise BenchError(f"`{name}` took longer than {timeout} seconds") from None
+            raise
+    if process.returncode != 0:
+        tail = (err.strip() or out.strip())[-3000:]
+        raise BenchError(f"`{name}` exited with {process.returncode}:\n{tail}")
+    return out
+
+
+def stop_group(process):
+    """Stop a command and its helpers, which would otherwise hold its pipes open.
+
+    Ask first: git removes its lock files on SIGTERM, but can't on SIGKILL.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def retry(attempt):
+    """Call `attempt` until it works, for about RETRY_SECS."""
+    deadline = time.monotonic() + RETRY_SECS
+    delay = 5
+    while True:
+        try:
+            return attempt()
+        except BenchError as error:
+            if time.monotonic() + delay > deadline:
+                raise GitHubError(str(error)) from error
+            log(f"retrying in {delay}s: {error}")
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
 
 
 # ── Selection ───────────────────────────────────────────────
@@ -251,9 +304,24 @@ class Repo:
         common = run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root)
         self.lock = Path(common.strip()) / "slate-bench.lock"
         self.work = self.root / "target" / "bench-runner"
+        self.reports = self.work / "reports"
 
     def git(self, *args):
         return run("git", *args, cwd=self.root).strip()
+
+    def fetch(self, *args):
+        command = ("git", "fetch", "--quiet", *args)
+        retry(lambda: run(*command, cwd=self.root, timeout=FETCH_SECS))
+
+    def save(self, name, body):
+        """Write a report whole or not at all, so a partial one is never reused."""
+        self.reports.mkdir(parents=True, exist_ok=True)
+        path = self.reports / name
+        partial = path.with_suffix(".partial")
+        partial.write_text(body + "\n")
+        partial.replace(path)
+        log(f"saved to {path}")
+        return path
 
     @contextlib.contextmanager
     def worktrees(self, **commits):
@@ -351,6 +419,15 @@ def report(outcome, old_name):
     ]
     if slower:
         parts.append(table(slower))
+    if outcome.results:
+        noisy = sum(r.noise > THRESHOLD for r in outcome.results)
+        if noisy:
+            parts.append(
+                f"**Noise was over {THRESHOLD:.0%} in {noisy} of {len(outcome.results)} benchmarks.** "
+                "A slowdown smaller than the noise could be hidden in those."
+            )
+        else:
+            parts.append(f"No benchmark had noise over {THRESHOLD:.0%}.")
     if outcome.skipped:
         parts.append("Not compared: " + "; ".join(outcome.skipped))
     if outcome.results:
@@ -378,8 +455,12 @@ class GitHub:
     def __init__(self, root, dry_run):
         self.root, self.dry_run = root, dry_run
 
-    def gh(self, *args, stdin=None):
-        return run("gh", *args, cwd=self.root, stdin=stdin)
+    def once(self, *args, stdin=None):
+        return run("gh", *args, cwd=self.root, stdin=stdin, timeout=ATTEMPT_SECS)
+
+    def gh(self, *args):
+        """For calls that are safe to repeat."""
+        return retry(lambda: self.once(*args))
 
     def labelled(self):
         fields = "number,title,headRefOid,isCrossRepository"
@@ -388,19 +469,23 @@ class GitHub:
     def head(self, number):
         return json.loads(self.gh("pr", "view", str(number), "--json", "headRefOid"))["headRefOid"]
 
-    def comment(self, number, body):
+    def comment(self, number, marker, body):
+        """Post a comment unless one with this marker is already there.
+
+        Looking before every attempt catches a post that worked but looked
+        failed, in this run or an earlier one.
+        """
         if self.dry_run:
             log(f"dry run: not commenting on PR {number}")
             return
-        self.gh("pr", "comment", str(number), "--body-file", "-", stdin=body)
 
-    def comment_error(self, number, commit, body):
-        """Report a failure once per commit, however often it's retried."""
-        marker = f"<!-- slate-bench-error {commit} -->"
-        if not self.dry_run and marker in self.gh("pr", "view", str(number), "--json", "comments"):
-            log(f"PR {number} already has an error comment for this commit")
-            return
-        self.comment(number, f"{marker}\n{body}")
+        def attempt():
+            if marker in self.once("pr", "view", str(number), "--json", "comments", "--jq", ".comments[].body"):
+                log(f"PR {number} already has this comment")
+                return
+            self.once("pr", "comment", str(number), "--body-file", "-", stdin=f"{marker}\n{body}")
+
+        retry(attempt)
 
     def mark_done(self, number):
         if self.dry_run:
@@ -418,25 +503,46 @@ def eligible(prs, only=None):
             yield pr
 
 
-def bench_pr(repo, github, rules, pr):
-    number, commit = pr["number"], pr["headRefOid"]
-    log(f"PR {number} at {commit}: {pr['title']}")
-    repo.git("fetch", "--quiet", "origin", commit)
+def pr_report(repo, rules, number, commit):
+    """The saved report for a PR, measuring first unless one is waiting to be posted.
+
+    Its first line is a marker unique to the measurement, so a PR labelled again
+    for a second opinion gets a second comment.
+    """
+    repo.fetch("origin", commit)
     base = repo.git("merge-base", "origin/main", commit)
     files = repo.git("-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", base, commit).splitlines()
     needed = select(rules, files)
-    if needed == set():
+    path = repo.reports / f"pr-{number}-{commit}-{base}.md"
+    if not needed:
+        # A name of its own: if the map later selects something, measure it.
+        path = path.with_stem(f"{path.stem}-nothing")
         outcome = Outcome(base, commit, [], ["the map selects no benchmarks for these files"], 0)
+    elif path.exists():
+        log(f"reusing {path}; delete it to measure again")
+        return path
     else:
         outcome = repo.benchmark(base, commit, lambda known: set(known) if needed == "all" else needed)
-    body = report(outcome, "merge base")
+    marker = f"<!-- slate-bench-result {uuid.uuid4().hex} -->"
+    return repo.save(path.name, f"{marker}\n{report(outcome, 'merge base')}")
+
+
+def bench_pr(repo, github, rules, pr):
+    number, commit = pr["number"], pr["headRefOid"]
+    log(f"PR {number} at {commit}: {pr['title']}")
+    path = pr_report(repo, rules, number, commit)
+    marker, body = path.read_text().rstrip().split("\n", 1)
+    print(body, flush=True)
+    # The results are safe now. If GitHub fails from here on, the next run
+    # finds the report and only has to post it.
     moved = github.head(number) != commit
     if moved:
         body += f"\n\nThe PR has newer commits, so it keeps `{NEEDS}`."
-    print(body, flush=True)
-    github.comment(number, body)
+    github.comment(number, marker, body)
     if not moved:
         github.mark_done(number)
+    if not github.dry_run:
+        path.replace(path.with_stem(f"{path.stem}-posted-{time.strftime('%Y%m%d-%H%M%S')}"))
 
 
 def bench_prs(repo, github, rules, only):
@@ -445,18 +551,23 @@ def bench_prs(repo, github, rules, only):
         log("no PRs to benchmark")
     failed = False
     for pr in prs:
+        number, commit = pr["number"], pr["headRefOid"]
         try:
             bench_pr(repo, github, rules, pr)
+        except GitHubError as error:
+            failed = True
+            log(f"PR {number}: GitHub failed, so it keeps {NEEDS}; any saved report is used next time: {error}")
         except BenchError as error:
             failed = True
-            log(f"PR {pr['number']} failed: {error}")
+            log(f"PR {number} failed: {error}")
             # A longer fence than any in the output, so it can't end the block.
             text = redact(str(error), repo.root)
-            body = f"### Benchmarks failed\n\nCommit {pr['headRefOid']} keeps `{NEEDS}`.\n\n``````\n{text}\n``````"
+            body = f"### Benchmarks failed\n\nCommit {commit} keeps `{NEEDS}`.\n\n``````\n{text}\n``````"
             try:
-                github.comment_error(pr["number"], pr["headRefOid"], body)
-            except BenchError as e:
-                log(f"could not report the failure on PR {pr['number']}: {e}")
+                # One per commit, however often it's retried.
+                github.comment(number, f"<!-- slate-bench-error {commit} -->", body)
+            except GitHubError as e:
+                log(f"could not report the failure on PR {number}: {e}")
     return 1 if failed else 0
 
 
@@ -479,12 +590,8 @@ def bench_full(repo):
         return 0
     log(f"full run: main {main} against {name} {base}")
     body = report(repo.benchmark(base, main, set), name)
-    reports = repo.work / "reports"
-    reports.mkdir(parents=True, exist_ok=True)
-    path = reports / f"full-{time.strftime('%Y%m%d-%H%M%S')}.md"
-    path.write_text(body + "\n")
+    repo.save(f"full-{time.strftime('%Y%m%d-%H%M%S')}.md", body)
     print(body, flush=True)
-    log(f"saved to {path}")
     return 0
 
 
@@ -516,7 +623,7 @@ def main(argv=None):
                 raise Busy("cargo or rustc is already running")
             rules = load_rules()
             check_map(rules, harnesses(root))
-            repo.git("fetch", "--quiet", "--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            repo.fetch("--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
             if args.full:
                 return bench_full(repo)
             return bench_prs(repo, GitHub(root, args.dry_run), rules, args.pr)

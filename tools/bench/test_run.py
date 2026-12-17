@@ -4,6 +4,7 @@ import contextlib
 import io
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -111,20 +112,43 @@ class Comparison(unittest.TestCase):
         self.assertEqual(bench.SCHEDULE[6:], ("old",))
 
 
+class Clock:
+    """Stands in for `time`, so retries take no real time."""
+
+    def __init__(self, test):
+        self.now = 0
+        for name, fake in (("monotonic", lambda: self.now), ("sleep", self.sleep)):
+            patch = mock.patch.object(bench.time, name, fake)
+            patch.start()
+            test.addCleanup(patch.stop)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
 class PullRequests(Quiet):
     def setUp(self):
         super().setUp()
-        self.github = mock.Mock(spec=bench.GitHub)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.github = mock.Mock(spec=bench.GitHub, dry_run=False)
         self.github.head.return_value = A
-        self.repo = mock.Mock(spec=bench.Repo, root=Path("/somewhere/slate"))
+        self.base = B
         self.files = "crates/slate-trigger/src/lib.rs"
-        self.repo.git.side_effect = lambda *a: {"merge-base": B, "-c": self.files}.get(a[0], "")
+        with mock.patch.object(bench, "run", return_value="/somewhere/slate/.git\n"):
+            self.repo = bench.Repo("/somewhere/slate")
+        self.repo.reports = Path(directory.name) / "reports"
+        self.repo.git = lambda *a: {"merge-base": self.base, "-c": self.files}[a[0]]
+        self.repo.fetch = mock.Mock()
         slow = bench.Result("slate-db/write", "case", 100, 150, 0.01)
-        self.repo.benchmark.return_value = bench.Outcome(B, A, [slow], [], 60)
+        self.repo.benchmark = mock.Mock(return_value=bench.Outcome(B, A, [slow], [], 60))
 
     def bench(self, *prs):
         self.github.labelled.return_value = list(prs)
         return bench.bench_prs(self.repo, self.github, bench.load_rules(), None)
+
+    def saved(self):
+        return sorted(p.name for p in self.repo.reports.iterdir())
 
     def test_forks_are_skipped(self):
         self.assertEqual([p["number"] for p in bench.eligible([pr(1, fork=True), pr(2)])], [2])
@@ -134,21 +158,75 @@ class PullRequests(Quiet):
     def test_success_comments_with_the_commit_then_swaps_the_label(self):
         self.assertEqual(self.bench(pr()), 0)
         self.assertEqual([c[0] for c in self.github.method_calls[-2:]], ["comment", "mark_done"])
-        body = self.github.comment.call_args.args[1]
+        body = self.github.comment.call_args.args[2]
         self.assertIn(A, body)
         self.assertIn("1 of 1 benchmarks got slower", body)
+
+    def test_report_is_saved_and_printed_before_any_github_call(self):
+        def head(_number):
+            self.assertEqual(self.saved(), [f"pr-1-{A}-{B}.md"])
+            printed.assert_called_once()
+            return A
+
+        self.github.head.side_effect = head
+        with mock.patch("builtins.print") as printed, mock.patch.object(bench, "log"):
+            self.assertEqual(self.bench(pr()), 0)
+        self.github.head.assert_called_once()
+
+    def test_github_failures_after_measuring_reuse_the_report(self):
+        for call in ("head", "comment", "mark_done"):
+            with self.subTest(call):
+                self.repo.benchmark.reset_mock()
+                self.github.reset_mock()
+                getattr(self.github, call).side_effect = bench.GitHubError("down")
+                self.assertEqual(self.bench(pr()), 1)
+                for posted in self.github.comment.call_args_list:
+                    self.assertNotIn("Benchmarks failed", posted.args[2])
+                tried = self.github.comment.call_args
+
+                getattr(self.github, call).side_effect = None
+                self.assertEqual(self.bench(pr()), 0)
+                self.repo.benchmark.assert_called_once()
+                self.github.mark_done.assert_called_with(1)
+                if tried:  # same marker, so a comment that got through isn't repeated
+                    self.assertEqual(self.github.comment.call_args, tried)
+
+    def test_a_changed_commit_or_merge_base_is_measured_again(self):
+        self.github.comment.side_effect = bench.GitHubError("down")
+        self.bench(pr())
+        self.bench(pr(head="c" * 40))
+        self.base = "d" * 40
+        self.bench(pr())
+        self.assertEqual(self.repo.benchmark.call_count, 3)
+
+    def test_a_posted_report_is_kept_but_not_reused(self):
+        self.bench(pr())
+        self.assertRegex(self.saved()[0], "-posted-")
+        self.bench(pr())
+        self.assertEqual(self.repo.benchmark.call_count, 2)
+        first, second = (c.args[1] for c in self.github.comment.call_args_list)
+        self.assertNotEqual(first, second)
+
+    def test_a_dry_run_leaves_its_report_for_the_real_run(self):
+        self.github.dry_run = True
+        self.bench(pr())
+        self.github.dry_run = False
+        self.bench(pr())
+        self.repo.benchmark.assert_called_once()
 
     def test_new_commits_during_the_run_keep_the_label(self):
         self.github.head.return_value = B
         self.assertEqual(self.bench(pr()), 0)
-        self.github.comment.assert_called_once()
+        self.assertIn("newer commits", self.github.comment.call_args.args[2])
         self.github.mark_done.assert_not_called()
 
-    def test_failure_keeps_the_label_reports_and_moves_on(self):
+    def test_benchmark_failure_keeps_the_label_reports_and_moves_on(self):
         good = self.repo.benchmark.return_value
         self.repo.benchmark.side_effect = [bench.BenchError("broke in /somewhere/slate/x"), good]
         self.assertEqual(self.bench(pr(1), pr(2)), 1)
-        body = self.github.comment_error.call_args.args[2]
+        number, _, body = self.github.comment.call_args_list[0].args
+        self.assertEqual(number, 1)
+        self.assertIn("Benchmarks failed", body)
         self.assertIn("broke in <repo>/x", body)
         self.github.mark_done.assert_called_once_with(2)
 
@@ -158,24 +236,104 @@ class PullRequests(Quiet):
         self.repo.benchmark.assert_not_called()
         self.github.mark_done.assert_called_once()
 
+    def test_an_unposted_empty_report_is_not_reused_once_the_map_selects_something(self):
+        self.files = "README.md"
+        self.github.comment.side_effect = bench.GitHubError("down")
+        self.bench(pr())
+        self.files = "crates/slate-trigger/src/lib.rs"
+        self.bench(pr())
+        self.repo.benchmark.assert_called_once()
+
+
+class Retries(Quiet):
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock(self)
+        self.github = bench.GitHub(Path("."), dry_run=False)
+
+    def fake(self, post):
+        """A GitHub holding `self.comments`, where `post` decides how posting goes."""
+        self.comments, self.posts = [], 0
+
+        def command(*args, stdin=None, **_):
+            if args[:3] == ("gh", "pr", "view"):
+                return "\n".join(self.comments)
+            self.posts += 1
+            return post(stdin)
+
+        return mock.patch.object(bench, "run", command)
+
+    def test_gives_up_after_about_fifteen_minutes(self):
+        with self.assertRaises(bench.GitHubError):
+            bench.retry(mock.Mock(side_effect=bench.BenchError("down")))
+        self.assertTrue(780 <= self.clock.now <= 900, self.clock.now)
+
+    def test_recovers(self):
+        attempt = mock.Mock(side_effect=[bench.BenchError("down"), bench.BenchError("down"), "ok"])
+        self.assertEqual(bench.retry(attempt), "ok")
+
+    def test_every_attempt_has_a_timeout(self):
+        with mock.patch.object(bench, "run", return_value="[]") as command:
+            self.github.labelled()
+            self.github.mark_done(1)
+            self.github.comment(1, "<!-- m -->", "x")
+            bench.Repo.fetch(mock.Mock(root=Path(".")), "origin", A)
+        self.assertEqual(command.call_count, 5)
+        for call in command.call_args_list:
+            self.assertGreater(call.kwargs["timeout"], 0, call)
+
+    def test_a_post_that_only_looked_failed_is_not_repeated(self):
+        def post(body):
+            self.comments.append(body)
+            raise bench.BenchError("timed out")
+
+        with self.fake(post):
+            self.github.comment(1, "<!-- m -->", "x")
+        self.assertEqual((self.posts, self.comments), (1, ["<!-- m -->\nx"]))
+
+    def test_a_post_that_really_failed_is_repeated(self):
+        def post(body):
+            if self.posts == 1:
+                raise bench.BenchError("refused")
+            self.comments.append(body)
+
+        with self.fake(post):
+            self.github.comment(1, "<!-- m -->", "x")
+            self.github.comment(1, "<!-- m -->", "x")  # a later run
+        self.assertEqual((self.posts, len(self.comments)), (2, 1))
+
     def test_dry_run_posts_nothing(self):
         github = bench.GitHub(Path("."), dry_run=True)
         with mock.patch.object(bench, "run") as command:
-            github.comment(1, "x")
-            github.comment_error(1, A, "x")
+            github.comment(1, "<!-- m -->", "x")
             github.mark_done(1)
         command.assert_not_called()
 
-    def test_an_error_is_posted_once_per_commit(self):
-        github = bench.GitHub(Path("."), dry_run=False)
-        with mock.patch.object(bench, "run", return_value=f"<!-- slate-bench-error {A} -->") as command:
-            github.comment_error(1, A, "x")
-            self.assertEqual(command.call_count, 1)
-            github.comment_error(1, B, "x")
-            self.assertEqual(command.call_args.args[:3], ("gh", "pr", "comment"))
+
+class Report(unittest.TestCase):
+    def report(self, *noises):
+        results = [bench.Result("h", "c", 100, 100, noise) for noise in noises]
+        return bench.report(bench.Outcome(B, A, results, [], 60), "merge base")
+
+    def test_counts_noisy_benchmarks(self):
+        text = self.report(0.02, 0.10, 0.11, 0.3)
+        self.assertIn("Noise was over 10% in 2 of 4 benchmarks", text)
+        self.assertIn("could be hidden", text)
+
+    def test_says_when_none_are_noisy(self):
+        text = self.report(0.02)
+        self.assertIn("No benchmark had noise over 10%", text)
+        self.assertNotIn("hidden", text)
 
 
 class Machine(Quiet):
+    def test_timeout_also_stops_helper_processes(self):
+        started = time.monotonic()
+        with self.assertRaisesRegex(bench.BenchError, "longer than"):
+            # The background sleep holds the pipes open, as git's helpers can.
+            bench.run("sh", "-c", "sleep 30 & sleep 30", cwd=".", timeout=0.2)
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_second_lock_is_refused(self):
         with tempfile.TemporaryDirectory() as d, bench.locked(Path(d) / "lock"):
             with self.assertRaises(bench.Busy), bench.locked(Path(d) / "lock"):

@@ -81,10 +81,12 @@ setsid nohup tools/bench/run.py > target/bench.md 2> target/bench.log &
 
 - **Measuring:** each PR's merge base with main is compared with the PR's latest commit, in alternating order for three rounds, plus one more run of the old build. Noise is the widest gap between runs of the old build. A slowdown is flagged only if it is over 10% and over the noise.
 - **Busy machine:** it exits with code 75 if another run holds the lock, or if cargo or rustc is running. If a build starts later, it discards the run that was disturbed and waits up to an hour.
-- **Results:** it comments on the PR and swaps `needs-bench` for `bench-done`. If the PR gained commits meanwhile, it keeps `needs-bench`.
-- **Failures:** it keeps `needs-bench`, comments once per commit, and exits with code 1.
+- **Results:** it saves each report in `target/bench-runner/reports/`, then comments on the PR and swaps `needs-bench` for `bench-done`. If the PR gained commits meanwhile, it keeps `needs-bench`.
+- **Benchmark failures:** it keeps `needs-bench`, comments once per commit, and exits with code 1.
+- **GitHub failures:** it retries for about 15 minutes, then exits with code 1 without commenting. The next run posts the saved report instead of measuring again, if the PR's commit and merge base are unchanged.
+- **After a dry run,** a normal run posts the saved report too. Delete the report to measure again. Once a report is posted, adding `needs-bench` again always measures again.
 - **Forks** are skipped, because their code would run on this machine.
-- **Full runs** use the last release tag (`v1.2.3` or `1.2.3`). Until there is one, they use the commit in `tools/bench/baseline-commit`. Results are also saved in `target/bench-runner/reports/`. They include RocksDB.
+- **Full runs** use the last release tag (`v1.2.3` or `1.2.3`). Until there is one, they use the commit in `tools/bench/baseline-commit`. They include RocksDB.
 - **Leftovers:** it removes its own worktrees, even when stopped with `kill`. After a crash or `kill -9`, look for leftovers with `git worktree list`, under `target/bench-runner/`.
 
 After changing the script or the map, run `python3 -m unittest discover tools/bench`.
