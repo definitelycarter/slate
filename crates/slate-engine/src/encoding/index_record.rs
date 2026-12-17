@@ -367,9 +367,10 @@ pub(crate) fn last_component_end(metadata: &[u8], n: usize) -> Option<usize> {
 /// Index keys carry no type tag, so no byte string is outside every type's key
 /// range. `00 00` (and [`NULL_KEY`]) sort below every numeric key — the lowest,
 /// `-inf`, is `00 0F FF …` — below every datetime and ObjectId short of
-/// year −292 million or an all-zero id. It can interleave with `false` and with
-/// strings that start with `\0`, whose bytes are followed directly by the next
-/// component or the doc id. The executor's recheck, not the key order, is what
+/// year −292 million or an all-zero id. It can interleave with `false`, with
+/// strings that start with `\0`, and with the empty string, which has no key
+/// bytes at all: their entries sort by whatever follows (the next component or
+/// the doc id). The executor's recheck, not the key order, is what
 /// keeps these entries out of every comparison's results.
 pub(crate) const UNDEFINED_KEY: [u8; 2] = [0x00, 0x00];
 

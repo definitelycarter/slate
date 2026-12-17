@@ -1080,3 +1080,60 @@ impl<'t, 'a: 't, S: Store + 'a> IndexCursor for KvIndexCursor<'t, 'a, S> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A numeric `<` with no lower bound starts its compound seek at the `-inf`
+    /// key, past the null and undefined markers that sort below every number;
+    /// a string `<` keeps starting at the bare prefix, since strings can sort
+    /// below the markers.
+    #[test]
+    fn numeric_upper_only_range_seeks_from_negative_infinity() {
+        let field = "v\u{1}g";
+        let prefix = KeyPrefix::IndexField(Cow::Borrowed("c"), Cow::Borrowed(field)).encode();
+        let five = bson::Bson::Int32(5);
+        let resolved = resolve_compound_scan(
+            "c",
+            field,
+            CompoundRange {
+                eq_prefix: &[],
+                tail: CompoundTail::Range {
+                    lower: None,
+                    upper: Some((&five, false)),
+                },
+            },
+        )
+        .unwrap();
+        let mut want = prefix.clone();
+        want.extend_from_slice(&encode_f64_sortable(f64::NEG_INFINITY));
+        assert_eq!(resolved.range.0, Bound::Included(want.clone()));
+
+        // Both markers, whatever follows them, sort below that start.
+        for marker in [
+            crate::encoding::index_record::UNDEFINED_KEY,
+            crate::encoding::index_record::NULL_KEY,
+        ] {
+            let mut key = prefix.clone();
+            key.extend_from_slice(&marker);
+            key.extend_from_slice(&[0xFF; 12]);
+            assert!(key < want);
+        }
+
+        let b = bson::Bson::String("b".into());
+        let resolved = resolve_compound_scan(
+            "c",
+            field,
+            CompoundRange {
+                eq_prefix: &[],
+                tail: CompoundTail::Range {
+                    lower: None,
+                    upper: Some((&b, false)),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.range.0, Bound::Included(prefix));
+    }
+}

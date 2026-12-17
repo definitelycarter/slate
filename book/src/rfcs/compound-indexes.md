@@ -36,8 +36,11 @@ Phase 1 is the scalar-component case of the design below:
   entries from the records.
   - *Ordering.* Index keys carry no type tag, so no byte string sorts outside
     every type's range. The markers sort below every number (the lowest numeric
-    key, `-inf`, is `00 0F …`), every realistic datetime and ObjectId, and every
-    string that doesn't start with `\0`; they can interleave with `false`. A
+    key, `-inf`, is `00 0F …`) and every realistic datetime and ObjectId. They
+    can interleave with `false`, with strings that start with `\0`, and with the
+    empty string: a string is stored as its raw bytes with no terminator, so an
+    empty-string component has no key bytes and its entry sorts by whatever
+    follows it (the next component or the doc id). A
     numeric range with no lower bound starts its seek at `-inf`, so neither a
     lower- nor an upper-bounded numeric range scans into the markers.
   - *Recheck.* Correctness never rests on the order: the executor's

@@ -469,11 +469,12 @@ mod tests {
         }
     }
 
-    /// A v2 store wrote no compound entry for a document missing a component (or
-    /// holding null, an array or a sub-document there). Opening it rebuilds the
-    /// compound entries so every document has one, and then verifies clean.
-    #[test]
-    fn migrate_v2_rebuilds_sparse_compound_entries() {
+    /// A store before v3 wrote no compound entry for a document missing a
+    /// component (or holding null, an array or a sub-document there). Opening a
+    /// `from`-version store must leave every document with one compound entry,
+    /// and the store must then verify clean. For `from == 0` the marker is
+    /// absent (a pre-versioning store), which takes the full-reindex path.
+    fn check_sparse_compound_store_migrates(from: u8) {
         use crate::traits::{CompoundRange, CompoundTail};
 
         let engine = KvEngine::new(MemoryStore::new());
@@ -500,8 +501,9 @@ mod tests {
             }
             tx.commit().unwrap();
         }
-        // Simulate a v2 store: drop every compound entry with a null or
-        // undefined component, and stamp version 2.
+        // Simulate the old store: drop every compound entry with a null or
+        // undefined component, and stamp `from` (or remove the marker for v0).
+        // A v1 store also predates array markers, so drop those too.
         {
             let tx = engine.begin(false).unwrap();
             let cf = tx.txn.cf(DEFAULT_CF).unwrap();
@@ -522,11 +524,26 @@ mod tests {
                     tx.txn.delete(&cf, &key).unwrap();
                 }
             }
+            if from < 2 {
+                let markers = KeyPrefix::ArrayMarkerCollection(Cow::Borrowed("c")).encode();
+                tx.delete_prefix(&cf, &markers).unwrap();
+            }
             let sys = tx.sys_cf().unwrap();
-            tx.txn
-                .put(&sys, Format::IndexEncoding.sys_key(), &[2])
-                .unwrap();
+            if from == 0 {
+                tx.txn
+                    .delete(&sys, Format::IndexEncoding.sys_key())
+                    .unwrap();
+            } else {
+                tx.txn
+                    .put(&sys, Format::IndexEncoding.sys_key(), &[from])
+                    .unwrap();
+            }
             tx.commit().unwrap();
+        }
+        {
+            let tx = engine.begin(true).unwrap();
+            assert_eq!(tx.index_encoding_version().unwrap(), from);
+            tx.rollback().unwrap();
         }
         let v_is_one = |engine: &KvEngine<MemoryStore>| {
             let tx = engine.begin(true).unwrap();
@@ -545,18 +562,48 @@ mod tests {
             tx.rollback().unwrap();
             n
         };
-        assert_eq!(v_is_one(&engine), 1, "only the full document before");
+        assert_eq!(
+            v_is_one(&engine),
+            1,
+            "v{from}: only the full document before"
+        );
         assert!(!engine.verify(DEFAULT_CF, "c").unwrap().ok());
 
         engine.migrate_index_encoding().unwrap();
 
-        {
-            let tx = engine.begin(true).unwrap();
-            assert_eq!(tx.index_encoding_version().unwrap(), INDEX_ENCODING_VERSION);
-            tx.rollback().unwrap();
-        }
-        assert_eq!(v_is_one(&engine), 5, "every document with v = 1 after");
-        assert!(engine.verify(DEFAULT_CF, "c").unwrap().ok());
+        let tx = engine.begin(true).unwrap();
+        assert_eq!(tx.index_encoding_version().unwrap(), INDEX_ENCODING_VERSION);
+        let cf = tx.txn.cf(DEFAULT_CF).unwrap();
+        let prefix = KeyPrefix::IndexField(Cow::Borrowed("c"), Cow::Borrowed(&identity)).encode();
+        let dense = tx.txn.scan_prefix(&cf, &prefix).unwrap().count();
+        assert_eq!(
+            dense,
+            docs.len(),
+            "v{from}: one compound entry per document"
+        );
+        tx.rollback().unwrap();
+        assert_eq!(
+            v_is_one(&engine),
+            5,
+            "v{from}: every document with v = 1 after"
+        );
+        let report = engine.verify(DEFAULT_CF, "c").unwrap();
+        assert!(report.ok(), "v{from}: {report:?}");
+    }
+
+    #[test]
+    fn migrate_v2_rebuilds_sparse_compound_entries() {
+        check_sparse_compound_store_migrates(2);
+    }
+
+    #[test]
+    fn migrate_v1_rebuilds_sparse_compound_entries() {
+        check_sparse_compound_store_migrates(1);
+    }
+
+    #[test]
+    fn migrate_v0_rebuilds_sparse_compound_entries() {
+        check_sparse_compound_store_migrates(0);
     }
 
     /// A v1 store (written before array markers existed) gains its markers on
