@@ -530,17 +530,16 @@ fn missing_collection_is_collection_not_found_redb() {
 
 // ── Duplicate keys ──────────────────────────────────────────────
 
+/// A write to attempt inside a transaction, returning the affected count.
+type WriteFn<'a, S> = Box<dyn Fn(&DatabaseTransaction<'_, S>) -> Result<u64, DbError> + 'a>;
+
 fn check_duplicates<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {
     let (store, _dir) = make();
     let db = seeded(store);
     let before = snapshot(&db, "t");
     let unique = |r: &Result<u64, DbError>, index: &str| matches!(r, Err(DbError::UniqueViolation { index: i, .. }) if i.ends_with(index));
 
-    let rejected: Vec<(
-        &str,
-        Box<dyn Fn(&DatabaseTransaction<'_, S>) -> Result<u64, DbError>>,
-        &str,
-    )> = vec![
+    let rejected: Vec<(&str, WriteFn<S>, &str)> = vec![
         (
             "dup _id",
             Box::new(|t| insert(&db, t, vec![doc! { "_id": 1 }])),
