@@ -30,6 +30,8 @@ use bson::Bson;
 use crate::error::{EvalError, Result};
 use crate::value::Value;
 
+pub use regexmatch::InvalidRegex;
+
 mod abs;
 mod acos;
 mod array_concat;
@@ -91,7 +93,7 @@ mod pi;
 mod pop;
 mod power;
 mod radians;
-mod regexmatch;
+pub(crate) mod regexmatch;
 mod replace;
 mod replicate;
 mod reverse;
