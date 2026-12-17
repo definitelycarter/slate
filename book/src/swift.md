@@ -92,8 +92,10 @@ xcodebuild -create-xcframework \
 ### In-memory database
 
 ```swift
-let db = SlateDatabase.memory()
+let db = try SlateDatabase.memory()
 ```
+
+`memory()` throws `SlateError`, like `open(path:)`.
 
 ### Persistent database (redb)
 
@@ -240,6 +242,11 @@ do {
     print("JSON error: \(message)")
 }
 ```
+
+Malformed BSON bytes throw instead of crashing the app, however deep the bad
+length header sits: a malformed document (to insert, upsert or replace with)
+throws `SlateError.Serialization`, and a malformed filter or update throws
+`SlateError.InvalidQuery`.
 
 ## Design Notes
 

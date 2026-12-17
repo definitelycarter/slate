@@ -35,9 +35,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
 
         let has_id = doc
             .get(handle.pk_path())
-            .map_err(|e| EvalError {
-                message: format!("malformed document: {e}"),
-            })?
+            .map_err(|e| ExecError::malformed_document("malformed document", e))?
             .is_some();
         if !has_id {
             doc.append(&pk_key, bson::oid::ObjectId::new());

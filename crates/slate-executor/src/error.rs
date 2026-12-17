@@ -55,6 +55,17 @@ impl fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+impl ExecError {
+    /// A document being written, deleted or captured failed to decode as BSON
+    /// (e.g. a nested length header runs past the buffer). That is a data
+    /// error, not a query error, so it is reported as the engine's
+    /// `InvalidDocument` — the same error the engine's own write validation
+    /// raises — whichever check reaches the bad bytes first.
+    pub(crate) fn malformed_document(context: &str, e: bson::error::Error) -> Self {
+        ExecError::Engine(EngineError::InvalidDocument(format!("{context}: {e}")))
+    }
+}
+
 impl From<RawMergeError> for ExecError {
     fn from(e: RawMergeError) -> Self {
         ExecError::Mutation(e)

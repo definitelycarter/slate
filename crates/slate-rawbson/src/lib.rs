@@ -336,8 +336,13 @@ impl<'a> RawField<'a> {
     // ── Byte-level access (for tests) ──────────────────────────
 
     /// The raw value bytes (`value_start..element_end`).
+    ///
+    /// Empty if the location is out of bounds, which a `RawField` built by the
+    /// scanners never is.
     pub fn value_bytes(&self) -> &'a [u8] {
-        &self.bytes[self.value_start..self.element_end]
+        self.bytes
+            .get(self.value_start..self.element_end)
+            .unwrap_or_default()
     }
 
     /// Byte offset where the value bytes begin.
@@ -423,37 +428,36 @@ impl FieldLoc {
 }
 
 /// Scan a document's raw bytes for a field by name, starting at `base`.
+///
+/// Every read is bounded by the document's own length header, which must be
+/// non-negative and fit inside `bytes`: a header that is negative, overflows
+/// or runs past the buffer yields `None`, as does an element that runs past
+/// the end of its document. No read indexes past `bytes.len()`.
 fn scan_field(bytes: &[u8], base: usize, field_name: &str) -> Option<FieldLoc> {
     let target = field_name.as_bytes();
-    if base + 4 > bytes.len() {
-        return None;
-    }
-    let doc_len = i32::from_le_bytes(bytes[base..base + 4].try_into().ok()?) as usize;
-    let doc_end = base + doc_len;
+    let doc_len = read_len(bytes, base)?;
+    let doc_end = base.checked_add(doc_len)?;
+    // `doc` is a prefix of `bytes`, so offsets into it are offsets into
+    // `bytes`; slicing once here bounds every read below to this document.
+    let doc = bytes.get(..doc_end)?;
+    // `read_len` succeeded, so `base + 4 <= bytes.len()` cannot overflow.
     let mut pos = base + 4; // skip document length header
 
-    while pos < doc_end {
-        let type_byte = bytes[pos];
+    while let Some(&type_byte) = doc.get(pos) {
         if type_byte == 0x00 {
             break;
         }
         let element_type = ElementType::from(type_byte)?;
         let element_start = pos;
-        pos += 1; // skip type byte
 
-        // Read null-terminated field name
-        let name_start = pos;
-        while pos < doc_end && bytes[pos] != 0x00 {
-            pos += 1;
-        }
-        if pos >= doc_end {
-            return None;
-        }
-        let name = &bytes[name_start..pos];
-        pos += 1; // skip null terminator
-
-        let value_start = pos;
-        let element_end = skip_bson_value(type_byte, bytes, pos)?;
+        // Null-terminated field name. `pos < doc.len()`, so `pos + 1` cannot
+        // overflow and `doc.get(pos + 1..)` is at worst empty.
+        let name_and_rest = doc.get(pos + 1..)?;
+        let name_len = name_and_rest.iter().position(|&b| b == 0x00)?;
+        let name = name_and_rest.get(..name_len)?;
+        // type byte + name + nul, all inside `doc`.
+        let value_start = pos + 1 + name_len + 1;
+        let element_end = skip_bson_value(type_byte, doc, value_start)?;
 
         if name == target {
             return Some(FieldLoc {
@@ -509,34 +513,30 @@ fn scan_field_checked(
         return Err(RawBsonError::BadLength);
     }
     let doc_end = base.checked_add(doc_len).ok_or(RawBsonError::BadLength)?;
-    if doc_end > bytes.len() {
-        return Err(RawBsonError::Truncated);
-    }
+    // Bound every read below to this document (a prefix of `bytes`).
+    let doc = bytes.get(..doc_end).ok_or(RawBsonError::Truncated)?;
     let mut pos = base + 4; // skip document length header
 
-    while pos < doc_end {
-        let type_byte = bytes[pos];
+    while let Some(&type_byte) = doc.get(pos) {
         if type_byte == 0x00 {
             break;
         }
         let element_type =
             ElementType::from(type_byte).ok_or(RawBsonError::UnknownType(type_byte))?;
         let element_start = pos;
-        pos += 1; // skip type byte
 
-        // Read null-terminated field name.
-        let name_start = pos;
-        while pos < doc_end && bytes[pos] != 0x00 {
-            pos += 1;
-        }
-        if pos >= doc_end {
-            return Err(RawBsonError::Truncated); // name never terminated
-        }
-        let name = &bytes[name_start..pos];
-        pos += 1; // skip null terminator
-
-        let value_start = pos;
-        let element_end = try_skip_bson_value(type_byte, bytes, pos)?;
+        // Null-terminated field name; no nul before the document ends means
+        // the name (and so the document) is truncated.
+        let name_and_rest = doc.get(pos + 1..).ok_or(RawBsonError::Truncated)?;
+        let name_len = name_and_rest
+            .iter()
+            .position(|&b| b == 0x00)
+            .ok_or(RawBsonError::Truncated)?;
+        let name = name_and_rest
+            .get(..name_len)
+            .ok_or(RawBsonError::Truncated)?;
+        let value_start = pos + 1 + name_len + 1;
+        let element_end = try_skip_bson_value(type_byte, doc, value_start)?;
 
         if name == target {
             return Ok(Some(FieldLoc {
@@ -1258,6 +1258,207 @@ mod tests {
         buf.extend_from_slice(&body);
         buf.push(0x00);
         assert!(RawField::get(&buf, "n").is_none());
+    }
+
+    // ── Nested length headers (door 2 + door 3) ───────────────
+
+    /// `{ "a": { "x": 1 }, "z": 2 }` with the nested document's length header
+    /// replaced by `len`. The outer header and trailing nul stay valid, so this
+    /// is what `RawDocumentBuf::from_bytes` lets through.
+    fn nested_len(len: i32) -> Vec<u8> {
+        let doc = rawdoc! { "a": { "x": 1_i32 }, "z": 2_i32 };
+        let mut bytes = doc.as_bytes().to_vec();
+        // [outer len:4][0x03]["a\0"] → nested header at offset 7.
+        bytes[7..11].copy_from_slice(&len.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn nested_length_bad_is_none_not_panic() {
+        for len in [-1, i32::MIN, 0, 2, 4, 1_000, i32::MAX] {
+            let bytes = nested_len(len);
+            assert!(RawField::get_path(&bytes, "a.x").is_none(), "len {len}");
+            assert!(RawField::get_value(&bytes, "a.x").is_none(), "len {len}");
+            assert!(
+                RawField::try_get_path(&bytes, "a.x").is_err(),
+                "len {len}: corruption must not read as absent"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_length_too_small_does_not_leak_into_parent() {
+        // Length 5 is a valid empty document, but the bytes after it belong to
+        // the nested element: the nested scan must stop at its own end.
+        let bytes = nested_len(5);
+        assert!(RawField::get_path(&bytes, "a.x").is_none());
+    }
+
+    #[test]
+    fn top_level_length_bad_is_none_not_panic() {
+        let doc = rawdoc! { "a": 1_i32 };
+        for len in [-1, i32::MIN, 0, 4, 1_000, i32::MAX] {
+            let mut bytes = doc.as_bytes().to_vec();
+            bytes[0..4].copy_from_slice(&len.to_le_bytes());
+            assert!(RawField::get(&bytes, "a").is_none(), "len {len}");
+            assert!(RawField::get(&bytes, "missing").is_none(), "len {len}");
+            assert!(RawField::try_get(&bytes, "a").is_err(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn scan_from_base_near_usize_max_is_none() {
+        let bytes = rawdoc! { "a": 1_i32 }.as_bytes().to_vec();
+        assert!(scan_field(&bytes, usize::MAX - 2, "a").is_none());
+        assert!(scan_field_checked(&bytes, usize::MAX - 2, "a").is_err());
+    }
+
+    // ── No panic on any truncation or single-byte corruption ──
+
+    /// One document exercising every type the scanners skip, at three levels
+    /// of nesting, inside arrays, and next to each other.
+    fn rich_doc() -> bson::RawDocumentBuf {
+        let oid = bson::oid::ObjectId::from_bytes([7; 12]);
+        rawdoc! {
+            "_id": "id-1",
+            "d": 1.5_f64,
+            "s": "hello",
+            "n": { "x": 1_i32, "deep": { "y": "z", "arr": [1_i32, { "k": 2_i64 }] } },
+            "tags": ["a", "b", { "c": true }],
+            "bin": bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1, 2, 3] },
+            "oid": oid,
+            "b": false,
+            "t": bson::DateTime::from_millis(1_700_000_000_000),
+            "nul": null,
+            "i": 3_i32,
+            "ts": bson::Timestamp { time: 1, increment: 2 },
+            "l": 4_i64,
+            "dec": bson::Decimal128::from_bytes([9; 16]),
+            "last": "end",
+        }
+    }
+
+    const PATHS: &[&str] = &[
+        "_id",
+        "d",
+        "s",
+        "n",
+        "n.x",
+        "n.deep",
+        "n.deep.y",
+        "n.deep.arr",
+        "tags",
+        "bin",
+        "oid",
+        "b",
+        "t",
+        "nul",
+        "i",
+        "ts",
+        "l",
+        "dec",
+        "last",
+        "missing",
+        "n.missing",
+        "n.deep.y.z",
+    ];
+
+    const MULTIKEY_PATHS: &[&str] = &["tags.[]", "tags.[].c", "n.deep.arr.[].k", "n.x", "s"];
+
+    /// Drive every reader in the crate over `bytes`. Panics are the failure;
+    /// results are ignored.
+    fn exercise(bytes: &[u8]) {
+        for path in PATHS {
+            if let Some(f) = RawField::get_path(bytes, path) {
+                let _ = f.value();
+                let _ = f.try_value();
+                let _ = f.value_bytes();
+                // Descend into whatever was found, as callers do.
+                let _ = RawField::get(f.value_bytes(), "x");
+            }
+            let _ = RawField::get(bytes, path);
+            let _ = RawField::get_value(bytes, path);
+            let _ = RawField::try_get(bytes, path).map(|f| f.map(|f| f.try_value()));
+            let _ = RawField::try_get_path(bytes, path).map(|f| f.map(|f| f.try_value()));
+        }
+        for pos in 0..=bytes.len() + 1 {
+            for tb in [
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0A, 0x10, 0x11,
+            ] {
+                let _ = skip_bson_value(tb, bytes, pos);
+                let _ = try_skip_bson_value(tb, bytes, pos);
+            }
+            let _ = scan_field(bytes, pos, "x");
+            let _ = scan_field_checked(bytes, pos, "x");
+        }
+        if let Ok(doc) = RawDocument::from_bytes(bytes) {
+            for path in MULTIKEY_PATHS {
+                for_each_path_value(doc, path, &mut |_| {});
+            }
+            let update = rawdoc! { "s": "changed", "n": { "x": 9_i32 }, "new": 1_i32 };
+            let _ = raw_merge(doc, &update, "_id");
+            let _ = raw_merge(&update, doc, "_id");
+        }
+    }
+
+    #[test]
+    fn no_panic_on_any_truncation() {
+        let doc = rich_doc();
+        let bytes = doc.as_bytes();
+        for cut in 0..bytes.len() {
+            // Plain truncation: the outer header now overstates the length.
+            exercise(&bytes[..cut]);
+            // Truncation with the outer header and trailing nul repaired, so
+            // it passes `RawDocument::from_bytes` and reaches the walkers.
+            if cut >= 4 {
+                let mut fixed = bytes[..cut].to_vec();
+                fixed.push(0);
+                let len = fixed.len() as i32;
+                fixed[0..4].copy_from_slice(&len.to_le_bytes());
+                exercise(&fixed);
+            }
+        }
+    }
+
+    #[test]
+    fn no_panic_on_any_single_byte_corruption() {
+        let doc = rich_doc();
+        let bytes = doc.as_bytes();
+        for at in 0..bytes.len() {
+            for val in [0x00, 0x01, 0x03, 0x04, 0x05, 0x7F, 0x80, 0xFE, 0xFF] {
+                let mut corrupt = bytes.to_vec();
+                corrupt[at] = val;
+                exercise(&corrupt);
+            }
+        }
+    }
+
+    #[test]
+    fn no_panic_on_any_length_header_corruption() {
+        // Overwrite each 4-byte window with lengths chosen to hit sign,
+        // overflow and off-by-one edges, so every length header in the
+        // document (outer, nested docs, arrays, strings, binary) is covered.
+        let doc = rich_doc();
+        let bytes = doc.as_bytes();
+        let lens = [
+            i32::MIN,
+            -1,
+            0,
+            1,
+            3,
+            4,
+            5,
+            bytes.len() as i32 - 1,
+            bytes.len() as i32 + 1,
+            i32::MAX,
+        ];
+        for at in 0..bytes.len().saturating_sub(4) {
+            for len in lens {
+                let mut corrupt = bytes.to_vec();
+                corrupt[at..at + 4].copy_from_slice(&len.to_le_bytes());
+                exercise(&corrupt);
+            }
+        }
     }
 
     // ── RawBsonError Display ───────────────────────────────────
