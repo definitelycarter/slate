@@ -284,13 +284,14 @@ For a join-free query the planner binds the whole row to a single alias (`RowBin
 `Database::import(...)` — the backend-neutral counterpart to the physical
 `BackupStore::backup` in the [storage tier](./architecture-storage.md). It lives
 here because only this tier sees the collection catalog (`pk_path`, `ttl_path`,
-indexes and their unique subset); the store layer sees only keys and bytes.
+secondary / compound / unique indexes, vector indexes, and validator / trigger /
+UDF bindings); the store layer sees only keys and bytes.
 
 A dump is a directory:
 
 ```
 dump/
-  manifest.bson            ← versioned collection definitions
+  manifest.bson            ← versioned collection definitions (format v2)
   <cf>.<collection>.bson   ← one streamed document file per collection (concatenated raw BSON)
 ```
 
@@ -302,10 +303,21 @@ encoding migration, and it means the target backend always gets correctly-encode
 indexes for *its* current encoding version. Consequently a dump round-trips across
 backends (e.g. redb → RocksDB), which physical backup cannot do.
 
+Each collection definition (`CollectionDef`) records every secondary index as an
+`IndexDef` (its component fields in key order, so compound indexes are explicit,
+plus `unique`), every vector index as its full `VectorIndexSpec` (path, dims,
+metric, element width), and the validator / trigger / UDF bindings as
+`BindingDef { name, func }` pairs. Native code is never dumped: the importing
+process registers the same functions, and a binding whose target is missing is
+recreated anyway and reported by `dangling_bindings()` (a dangling validator or
+trigger blocks writes, as for any unresolved binding). Bindings are recreated after
+the documents load, so dumped documents are not re-validated and triggers do not
+re-fire. Version-1 dumps (index identities + unique subset only) still import.
+
 Scope is whole-DB or per-collection in both directions. Collision behavior on an
 existing target is `OnCollision::Error` (default) / `Overwrite` / `Skip`. The BSON
 canonical format is lossless — ObjectId, DateTime, and Decimal128 survive a
-round-trip. Public types (`Manifest`, `CollectionDef`, `ExportOptions`,
+round-trip. Public types (`Manifest`, `CollectionDef`, `IndexDef`, `BindingDef`, `ExportOptions`,
 `ImportOptions`, `ExportReport`, `ImportReport`, `OnCollision`) are re-exported
 from `slate-db`. See the
 [Logical Export / Import RFC](./rfcs/logical-export-import.md). JSONL interop export

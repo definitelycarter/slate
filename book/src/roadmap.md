@@ -247,7 +247,8 @@ uninstrumented:
 - **[Logical Export / Import](./rfcs/logical-export-import.md)** — *done (BSON path).*
   `Database::export` / `import` and CLI `.export` / `.import` write a portable
   dump directory: a versioned `manifest.bson` (collection defs — `pk_path`,
-  `ttl_path`, indexes incl. the unique subset) plus one `<cf>.<collection>.bson`
+  `ttl_path`, secondary/compound/unique indexes, vector indexes with their
+  options, and validator/trigger/UDF bindings by name) plus one `<cf>.<collection>.bson`
   document-stream per collection. Index *entries* are never dumped — import
   rebuilds them from the records (the "records are source of truth" contract), so
   the *target* backend gets correctly-encoded indexes. That makes it the

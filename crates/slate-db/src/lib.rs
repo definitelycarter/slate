@@ -21,7 +21,8 @@ pub use database::{
 };
 pub use error::DbError;
 pub use export::{
-    CollectionDef, ExportOptions, ExportReport, ImportOptions, ImportReport, Manifest, OnCollision,
+    BindingDef, CollectionDef, ExportOptions, ExportReport, ImportOptions, ImportReport, IndexDef,
+    Manifest, OnCollision,
 };
 pub use hooks::{HookRegistry, HookSnapshot};
 pub use limits::QueryLimits;
