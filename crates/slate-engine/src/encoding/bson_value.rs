@@ -58,6 +58,18 @@ pub(crate) fn decode_f64_sortable(b: [u8; 8]) -> f64 {
     f64::from_bits(bits)
 }
 
+/// Copy `bytes` into a fixed-size array when it is exactly `N` bytes long.
+///
+/// Returns `None` for any other length, so callers can fall back instead of
+/// indexing or unwrapping.
+#[inline]
+fn exact_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    match bytes.split_first_chunk::<N>() {
+        Some((chunk, [])) => Some(*chunk),
+        _ => None,
+    }
+}
+
 /// A raw BSON value: type tag + value bytes.
 ///
 /// This is the shared representation for doc_id and index values.
@@ -180,12 +192,10 @@ impl<'a> BsonValue<'a> {
     /// Construct from a raw `[tag][bytes]` slice.
     #[cfg(test)]
     pub fn from_slice(raw: &'a [u8]) -> Option<Self> {
-        if raw.is_empty() {
-            return None;
-        }
+        let (&tag, bytes) = raw.split_first()?;
         Some(BsonValue {
-            tag: ElementType::from(raw[0])?,
-            bytes: Cow::Borrowed(&raw[1..]),
+            tag: ElementType::from(tag)?,
+            bytes: Cow::Borrowed(bytes),
         })
     }
 
@@ -213,21 +223,17 @@ impl<'a> BsonValue<'a> {
     ///
     /// Returns `(value, remaining)`.
     pub fn parse_length_prefixed(bytes: &'a [u8]) -> Option<(Self, &'a [u8])> {
-        if bytes.len() < LP_HEADER {
-            return None;
-        }
-        let tag = ElementType::from(bytes[0])?;
-        let len = u16::from_be_bytes([bytes[1], bytes[2]]) as usize;
-        let total = LP_HEADER + len;
-        if bytes.len() < total {
-            return None;
-        }
+        let ([tag, len_hi, len_lo], rest) = bytes.split_first_chunk::<LP_HEADER>()?;
+        let tag = ElementType::from(*tag)?;
+        let len = u16::from_be_bytes([*len_hi, *len_lo]) as usize;
+        let value = rest.get(..len)?;
+        let remaining = rest.get(len..)?;
         Some((
             BsonValue {
                 tag,
-                bytes: Cow::Borrowed(&bytes[LP_HEADER..total]),
+                bytes: Cow::Borrowed(value),
             },
-            &bytes[total..],
+            remaining,
         ))
     }
 
@@ -237,21 +243,21 @@ impl<'a> BsonValue<'a> {
             ElementType::String => {
                 bson::RawBson::String(std::str::from_utf8(&self.bytes).ok()?.to_string())
             }
-            ElementType::ObjectId if self.bytes.len() == 12 => {
-                let oid = bson::oid::ObjectId::from_bytes(self.bytes[..12].try_into().ok()?);
+            ElementType::ObjectId => {
+                let oid = bson::oid::ObjectId::from_bytes(exact_array::<12>(&self.bytes)?);
                 bson::RawBson::ObjectId(oid)
             }
-            ElementType::Int32 if self.bytes.len() == 4 => {
-                bson::RawBson::Int32(decode_i32_sortable(self.bytes[..4].try_into().ok()?))
+            ElementType::Int32 => {
+                bson::RawBson::Int32(decode_i32_sortable(exact_array::<4>(&self.bytes)?))
             }
-            ElementType::Int64 if self.bytes.len() == 8 => {
-                bson::RawBson::Int64(decode_i64_sortable(self.bytes[..8].try_into().ok()?))
+            ElementType::Int64 => {
+                bson::RawBson::Int64(decode_i64_sortable(exact_array::<8>(&self.bytes)?))
             }
-            ElementType::Double if self.bytes.len() == 8 => {
-                bson::RawBson::Double(decode_f64_sortable(self.bytes[..8].try_into().ok()?))
+            ElementType::Double => {
+                bson::RawBson::Double(decode_f64_sortable(exact_array::<8>(&self.bytes)?))
             }
-            ElementType::DateTime if self.bytes.len() == 8 => {
-                let millis = decode_i64_sortable(self.bytes[..8].try_into().ok()?);
+            ElementType::DateTime => {
+                let millis = decode_i64_sortable(exact_array::<8>(&self.bytes)?);
                 bson::RawBson::DateTime(bson::DateTime::from_millis(millis))
             }
             ElementType::Boolean => {
@@ -275,17 +281,19 @@ impl<'a> BsonValue<'a> {
     /// drops out (`None`), and every other type (incl. `DateTime`) is unchanged.
     /// Index-write only; doc_ids never pass through here.
     pub(crate) fn into_index_value(self) -> Option<BsonValue<'a>> {
-        let f = match self.tag {
-            ElementType::Int32 if self.bytes.len() == 4 => {
-                decode_i32_sortable(self.bytes[..4].try_into().ok()?) as f64
+        let decoded = match self.tag {
+            ElementType::Int32 => {
+                exact_array::<4>(&self.bytes).map(|b| decode_i32_sortable(b) as f64)
             }
-            ElementType::Int64 if self.bytes.len() == 8 => {
-                decode_i64_sortable(self.bytes[..8].try_into().ok()?) as f64
+            ElementType::Int64 => {
+                exact_array::<8>(&self.bytes).map(|b| decode_i64_sortable(b) as f64)
             }
-            ElementType::Double if self.bytes.len() == 8 => {
-                decode_f64_sortable(self.bytes[..8].try_into().ok()?)
-            }
-            _ => return Some(self),
+            ElementType::Double => exact_array::<8>(&self.bytes).map(decode_f64_sortable),
+            _ => None,
+        };
+        // Wrong-length numerics pass through unchanged, like non-numeric tags.
+        let Some(f) = decoded else {
+            return Some(self);
         };
         Some(BsonValue {
             tag: self.tag,
@@ -307,26 +315,33 @@ impl std::fmt::Display for BsonValue<'_> {
                 }
                 Ok(())
             }
-            // The `try_into().unwrap()`s below are infallible: each arm's length
-            // guard makes the slice exactly the array size it converts to.
-            ElementType::Int32 if self.bytes.len() == 4 => {
-                let n = decode_i32_sortable(self.bytes[..4].try_into().unwrap());
-                write!(f, "{n}")
-            }
-            ElementType::Int64 | ElementType::DateTime if self.bytes.len() == 8 => {
-                let n = decode_i64_sortable(self.bytes[..8].try_into().unwrap());
-                write!(f, "{n}")
-            }
-            ElementType::Double if self.bytes.len() == 8 => {
-                let n = decode_f64_sortable(self.bytes[..8].try_into().unwrap());
-                write!(f, "{n}")
-            }
+            // A numeric value of the wrong length falls back to the raw tag
+            // display, the same as an unsupported tag.
+            ElementType::Int32 => match exact_array::<4>(&self.bytes) {
+                Some(b) => write!(f, "{}", decode_i32_sortable(b)),
+                None => self.fmt_raw_tag(f),
+            },
+            ElementType::Int64 | ElementType::DateTime => match exact_array::<8>(&self.bytes) {
+                Some(b) => write!(f, "{}", decode_i64_sortable(b)),
+                None => self.fmt_raw_tag(f),
+            },
+            ElementType::Double => match exact_array::<8>(&self.bytes) {
+                Some(b) => write!(f, "{}", decode_f64_sortable(b)),
+                None => self.fmt_raw_tag(f),
+            },
             ElementType::Boolean => {
                 let b = self.bytes.first().is_some_and(|&v| v != 0);
                 write!(f, "{b}")
             }
-            _ => write!(f, "<bson 0x{:02x}>", self.tag as u8),
+            _ => self.fmt_raw_tag(f),
         }
+    }
+}
+
+impl BsonValue<'_> {
+    /// Display fallback for tags (or lengths) `Display` can't decode.
+    fn fmt_raw_tag(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<bson 0x{:02x}>", self.tag as u8)
     }
 }
 
@@ -513,6 +528,91 @@ mod tests {
     #[test]
     fn from_slice_empty_returns_none() {
         assert!(BsonValue::from_slice(&[]).is_none());
+    }
+
+    #[test]
+    fn from_slice_tag_only_has_empty_bytes() {
+        let parsed = BsonValue::from_slice(&[ElementType::String as u8]).unwrap();
+        assert_eq!(parsed.tag, ElementType::String);
+        assert!(parsed.bytes.is_empty());
+    }
+
+    #[test]
+    fn from_slice_unknown_tag_returns_none() {
+        assert!(BsonValue::from_slice(&[0x99, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn parse_length_prefixed_short_inputs_return_none() {
+        assert!(BsonValue::parse_length_prefixed(&[]).is_none());
+        assert!(BsonValue::parse_length_prefixed(&[0x02]).is_none());
+        assert!(BsonValue::parse_length_prefixed(&[0x02, 0x00]).is_none());
+        // Header claims 4 value bytes but only 3 follow.
+        assert!(BsonValue::parse_length_prefixed(&[0x02, 0x00, 0x04, b'a', b'b', b'c']).is_none());
+        // Unknown tag.
+        assert!(BsonValue::parse_length_prefixed(&[0x99, 0x00, 0x00]).is_none());
+    }
+
+    #[test]
+    fn parse_length_prefixed_zero_length_value() {
+        let (parsed, rest) = BsonValue::parse_length_prefixed(&[0x02, 0x00, 0x00, 0xff]).unwrap();
+        assert_eq!(parsed.tag, ElementType::String);
+        assert!(parsed.bytes.is_empty());
+        assert_eq!(rest, &[0xff]);
+    }
+
+    #[test]
+    fn display_numeric_types() {
+        let show = |v: RawBsonRef<'_>| BsonValue::from_raw_bson_ref(v).unwrap().to_string();
+        assert_eq!(show(RawBsonRef::Int32(-42)), "-42");
+        assert_eq!(show(RawBsonRef::Int64(1_000_000_000_000)), "1000000000000");
+        assert_eq!(show(RawBsonRef::Double(2.5)), "2.5");
+        assert_eq!(
+            show(RawBsonRef::DateTime(bson::DateTime::from_millis(
+                1_700_000_000_000
+            ))),
+            "1700000000000"
+        );
+        assert_eq!(show(RawBsonRef::Boolean(true)), "true");
+    }
+
+    #[test]
+    fn display_wrong_length_numeric_falls_back_to_tag() {
+        let short = [0u8; 3];
+        let cases = [
+            (ElementType::Int32, "<bson 0x10>"),
+            (ElementType::Int64, "<bson 0x12>"),
+            (ElementType::Double, "<bson 0x01>"),
+            (ElementType::DateTime, "<bson 0x09>"),
+        ];
+        for (tag, expected) in cases {
+            assert_eq!(BsonValue::from_parts(tag, &short).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn wrong_length_numeric_decodes_conservatively() {
+        let short = [0u8; 3];
+        for tag in [
+            ElementType::ObjectId,
+            ElementType::Int32,
+            ElementType::Int64,
+            ElementType::Double,
+            ElementType::DateTime,
+        ] {
+            let val = BsonValue::from_parts(tag, &short);
+            assert!(val.to_raw_bson().is_none());
+            // Index re-keying passes wrong-length numerics through unchanged.
+            assert_eq!(val.clone().into_index_value(), Some(val));
+        }
+    }
+
+    #[test]
+    fn exact_array_requires_exact_length() {
+        assert_eq!(exact_array::<2>(&[1, 2]), Some([1, 2]));
+        assert_eq!(exact_array::<2>(&[1]), None);
+        assert_eq!(exact_array::<2>(&[1, 2, 3]), None);
+        assert_eq!(exact_array::<0>(&[]), Some([]));
     }
 
     #[test]
