@@ -196,13 +196,14 @@ if !report.ok() {
 }
 ```
 
-`verify()` is a pure read path — it opens its own read-only snapshot and is safe to run on a live database. `IntegrityReport` carries the counts walked (`records_checked`, `index_entries_checked`, `unique_slots_checked`) and an `issues` list; `report.ok()` is `true` when that list is empty. Each `IntegrityIssue` names the field and document involved and falls into one of:
+`verify()` is a pure read path — it opens its own read-only snapshot and is safe to run on a live database. `IntegrityReport` carries the counts walked (`records_checked`, `index_entries_checked`, `unique_slots_checked`, `array_markers_checked`) and an `issues` list; `report.ok()` is `true` when that list is empty. Each `IntegrityIssue` names the field and document involved and falls into one of:
 
 - an index entry that is **missing**, **orphaned**, or has **mismatched** metadata;
 - a unique slot that is **missing**, **orphaned**, or owned by the **wrong** document;
+- an array marker that is **missing** or **orphaned**;
 - a stored record that is **undecodable**.
 
-`repair()` reuses the same reindex path as the on-disk encoding migration: records are authoritative, so rebuilding the `i`/`u` structures from them restores consistency.
+`repair()` reuses the same reindex path as the on-disk encoding migration: records are authoritative, so rebuilding the `i`/`u` structures and the array markers from them restores consistency.
 
 ## Encryption at Rest
 

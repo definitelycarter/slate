@@ -9,11 +9,18 @@
 //! bug it exists to repair (decoding the old string entries directly could
 //! mis-split them). Unique (`u`) entries are untouched: their value runs to the
 //! end of the key with no doc_id suffix, so the boundary fix does not affect them.
+//!
+//! Version 2 adds the array markers (`a` keys) the planner consults before
+//! answering a Mongo-style equality from a scalar index alone. They are purely
+//! additive — a v1 store's `i` entries are already correct — so the v1 → v2 step
+//! only derives the markers from the records; a v0 store gets the full reindex,
+//! which builds them too.
 
 use std::borrow::Cow;
 
 use slate_store::{Store, Transaction};
 
+use crate::encoding::index_record::array_markers_from_document;
 use crate::encoding::{IndexRecord, Key, KeyPrefix, Record};
 use crate::error::EngineError;
 use crate::traits::{Engine, EngineTransaction};
@@ -63,9 +70,12 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         self.format_version(Format::IndexEncoding)
     }
 
-    /// Reindex every collection (across all CFs) and stamp the current version.
-    /// Assumes the caller has already checked the version is behind.
+    /// Bring every collection (across all CFs) up to the current index
+    /// encoding and stamp the version. Assumes the caller has already checked the
+    /// version is behind: a v0 store is fully reindexed (string-boundary fix plus
+    /// array markers); a v1 store only gains its array markers.
     pub(crate) fn run_index_encoding_migration(&self) -> Result<(), EngineError> {
+        let from = self.index_encoding_version()?;
         let sys = self.sys_cf()?;
 
         // Enumerate collections first so the sys-CF scan's borrow is released
@@ -80,7 +90,11 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         }
 
         for (cf, name) in &collections {
-            self.reindex_collection_indexes(cf, name)?;
+            if from == 0 {
+                self.reindex_collection_indexes(cf, name)?;
+            } else {
+                self.rebuild_array_markers(cf, name)?;
+            }
         }
 
         self.stamp_format_version(Format::IndexEncoding)?;
@@ -118,6 +132,11 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             .scan_prefix(&cf_handle, &rec_prefix)?
             .collect::<Result<_, _>>()?;
 
+        // The array markers are derived from the same paths, so drop them too
+        // and rebuild them in the same pass.
+        let marker_prefix = KeyPrefix::ArrayMarkerCollection(Cow::Borrowed(name)).encode();
+        self.delete_prefix(&cf_handle, &marker_prefix)?;
+
         for (key_bytes, value_bytes) in &records {
             let Some(Key::Record(_, doc_id)) = Key::decode(key_bytes) else {
                 continue;
@@ -133,8 +152,44 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                     .collect();
                 self.txn.put_batch(&cf_handle, &refs)?;
             }
+            for marker in array_markers_from_document(name, &paths, doc, &doc_id) {
+                self.txn.put(&cf_handle, &marker, &[])?;
+            }
         }
 
+        Ok(())
+    }
+
+    /// Drop and rebuild a collection's array markers (`a` keys) from its
+    /// records, leaving its `i` and `u` entries alone. The v1 → v2 migration
+    /// step: the markers are new in v2 and the index entries are already current.
+    pub(crate) fn rebuild_array_markers(&self, cf: &str, name: &str) -> Result<(), EngineError> {
+        let cf_handle = self.txn.cf(cf)?;
+        let meta = self.load_collection_meta(cf, name)?;
+        let specs = self.load_indexes(cf, name)?;
+        let mut paths: Vec<String> = specs.into_iter().map(|s| s.path).collect();
+        if !paths.iter().any(|p| p == &meta.ttl) {
+            paths.push(meta.ttl);
+        }
+
+        let marker_prefix = KeyPrefix::ArrayMarkerCollection(Cow::Borrowed(name)).encode();
+        self.delete_prefix(&cf_handle, &marker_prefix)?;
+
+        let rec_prefix = KeyPrefix::Record(Cow::Borrowed(name)).encode();
+        let records: Vec<(Vec<u8>, Vec<u8>)> = self
+            .txn
+            .scan_prefix(&cf_handle, &rec_prefix)?
+            .collect::<Result<_, _>>()?;
+        for (key_bytes, value_bytes) in records {
+            let Some(Key::Record(_, doc_id)) = Key::decode(&key_bytes) else {
+                continue;
+            };
+            let record = Record::from_bytes(value_bytes)?;
+            let doc = record.doc()?;
+            for marker in array_markers_from_document(name, &paths, doc, &doc_id) {
+                self.txn.put(&cf_handle, &marker, &[])?;
+            }
+        }
         Ok(())
     }
 }
@@ -354,5 +409,52 @@ mod tests {
             assert_eq!(got, 2);
             tx.rollback().unwrap();
         }
+    }
+
+    /// A v1 store (written before array markers existed) gains its markers on
+    /// open, leaving its index entries alone, and then verifies clean.
+    #[test]
+    fn migrate_v1_builds_array_markers() {
+        let engine = KvEngine::new(MemoryStore::new());
+        engine.migrate_index_encoding().unwrap();
+        {
+            let tx = engine.begin(false).unwrap();
+            tx.create_collection(DEFAULT_CF, "c", &CreateCollectionOptions::default())
+                .unwrap();
+            tx.create_index(DEFAULT_CF, "c", "tags").unwrap();
+            let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+            tx.put(&handle, &bson::rawdoc! { "_id": "arr", "tags": ["a"] })
+                .unwrap();
+            tx.put(&handle, &bson::rawdoc! { "_id": "one", "tags": "a" })
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        // Simulate a v1 store: no markers, version 1.
+        {
+            let tx = engine.begin(false).unwrap();
+            let cf = tx.txn.cf(DEFAULT_CF).unwrap();
+            let prefix = KeyPrefix::ArrayMarkerCollection(Cow::Borrowed("c")).encode();
+            tx.delete_prefix(&cf, &prefix).unwrap();
+            let sys = tx.sys_cf().unwrap();
+            tx.txn
+                .put(&sys, Format::IndexEncoding.sys_key(), &[1])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        {
+            let tx = engine.begin(true).unwrap();
+            let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+            assert!(!tx.has_array_values(&handle, "tags").unwrap());
+            tx.rollback().unwrap();
+        }
+
+        engine.migrate_index_encoding().unwrap();
+
+        let tx = engine.begin(true).unwrap();
+        assert_eq!(tx.index_encoding_version().unwrap(), INDEX_ENCODING_VERSION);
+        let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+        assert!(tx.has_array_values(&handle, "tags").unwrap());
+        tx.rollback().unwrap();
+        assert!(engine.verify(DEFAULT_CF, "c").unwrap().ok());
     }
 }

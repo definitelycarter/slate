@@ -22,14 +22,28 @@ emulator. Planned successor: a hermetic golden-replay suite (capture Cosmos resu
 offline, commit them, replay in-process) so the oracle runs under `cargo test`
 without Docker.
 
-**Known gap — indexed equality on an array-valued field.** A Mongo equality
-(`{f: v}`, `$eq`, each `$in` value) is planned as a consumed `IndexScan Eq` when
-`f` has a scalar index, on the premise that the field is never an array. But a
-scalar index has no entry for a document whose `f` *is* an array, so such a
-document is silently missed with the index and found without it (the SQL
-`c.f = v OR ARRAY_CONTAINS(c.f, v)` idiom behaves the same). To do: either keep
-array-valued fields out of that plan (e.g. union in a `.[]` index or fall back
-to a scan) or index array elements under the scalar index too.
+**Indexed equality on an array-valued field — Done.** A Mongo equality
+(`{f: v}`, `$eq`, each `$in` value) — the SQL `c.f = v OR ARRAY_CONTAINS(c.f, v)`
+idiom — used to be planned as a consumed `IndexScan Eq` whenever `f` had a scalar
+index. A scalar index has no entry for a document whose `f` is an array, so those
+documents were silently missed by `find` and by `update_many`/`delete_many`
+filters. Now the engine keeps an **array marker** (`a\0{collection}\0{field}\0{doc_id}`)
+for each document whose single-field index path holds an array, maintained by the
+same index diff as the `i` entries (so it disappears when the field stops being an
+array, and is rebuilt by import, repair and the v1 → v2 index-encoding migration).
+Planning a query reads, per single-field index, whether any marker exists:
+
+- no arrays → the consumed `IndexScan Eq`, unchanged;
+- arrays and an `f.[]` index → `IndexMerge(Or)` of the scalar `Eq` and the element
+  lookup, rechecked;
+- arrays and no `f.[]` index → a filtered scan.
+
+Plain SQL `=`, ranges and `IN` never match an array, so they keep using the
+sparse index. Cost: one prefix seek per single-field index when a
+find/update/delete/replace is planned, and one field lookup per index on each
+write. Follow-up (not done): the marker keyspace could itself be a candidate
+source — union the scalar `Eq` with the array-valued documents — instead of a
+full scan when there's no `f.[]` index.
 
 ## Database Hardening — proposed
 

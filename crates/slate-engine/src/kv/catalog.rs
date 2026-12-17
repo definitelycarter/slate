@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use slate_store::{Store, Transaction};
 
-use crate::encoding::index_record::unique_entries_from_document;
+use crate::encoding::index_record::{array_markers_from_document, unique_entries_from_document};
 use crate::encoding::{IndexRecord, Key, KeyPrefix, Record};
 use crate::error::EngineError;
 use crate::traits::{
@@ -263,6 +263,9 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
         let ttl_prefix =
             KeyPrefix::IndexField(Cow::Borrowed(name), Cow::Borrowed(&meta.ttl)).encode();
         self.delete_prefix(&cf_handle, &ttl_prefix)?;
+        // Array markers for every path of the collection (one shared prefix).
+        let marker_prefix = KeyPrefix::ArrayMarkerCollection(Cow::Borrowed(name)).encode();
+        self.delete_prefix(&cf_handle, &marker_prefix)?;
 
         // Delete all vector data entries (one prefix per indexed vector field).
         let vector_specs = self.load_vector_indexes(cf, name)?;
@@ -401,6 +404,12 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
                 self.txn.put_batch(&cf_handle, &refs)?;
             }
 
+            // Array markers for a document whose value at a single-field path
+            // is an array (which the scalar index above holds no entry for).
+            for marker in array_markers_from_document(collection, &indexes, doc, &doc_id) {
+                self.txn.put(&cf_handle, &marker, &[])?;
+            }
+
             // For a unique index, also write `u` entries — failing the whole
             // operation if existing data already holds a duplicate value.
             if options.unique {
@@ -423,13 +432,17 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
     fn drop_index(&self, cf: &str, collection: &str, field: &str) -> Result<(), EngineError> {
         let cf_handle = self.txn.cf(cf)?;
 
-        // Delete all index entries for this field (`i` and any `u` entries).
+        // Delete all index entries for this field (`i`, any `u` entries, and
+        // its array markers).
         let idx_prefix =
             KeyPrefix::IndexField(Cow::Borrowed(collection), Cow::Borrowed(field)).encode();
         self.delete_prefix(&cf_handle, &idx_prefix)?;
         let u_prefix =
             KeyPrefix::UniqueIndexField(Cow::Borrowed(collection), Cow::Borrowed(field)).encode();
         self.delete_prefix(&cf_handle, &u_prefix)?;
+        let marker_prefix =
+            KeyPrefix::ArrayMarkerField(Cow::Borrowed(collection), Cow::Borrowed(field)).encode();
+        self.delete_prefix(&cf_handle, &marker_prefix)?;
 
         // Delete the index config key from _sys_.
         let sys = self.sys_cf()?;

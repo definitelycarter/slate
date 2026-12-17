@@ -46,10 +46,15 @@ Sargable today (`crates/slate-planner/src/sargable.rs`), all confirmed by
   range bounds combined in `field_index_scan`, `sargable.rs:159-220`).
 - `x IN (…)` → `IndexMerge(Or)` of `Eq`; `x BETWEEN a AND b` → `Range` (SQL sugar,
   desugared before the planner).
-- Mongo `{x: lit}` → the `x = lit OR ARRAY_CONTAINS(x, lit)` idiom (`as_mongo_eq`,
-  `sargable.rs:374`), recognised as an `Eq` and **consumed** (no residual recheck:
-  a scalar index holds no array entries, so the idiom is vacuously true over the
-  candidate set — `sargable.rs:104-114`).
+- Mongo `{x: lit}` → the `x = lit OR ARRAY_CONTAINS(x, lit)` idiom (`as_mongo_eq`),
+  planned by `mongo_eq_access` according to whether any document's `x` is an
+  array (`CollectionMeta::array_valued`, from the engine's array markers — see
+  fact 3 below):
+  - never an array → an `Eq` on the scalar index, **consumed** (every candidate
+    has `x = lit`, so the idiom is true over them, and nothing is missed);
+  - sometimes an array, `x.[]` indexed → `IndexMerge(Or)` of the scalar `Eq` and
+    the `x.[]` element lookup, **retained**;
+  - sometimes an array, no `x.[]` → not sargable (filtered scan).
 - Mongo `{x.[]: lit}` → `MultikeyEq` (`as_multikey_eq`, `sargable.rs:412`) →
   multikey `Eq`, kept as a residual recheck (`sargable.rs:119-125`).
 
@@ -74,7 +79,7 @@ family below.
 `Filter`) re-runs the original predicate over the candidate set, so it removes
 false positives for free. It can never *add* a row the index dropped. So the
 doctrine holds only while the index is a true *superset* — it may over-return, but
-must never under-return. Two engine facts bear on this:
+must never under-return. Three engine facts bear on this:
 
 1. **The variable-width string boundary — fixed (was a gating bug).** An `i` key is
    `i\0{collection}\0{field}\0{value_bytes}{doc_id_lp}` with *no delimiter* between
@@ -94,6 +99,18 @@ must never under-return. Two engine facts bear on this:
    `id_hash` (`index_merge.rs:34`, `:48`, `:72`). So a multikey pushdown that skips
    dedup over-returns *duplicate rows* — a wrong answer the recheck can't fix
    (it filters values, not multiplicities). See [increment A](#a--multikey-containment).
+3. **A scalar index has no entry for an array-valued field — fixed (was a silent
+   wrong-results bug).** Sparse indexing skips an array value entirely (neither
+   the array nor its elements get an `i` entry). That is harmless for SQL `=`,
+   ranges and `IN`, which never match an array, but the Mongo equality idiom
+   *does* match an array containing `lit`. It used to be consumed as a plain
+   scalar `Eq` on the premise that the field is never an array, so array-valued
+   documents were never candidates — missed by `find` and by write filters alike.
+   The engine now writes an **array marker** (`a\0{collection}\0{field}\0{doc_id_lp}`)
+   for each such document, maintained by the index diff (index-encoding v2), and
+   the planner consumes the scalar `Eq` only while the field has no markers. A
+   marker per document rather than a "has seen arrays" flag keeps this exact: it
+   clears as soon as the last array goes, and avoids a hot shared key on writes.
 
 ## The doctrine
 
@@ -252,14 +269,14 @@ never reach the planner (`crates/slate-query/src/translate.rs`).
 
 | Operator | AST it emits | Sargable? |
 |---|---|---|
-| `{x: v}` / `$eq` (scalar) | `x = v OR ARRAY_CONTAINS(x, v)` (`eq_or_contains:187`) | yes — `Scan Eq`, consumed |
+| `{x: v}` / `$eq` (scalar) | `x = v OR ARRAY_CONTAINS(x, v)` (`eq_or_contains:187`) | yes — `Scan Eq`, consumed, while no `x` is an array; then `Scan Eq` ∪ `x.[]` `Multikey` (retained), or a scan without `x.[]` (fact 3) |
 | `{x: null}` | adds a `NOT IS_DEFINED(x)` disjunct (`:187-213`) | no — the null disjunct is non-sargable (sparse) |
 | `{"x.[]": v}` | `MultikeyEq` (`multikey_eq:218`) | yes — `Multikey`, retained |
 | `$gt/$gte/$lt/$lte` (scalar) | `Binary{cmp, x, v}` (`:242-245`) | yes — `Scan Range` (rejected on `.[]`) |
 | `$and`, `$or` | `Binary{And/Or}` (`:72-73`) | structural |
 | `$exists` | `IS_DEFINED(x)` / `NOT …` (`translate_exists:302`) | no — sparse |
 | `$regex` + `$options` | `REGEXMATCH(x, "(?<opts>)<pat>")` (`translate_regex:261`) | **B** iff anchored literal prefix and no `i` option |
-| `$in` | `OR` of `eq_or_contains` per value (`translate_in`); `false` when empty | yes — `IndexMerge(Or)` of `Scan Eq` when every value is indexable (not with a `null`) |
+| `$in` | `OR` of `eq_or_contains` per value (`translate_in`); `false` when empty | yes — `IndexMerge(Or)` of each value's `{x: v}` access when every value is indexable (not with a `null`), so the array-valued rule above applies per value |
 | `$nin`, `$ne` | `IIF(<$in / $eq match>, false, true)` (`not_matching`) — so a missing field matches | no |
 | `$not`, `$nor`, `$elemMatch`, `$all`, `$size`, `$type`, `$mod` | — | **unsupported** (`TranslateError::Unsupported`) — out of scope until translated. |
 

@@ -500,6 +500,7 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 
@@ -765,6 +766,7 @@ mod tests {
             compound_indexes,
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 

@@ -169,6 +169,7 @@ pub(crate) fn query_plan<S: Store>(
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".to_string(),
+            array_valued: Vec::new(),
         }
     };
     let ctx = slate_planner::PlanContext {

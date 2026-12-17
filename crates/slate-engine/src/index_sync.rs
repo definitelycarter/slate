@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::encoding::bson_value::BsonValue;
-use crate::encoding::index_record::unique_entries_from_document;
+use crate::encoding::index_record::{array_markers_from_document, unique_entries_from_document};
 use crate::encoding::{IndexRecord, Record};
 use crate::error::EngineError;
 
@@ -101,8 +101,9 @@ impl<'a> IndexDiff<'a> {
             });
         }
 
-        // Build new index entries (both `i` and `u`); empty when deleting.
-        let (new_entries, new_unique) = match self.record {
+        // Build new index entries (`i`, `u`, and array markers); empty when
+        // deleting.
+        let (new_entries, new_unique, new_markers) = match self.record {
             Some(record) => {
                 let new_doc = record.doc()?;
                 let new_ttl = record.ttl_millis();
@@ -123,13 +124,19 @@ impl<'a> IndexDiff<'a> {
                         self.doc_id,
                     )
                 };
-                (entries, unique)
+                let markers = array_markers_from_document(
+                    collection,
+                    &self.property_paths,
+                    new_doc,
+                    self.doc_id,
+                );
+                (entries, unique, markers)
             }
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
 
         // Build old index entries (if old record exists).
-        let (old_entries, old_unique) = match self.old_record {
+        let (old_entries, old_unique, old_markers) = match self.old_record {
             Some(data) => {
                 let old_rec = Record::from_bytes(data.to_vec())?;
                 let old_ttl = old_rec.ttl_millis();
@@ -151,9 +158,15 @@ impl<'a> IndexDiff<'a> {
                         self.doc_id,
                     )
                 };
-                (entries, unique)
+                let markers = array_markers_from_document(
+                    collection,
+                    &self.property_paths,
+                    old_doc,
+                    self.doc_id,
+                );
+                (entries, unique, markers)
             }
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
 
         // Diff by key + metadata. Entries with matching keys but different
@@ -209,6 +222,24 @@ impl<'a> IndexDiff<'a> {
                 }
             }
         }
+
+        // Array markers (`a` keys) for single-field paths whose value is an
+        // array. Plain puts/deletes with an empty value: a marker is owned by its
+        // document, so — like an `i` entry — it needs no collision check. The
+        // common scalar-only write produces none on either side.
+        // Cancel the markers present on both sides; what is left of the new
+        // set is written and what is left of the old set is deleted.
+        let mut new_markers = new_markers;
+        let mut old_markers = old_markers;
+        old_markers.retain(|old| match new_markers.iter().position(|new| new == old) {
+            Some(pos) => {
+                new_markers.swap_remove(pos);
+                false
+            }
+            None => true,
+        });
+        puts.extend(new_markers.into_iter().map(|marker| (marker, Vec::new())));
+        deletes.extend(old_markers);
 
         Ok(IndexChanges {
             puts,
@@ -466,6 +497,75 @@ mod tests {
             .diff("test")
             .unwrap();
 
+        assert_eq!(changes.puts.len(), 2);
+    }
+
+    fn marker_puts(changes: &IndexChanges) -> Vec<&[u8]> {
+        changes
+            .puts
+            .iter()
+            .filter(|(k, _)| k.first() == Some(&b'a'))
+            .map(|(k, _)| k.as_slice())
+            .collect()
+    }
+
+    fn marker_deletes(changes: &IndexChanges) -> Vec<&[u8]> {
+        changes
+            .deletes
+            .iter()
+            .filter(|k| k.first() == Some(&b'a'))
+            .map(|k| k.as_slice())
+            .collect()
+    }
+
+    #[test]
+    fn diff_tracks_array_markers_across_writes() {
+        let doc_id = str_id("d1");
+        let marker = crate::encoding::Key::encode_array_marker("test", "tags", &doc_id);
+
+        // Insert an array value → one marker put, no `i` entry for the array.
+        let arr = make_record(&bson::rawdoc! { "_id": "d1", "tags": ["a", "b"] });
+        let changes = IndexDiff::new(&arr, &doc_id)
+            .with_property_path("tags")
+            .diff("test")
+            .unwrap();
+        assert_eq!(marker_puts(&changes), vec![marker.as_slice()]);
+        assert_eq!(changes.puts.len(), 1);
+
+        // Array → different array: the marker is unchanged.
+        let arr2 = make_record(&bson::rawdoc! { "_id": "d1", "tags": ["c"] });
+        let changes = IndexDiff::new(&arr2, &doc_id)
+            .with_old_record(Some(arr.as_bytes()))
+            .with_property_path("tags")
+            .diff("test")
+            .unwrap();
+        assert!(changes.puts.is_empty() && changes.deletes.is_empty());
+
+        // Array → scalar: marker deleted, scalar entry written.
+        let scalar = make_record(&bson::rawdoc! { "_id": "d1", "tags": "a" });
+        let changes = IndexDiff::new(&scalar, &doc_id)
+            .with_old_record(Some(arr2.as_bytes()))
+            .with_property_path("tags")
+            .diff("test")
+            .unwrap();
+        assert_eq!(marker_deletes(&changes), vec![marker.as_slice()]);
+        assert!(marker_puts(&changes).is_empty());
+        assert_eq!(changes.puts.len(), 1);
+
+        // Delete of an array-valued doc removes its marker.
+        let changes = IndexDiff::for_delete(&doc_id)
+            .with_old_record(Some(arr.as_bytes()))
+            .with_property_path("tags")
+            .diff("test")
+            .unwrap();
+        assert_eq!(marker_deletes(&changes), vec![marker.as_slice()]);
+
+        // A `.[]` path indexes the elements and gets no marker.
+        let changes = IndexDiff::new(&arr, &doc_id)
+            .with_property_path("tags.[]")
+            .diff("test")
+            .unwrap();
+        assert!(marker_puts(&changes).is_empty());
         assert_eq!(changes.puts.len(), 2);
     }
 }
