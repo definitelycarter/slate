@@ -69,6 +69,10 @@ class GitHubError(BenchError):
     """GitHub couldn't be reached or refused. The benchmarks didn't fail."""
 
 
+class NoMatch(BenchError):
+    """A harness ran, but `--filter` matched none of its cases."""
+
+
 class Busy(Exception):
     """Something else is using the machine; nobody's PR is at fault."""
 
@@ -291,8 +295,9 @@ def measure(binary, cwd, results, env, criterion_args=CRITERION_ARGS):
         case = json.loads(file.read_text())["full_id"]
         cases[case] = json.loads((file.parent / "estimates.json").read_text())["median"]["point_estimate"]
     if not cases:
-        hint = "; does the filter match any case?" if criterion_args != CRITERION_ARGS else ""
-        raise BenchError(f"{Path(binary).name} produced no results{hint}")
+        if criterion_args != CRITERION_ARGS:
+            raise NoMatch(f"{Path(binary).name} has no case matching the filter")
+        raise BenchError(f"{Path(binary).name} produced no results")
     return cases
 
 
@@ -423,10 +428,16 @@ class Repo:
             for harness in shared:
                 runs = []
                 schedule = limits.schedule
-                for i, side in enumerate(schedule, 1):
-                    log(f"{harness}: run {i}/{len(schedule)} ({side})")
-                    binary, package = binaries[side][harness]
-                    runs.append((side, measure(binary, package, scratch / "results", env, limits.criterion_args())))
+                try:
+                    for i, side in enumerate(schedule, 1):
+                        log(f"{harness}: run {i}/{len(schedule)} ({side})")
+                        binary, package = binaries[side][harness]
+                        runs.append((side, measure(binary, package, scratch / "results", env, limits.criterion_args())))
+                except NoMatch:
+                    # A filter aimed at one harness shouldn't stop the others.
+                    log(f"{harness}: no case matches the filter; skipping it")
+                    skipped.append(f"{harness} (no case matches the filter)")
+                    continue
                 found, unmatched = compare(harness, runs)
                 results += found
                 skipped += unmatched
