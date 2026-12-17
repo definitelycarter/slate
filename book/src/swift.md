@@ -1,6 +1,6 @@
 # Swift / Apple Platforms
 
-Slate can be embedded directly in macOS and iOS apps via [UniFFI](https://mozilla.github.io/uniffi-rs/). The `slate-uniffi` crate generates Swift bindings that wrap `slate-db` with a JSON-based API — no TCP server, no network round-trips.
+Slate can be embedded directly in macOS and iOS apps via [UniFFI](https://mozilla.github.io/uniffi-rs/). The `slate-uniffi` crate generates Swift bindings that wrap `slate-db` with a BSON-based API — no TCP server, no network round-trips.
 
 ## Storage Backends
 
@@ -89,6 +89,22 @@ xcodebuild -create-xcframework \
 
 ## Usage
 
+### Documents are BSON bytes
+
+Every document, filter, update and option set crosses the FFI boundary as
+BSON-encoded bytes, which Swift sees as `Data`. Results come back the same
+way: `find` returns `[Data]`, one BSON document per match. The bindings don't
+include a BSON encoder, so use a Swift BSON library, for example `swift-bson`:
+
+```swift
+import SwiftBSON
+
+func bson(_ doc: BSONDocument) -> Data { doc.toData() }
+func doc(_ data: Data) throws -> BSONDocument { try BSONDocument(fromBSON: data) }
+```
+
+The examples below use these two helpers.
+
 ### In-memory database
 
 ```swift
@@ -109,137 +125,138 @@ let db = try SlateDatabase.open(path: path)
 
 ```swift
 try db.createCollection(name: "users", indexes: ["status", "email"])
-let collections = try db.listCollections()
+let collections: [String] = try db.listCollections()
 try db.dropCollection(collection: "users")
 
 try db.createIndex(collection: "users", field: "name")
 try db.dropIndex(collection: "users", field: "name")
-let indexes = try db.listIndexes(collection: "users")
+let indexes: [String] = try db.listIndexes(collection: "users")
 ```
 
 ### Insert
 
-```swift
-let id = try db.insertOne(collection: "users", docJson: """
-  {"name": "Alice", "status": "active", "email": "alice@example.com"}
-""")
+Inserts return the number of documents written (`UInt64`). A document without
+an `_id` gets a generated `ObjectId`.
 
-let ids = try db.insertMany(collection: "users", docsJson: """
-  [
-    {"name": "Bob", "status": "active"},
-    {"name": "Carol", "status": "rejected"}
-  ]
-""")
+```swift
+let inserted = try db.insertOne(collection: "users", doc: bson([
+    "_id": "user-1", "name": "Alice", "status": "active", "email": "alice@example.com",
+]))
+
+let insertedMany = try db.insertMany(collection: "users", docs: [
+    bson(["name": "Bob", "status": "active"]),
+    bson(["name": "Carol", "status": "rejected"]),
+])
 ```
 
 ### Query
 
-Documents and queries are passed as JSON strings. Results are returned as JSON strings.
+Filters are Mongo-style query documents; see
+[Mongo Operators](./mongo-operators.md) for the supported operators.
 
 ```swift
 // All documents
-let all = try db.find(collection: "users", queryJson: "{}")
+let all: [Data] = try db.find(collection: "users", filter: bson([:]), options: nil)
 
-// With filter
-let active = try db.find(collection: "users", queryJson: """
-  {"filter": {"logical": "and", "children": [
-    {"condition": {"field": "status", "operator": "eq", "value": "active"}}
-  ]}}
-""")
+// With a filter
+let active = try db.find(collection: "users", filter: bson(["status": "active"]), options: nil)
+    .map(doc)
 
-// With sort, skip, take
-let page = try db.find(collection: "users", queryJson: """
-  {"filter": {"logical": "and", "children": [
-    {"condition": {"field": "status", "operator": "eq", "value": "active"}}
-  ]}, "sort": [{"field": "name", "direction": "asc"}], "skip": 0, "take": 20}
-""")
+// With sort, skip, take and a projection
+let page = try db.find(
+    collection: "users",
+    filter: bson(["status": ["$in": ["active", "pending"]]]),
+    options: bson([
+        "sort": [["field": "name", "direction": "asc"]],
+        "skip": 0,
+        "take": 20,
+        "columns": ["name", "email"],
+    ])
+)
 
-// With projection
-let names = try db.find(collection: "users", queryJson: """
-  {"columns": ["name", "email"]}
-""")
+// Find one: the first match, or nil
+let alice: Data? = try db.findOne(collection: "users", filter: bson(["_id": "user-1"]))
 
-// Find one
-let user = try db.findOne(collection: "users", queryJson: """
-  {"filter": {"logical": "and", "children": [
-    {"condition": {"field": "email", "operator": "eq", "value": "alice@example.com"}}
-  ]}}
-""")
-
-// Find by ID
-let record = try db.findById(collection: "users", id: id, columns: nil)
-
-// Count
-let count = try db.count(collection: "users", filterJson: nil)
+// Count (nil counts every document)
+let count: UInt64 = try db.count(collection: "users", filter: bson(["status": "active"]))
 ```
+
+`options` is an optional BSON document with these fields, all optional:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `sort` | array of `{field, direction}` | `direction` is `"asc"` or `"desc"` |
+| `skip` | integer | Matches to skip |
+| `take` | integer | Maximum matches to return |
+| `columns` | array of strings | Fields to return |
 
 ### Update
 
+Updates are Mongo-style update documents (`$set`, `$unset`, `$inc`, `$push`,
+`$pop`, `$rename`; see [Mongo Operators](./mongo-operators.md)). Each call
+returns the number of documents it changed.
+
 ```swift
-let filter = """
-  {"logical": "and", "children": [
-    {"condition": {"field": "_id", "operator": "eq", "value": "\(id)"}}
-  ]}
-"""
+let filter = bson(["_id": "user-1"])
 
-// Merge update (preserves unspecified fields)
-let result = try db.updateOne(
+// Update the first match
+let updated = try db.updateOne(
     collection: "users",
-    filterJson: filter,
-    updateJson: """{"status": "archived"}""",
-    upsert: false
+    filter: filter,
+    update: bson(["$set": ["status": "archived"]])
 )
-// result.matched, result.modified, result.upsertedId
 
-// Full replacement
+// Update every match
+let updatedMany = try db.updateMany(
+    collection: "users",
+    filter: bson(["status": "pending"]),
+    update: bson(["$set": ["status": "active"]])
+)
+
+// Replace the whole document; `_id` is kept
 let replaced = try db.replaceOne(
     collection: "users",
-    filterJson: filter,
-    docJson: """{"name": "Alice", "status": "inactive"}"""
+    filter: filter,
+    replacement: bson(["name": "Alice", "status": "inactive"])
 )
 ```
 
 ### Delete
 
 ```swift
-let deleted = try db.deleteOne(collection: "users", filterJson: filter)
+let deleted = try db.deleteOne(collection: "users", filter: bson(["_id": "user-1"]))
 // deleted == 1
 
-let deletedMany = try db.deleteMany(collection: "users", filterJson: """
-  {"logical": "and", "children": [
-    {"condition": {"field": "status", "operator": "eq", "value": "rejected"}}
-  ]}
-""")
+let deletedMany = try db.deleteMany(collection: "users", filter: bson(["status": "rejected"]))
 ```
 
 ### Bulk operations
 
-```swift
-// Upsert (insert or full replace)
-let upsertResult = try db.upsertMany(collection: "users", docsJson: """
-  [{"_id": "user-1", "name": "Alice", "status": "active"}]
-""")
-// upsertResult.inserted, upsertResult.updated
+Both return the number of documents written.
 
-// Merge (insert or partial update)
-let mergeResult = try db.mergeMany(collection: "users", docsJson: """
-  [{"_id": "user-1", "status": "archived"}]
-""")
+```swift
+// Upsert: insert, or replace the whole document with the same `_id`
+let upserted = try db.upsertMany(collection: "users", docs: [
+    bson(["_id": "user-1", "name": "Alice", "status": "active"]),
+])
+
+// Merge: insert, or set only the given fields on the document with the same `_id`
+let merged = try db.mergeMany(collection: "users", docs: [
+    bson(["_id": "user-1", "status": "archived"]),
+])
 ```
 
 ### Error handling
 
 ```swift
 do {
-    let id = try db.insertOne(collection: "users", docJson: """
-      {"_id": "user-1", "name": "Alice"}
-    """)
+    _ = try db.insertOne(collection: "users", doc: bson(["_id": "user-1", "name": "Alice"]))
 } catch SlateError.DuplicateKey(let message) {
     print("Duplicate: \(message)")
 } catch SlateError.InvalidQuery(let message) {
     print("Bad query: \(message)")
 } catch SlateError.Serialization(let message) {
-    print("JSON error: \(message)")
+    print("Malformed document: \(message)")
 }
 ```
 
@@ -250,18 +267,6 @@ throws `SlateError.Serialization`, and a malformed filter or update throws
 
 ## Design Notes
 
-- **Auto-commit**: Each method runs in its own transaction. No multi-operation transactions across the FFI boundary. This matches the HTTP API pattern.
-- **JSON strings**: Documents, queries, and filters are passed as JSON strings. Swift's `Codable` or `JSONSerialization` work naturally with this.
+- **Auto-commit**: Each method runs in its own transaction. No multi-operation transactions across the FFI boundary.
+- **BSON bytes**: Documents, filters, updates and options are passed as BSON-encoded `Data`, so values keep their BSON types (`ObjectId`, `DateTime`, `Decimal128`, 32- vs 64-bit integers) across the boundary, with no JSON round trip.
 - **Thread safety**: `SlateDatabase` conforms to `Sendable` — safe to use from any thread or actor.
-
-## Filter Operators
-
-| Operator | Description |
-|----------|-------------|
-| `eq` | Equals |
-| `gt` / `gte` | Greater than / greater or equal |
-| `lt` / `lte` | Less than / less or equal |
-| `icontains` | Case-insensitive substring |
-| `istarts_with` | Case-insensitive prefix |
-| `iends_with` | Case-insensitive suffix |
-| `is_null` | Field is null (value: `true`) or not null (value: `false`) |
