@@ -263,7 +263,8 @@ every field as it was — including the ones the other operators would have set.
 
 **`update_many` stops at the first failing document.** Documents it updated
 before that one keep their changes in the open transaction, and the documents
-after it are not attempted — as in MongoDB. Roll the transaction back to undo
+after it are not attempted — as in MongoDB. That holds for `.iter()` and
+`.iter_raw()` too: a write stream ends at its first error. Roll the transaction back to undo
 the earlier ones, or commit to keep them.
 
 **Known difference:** `$inc` on a stored Decimal128 value is rejected as a type

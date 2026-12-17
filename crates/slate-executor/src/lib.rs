@@ -71,6 +71,25 @@ fn map_vector_metric(metric: slate_planner::VectorMetric) -> slate_eval::VectorM
 /// The `'a` lifetime ties a stream to the transaction it reads from.
 pub type ValueIter<'a> = Box<dyn Iterator<Item = Result<Option<RawBson>, ExecError>> + 'a>;
 
+/// Yields `inner`'s items up to and including its first error, then ends
+/// without polling `inner` again (unlike [`Iterator::fuse`], which only fuses
+/// on `None`). Dropping `inner` at the error also releases what it holds.
+struct StopAfterError<'a> {
+    inner: Option<ValueIter<'a>>,
+}
+
+impl Iterator for StopAfterError<'_> {
+    type Item = Result<Option<RawBson>, ExecError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.inner.as_mut()?.next();
+        if matches!(item, None | Some(Err(_))) {
+            self.inner = None;
+        }
+        item
+    }
+}
+
 /// Executes plans against a transaction, with the per-query capability bundle
 /// ([`ExecEnv`]) supplying validators, triggers, UDFs, `@`-parameters, and more.
 pub struct Executor<'a, T> {
@@ -125,7 +144,18 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
 
     /// Execute a plan into a streaming iterator. For write plans, the mutations
     /// happen as the stream is consumed (drain it to apply them).
+    ///
+    /// The stream ends after its first error: a caller that keeps calling
+    /// `next` gets `None`, and the plan is not polled again. So a write that
+    /// fails on one document (a type mismatch, a unique violation, a rejected
+    /// validation) writes nothing after it, however the stream is consumed.
     pub fn execute(&self, plan: Plan) -> Result<ValueIter<'a>, ExecError> {
+        Ok(Box::new(StopAfterError {
+            inner: Some(self.execute_plan(plan)?),
+        }))
+    }
+
+    fn execute_plan(&self, plan: Plan) -> Result<ValueIter<'a>, ExecError> {
         trace::trace_scope!("execute", plan = plan_kind(&plan));
         trace::trace_event!(plan = plan_kind(&plan), "execute plan");
         match plan {
