@@ -162,14 +162,14 @@ pub(crate) fn query_plan<S: Store>(
     // A FROM-less query (`SELECT VALUE 1`) reads no container, so it needs no
     // catalog metadata.
     let meta = if query.from.is_some() {
-        txn.collection_meta(cf, collection)?
+        txn.collection_meta(cf, collection, &query)?
     } else {
         slate_planner::CollectionMeta {
             indexes: Vec::new(),
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".to_string(),
-            array_valued: Vec::new(),
+            scalar_only: Vec::new(),
         }
     };
     let ctx = slate_planner::PlanContext {

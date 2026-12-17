@@ -790,15 +790,18 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
     /// Index identities split into single-field (the flat `indexes`) and compound
     /// (`compound_indexes`, each carried as `(identity, components)` so the
     /// planner passes the engine's stored identity through opaquely).
+    /// `query` is the statement about to be planned: only the fields its Mongo
+    /// equalities name are checked for array values (see
+    /// [`slate_planner::mongo_eq_fields`]).
     pub(crate) fn collection_meta(
         &self,
         cf: &str,
         collection: &str,
+        query: &slate_ast::Query,
     ) -> Result<slate_planner::CollectionMeta, DbError> {
         let handle = self.txn.collection(cf, collection)?;
         let mut indexes = Vec::new();
         let mut compound_indexes = Vec::new();
-        let mut array_valued = Vec::new();
         // `indexes()` yields identities borrowed from the catalog snapshot; the
         // planner's `CollectionMeta` owns its identity strings, so each is cloned
         // once here. This is per-plan setup (not a per-row path), so the cost is
@@ -808,13 +811,6 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
             if components.len() > 1 {
                 compound_indexes.push((identity.clone(), components));
             } else {
-                // A single-field index has no entry for a document whose value
-                // is an array; tell the planner which fields currently hold one
-                // (one prefix seek each), so it never answers a Mongo equality
-                // from such an index alone. `.[]` indexes hold the elements.
-                if !identity.contains("[]") && self.txn.has_array_values(&handle, identity)? {
-                    array_valued.push(identity.clone());
-                }
                 indexes.push(identity.clone());
             }
         }
@@ -831,13 +827,24 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
                 dtype: map_vector_dtype(spec.dtype),
             })
             .collect();
-        Ok(slate_planner::CollectionMeta {
+        let mut meta = slate_planner::CollectionMeta {
             indexes,
             compound_indexes,
             vector_indexes,
             pk_path: handle.pk_path().to_string(),
-            array_valued,
-        })
+            scalar_only: Vec::new(),
+        };
+        // A single-field index has no entry for a document whose value is an
+        // array, so the planner answers a Mongo equality from it alone only for
+        // a field confirmed array-free. Confirm just the fields this query's
+        // Mongo equalities name (one array-marker seek each); a query with none
+        // — a pk lookup, a range, a sort, most SQL — does no seek at all.
+        for field in slate_planner::mongo_eq_fields(query, &meta) {
+            if !self.txn.has_array_values(&handle, &field)? {
+                meta.scalar_only.push(field);
+            }
+        }
+        Ok(meta)
     }
 
     // ── Hook snapshot accessors ──────────────────────────────────
