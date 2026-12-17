@@ -1,8 +1,8 @@
 //! User-defined functions in the positions that used to interpret instead of
 //! compiling: `ORDER BY` keys, `GROUP BY` keys, aggregate arguments and the
 //! `JOIN … IN` (unwind) source. Each now compiles its expressions once per
-//! query, exactly like `WHERE` / `SELECT`, so a bound UDF works there and the
-//! error behaviour matches `WHERE`:
+//! node execution, exactly like `WHERE` / `SELECT`, so a bound UDF works there
+//! and the error behaviour matches `WHERE`:
 //!
 //! - an unbound `udf.NAME` is a plan error (so `EXPLAIN` fails too);
 //! - a bound name whose native function is not registered errors only when a
@@ -53,12 +53,17 @@ fn pair(args: &[Value]) -> Result<Value, UdfError> {
     Ok(Value::defined(vec![Bson::Double(n), Bson::Double(n * 2.0)]))
 }
 
+/// `ident(x)` = `x`, unchanged.
+fn ident(args: &[Value]) -> Result<Value, UdfError> {
+    Ok(args.first().cloned().unwrap_or(Value::Undefined))
+}
+
 /// Always panics; the call boundary must turn that into an error.
 fn boom(_: &[Value]) -> Result<Value, UdfError> {
     panic!("kaboom")
 }
 
-/// A database with `neg`, `bucket`, `pair` and `boom` registered and bound on
+/// A database with `neg`, `bucket`, `pair`, `ident` and `boom` registered and bound on
 /// both collections, plus `ghost` bound to a native function that is never
 /// registered. `people` holds four documents; `empty` holds none.
 fn seeded() -> Database<MemoryStore> {
@@ -66,6 +71,7 @@ fn seeded() -> Database<MemoryStore> {
         .with_udf("neg", neg)
         .with_udf("bucket", bucket)
         .with_udf("pair", pair)
+        .with_udf("ident", ident)
         .with_udf("boom", boom)
         .open(MemoryStore::new())
         .unwrap();
@@ -74,7 +80,7 @@ fn seeded() -> Database<MemoryStore> {
         db.collections().create(collection).execute(&txn).unwrap();
         let handle = db.collection(collection);
         let functions = handle.functions();
-        for name in ["neg", "bucket", "pair", "boom"] {
+        for name in ["neg", "bucket", "pair", "ident", "boom"] {
             functions
                 .create(name, UdfFunction::from_name(name))
                 .execute(&txn)
@@ -312,4 +318,149 @@ fn panicking_udf_is_an_error_in_every_position() {
         let err = query_err(&db, PEOPLE, sql);
         assert!(err.contains("udf.boom panicked"), "{sql}: {err}");
     }
+}
+
+// ── UDFs over grouped values (aggregates and group keys) ────────
+
+/// Run `udf_sql` and `builtin_sql` and assert they agree. Results are read as
+/// `f64` so an integer builtin and a double UDF compare by value.
+fn assert_same_f64s(db: &Database<MemoryStore>, udf_sql: &str, builtin_sql: &str) -> Vec<f64> {
+    let got: Vec<f64> = query(db, udf_sql);
+    let want: Vec<f64> = query(db, builtin_sql);
+    assert_eq!(got, want, "`{udf_sql}` vs `{builtin_sql}`");
+    got
+}
+
+#[test]
+fn udf_over_an_aggregate_in_select_having_and_order_by() {
+    let db = seeded();
+    assert_eq!(
+        assert_same_f64s(
+            &db,
+            "SELECT VALUE udf.neg(COUNT(1)) FROM c",
+            "SELECT VALUE -COUNT(1) FROM c",
+        ),
+        vec![-4.0]
+    );
+    // Tag counts: 2, 1, 0, 1 → groups {0: 1, 1: 2, 2: 1}.
+    assert_eq!(
+        assert_same_f64s(
+            &db,
+            "SELECT VALUE ARRAY_LENGTH(c.tags) FROM c GROUP BY ARRAY_LENGTH(c.tags) \
+             HAVING udf.neg(COUNT(1)) < -1",
+            "SELECT VALUE ARRAY_LENGTH(c.tags) FROM c GROUP BY ARRAY_LENGTH(c.tags) \
+             HAVING -COUNT(1) < -1",
+        ),
+        vec![1.0]
+    );
+    assert_eq!(
+        assert_same_f64s(
+            &db,
+            "SELECT VALUE ARRAY_LENGTH(c.tags) FROM c GROUP BY ARRAY_LENGTH(c.tags) \
+             ORDER BY udf.neg(COUNT(1)), ARRAY_LENGTH(c.tags)",
+            "SELECT VALUE ARRAY_LENGTH(c.tags) FROM c GROUP BY ARRAY_LENGTH(c.tags) \
+             ORDER BY -COUNT(1), ARRAY_LENGTH(c.tags)",
+        ),
+        vec![1.0, 0.0, 2.0]
+    );
+}
+
+#[test]
+fn udf_over_a_group_key_in_select_having_and_order_by() {
+    let db = seeded();
+    let mut selected = assert_same_f64s(
+        &db,
+        "SELECT VALUE udf.neg(c.age) FROM c GROUP BY c.age",
+        "SELECT VALUE -c.age FROM c GROUP BY c.age",
+    );
+    selected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(selected, vec![-44.0, -41.0, -36.0, -29.0]);
+
+    let mut having = assert_same_f64s(
+        &db,
+        "SELECT VALUE c.age FROM c GROUP BY c.age HAVING udf.neg(c.age) < -40",
+        "SELECT VALUE c.age FROM c GROUP BY c.age HAVING -c.age < -40",
+    );
+    having.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(having, vec![41.0, 44.0]);
+
+    assert_eq!(
+        assert_same_f64s(
+            &db,
+            "SELECT VALUE c.age FROM c GROUP BY c.age ORDER BY udf.neg(c.age)",
+            "SELECT VALUE c.age FROM c GROUP BY c.age ORDER BY -c.age",
+        ),
+        vec![44.0, 41.0, 36.0, 29.0]
+    );
+}
+
+#[test]
+fn group_by_over_a_join_with_udf_key_and_argument() {
+    let db = seeded();
+    let mut grouped: Vec<Document> = query(
+        &db,
+        "SELECT udf.bucket(c.age) AS b, COUNT(1) AS n, SUM(udf.neg(c.age)) AS s \
+         FROM c JOIN t IN c.tags GROUP BY udf.bucket(c.age)",
+    );
+    grouped.sort_by(|a, b| a.get_str("b").unwrap().cmp(b.get_str("b").unwrap()));
+
+    // The same key and argument computed per joined row in SELECT, folded here.
+    let mut expected: BTreeMap<String, (i64, f64)> = BTreeMap::new();
+    for row in query::<Document>(
+        &db,
+        "SELECT udf.bucket(c.age) AS b, udf.neg(c.age) AS v FROM c JOIN t IN c.tags",
+    ) {
+        let entry = expected
+            .entry(row.get_str("b").unwrap().to_string())
+            .or_default();
+        entry.0 += 1;
+        entry.1 += row.get_f64("v").unwrap();
+    }
+    let expected: Vec<Document> = expected
+        .into_iter()
+        .map(|(b, (n, s))| doc! { "b": b, "n": n, "s": s })
+        .collect();
+
+    assert_eq!(grouped, expected);
+    assert_eq!(
+        grouped,
+        vec![
+            doc! { "b": "old", "n": 1_i64, "s": -41.0 },
+            doc! { "b": "young", "n": 3_i64, "s": -101.0 },
+        ]
+    );
+}
+
+#[test]
+fn from_in_over_a_udf_array() {
+    let db = seeded();
+    // `FROM x IN …` iterates an array of the correlated outer row, so it lives
+    // in a subquery; unwinding `udf.pair` there matches the array itself.
+    let got: Vec<Vec<f64>> = query(
+        &db,
+        "SELECT VALUE ARRAY(SELECT VALUE x FROM x IN udf.pair(c.age)) FROM c ORDER BY c.age",
+    );
+    let want: Vec<Vec<f64>> = query(&db, "SELECT VALUE udf.pair(c.age) FROM c ORDER BY c.age");
+    assert_eq!(got, want);
+    assert_eq!(got.len(), 4);
+    assert_same_f64s(
+        &db,
+        "SELECT VALUE (SELECT VALUE SUM(x) FROM x IN udf.pair(c.age)) FROM c ORDER BY c.age",
+        "SELECT VALUE c.age * 3.0 FROM c ORDER BY c.age",
+    );
+}
+
+#[test]
+fn udf_arguments_are_lowered_like_builtin_arguments() {
+    let db = seeded();
+    // A subquery inside a UDF argument is extracted like any other.
+    assert_same_f64s(
+        &db,
+        "SELECT VALUE udf.neg((SELECT VALUE COUNT(1) FROM t IN c.tags)) FROM c ORDER BY c.age",
+        "SELECT VALUE -(SELECT VALUE COUNT(1) FROM t IN c.tags) FROM c ORDER BY c.age",
+    );
+    // DOCUMENTID inside a UDF argument is desugared to the primary key.
+    let mut ids: Vec<String> = query(&db, "SELECT VALUE udf.ident(DOCUMENTID(c)) FROM c");
+    ids.sort();
+    assert_eq!(ids, vec!["1", "2", "3", "4"]);
 }

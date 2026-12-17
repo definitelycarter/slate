@@ -356,6 +356,7 @@ pub(crate) fn contains_aggregate(expr: &Expression) -> bool {
         Expression::Function { name, args } => {
             is_aggregate_name(name) || args.iter().any(contains_aggregate)
         }
+        Expression::Udf { args, .. } => args.iter().any(contains_aggregate),
         Expression::Binary { lhs, rhs, .. } => contains_aggregate(lhs) || contains_aggregate(rhs),
         Expression::Unary { expr, .. } => contains_aggregate(expr),
         Expression::Member { base, .. } => contains_aggregate(base),
