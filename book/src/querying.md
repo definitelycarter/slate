@@ -204,7 +204,8 @@ db.collection("orders")
 **Resolution & errors.** The binding resolves at **plan build** — a `udf.name`
 with no binding is a plan error before any row runs, and `EXPLAIN` catches it.
 The bag resolves at **execution** — a binding whose target was never registered
-fails the query when it runs. A UDF is assumed **pure** (the engine may call it
+fails the query when it first evaluates a row (so a query that reads no rows
+succeeds). A UDF is assumed **pure** (the engine may call it
 any number of times) and runs behind a `catch_unwind` boundary, so a panicking
 UDF fails the query, not the process.
 
@@ -212,9 +213,11 @@ UDF fails the query, not the process.
 `(query_name, native_name)` pairs; `db.dangling_bindings()` lists bindings whose
 target isn't registered — to check at startup rather than at query time.
 
-> **Where UDFs run.** UDFs evaluate in compiled expression positions — `SELECT`
-> and `WHERE`. `ORDER BY`, `UNWIND`, and `GROUP BY` are interpreted per row, so a
-> `udf.*` there is not yet supported.
+> **Where UDFs run.** Everywhere a query evaluates an expression: `SELECT`,
+> `WHERE`, `ORDER BY` keys, `GROUP BY` keys, aggregate arguments (`SUM(udf.f(c.x))`)
+> and the `JOIN … IN` source. Each position compiles its expressions once per
+> query, so the binding and the bag are resolved once, not per row, and the
+> errors above are the same in every position.
 
 ## Index Configuration
 

@@ -187,10 +187,11 @@ pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> 
         Expression::Subquery { .. } => Err(EvalError {
             message: "subquery must be lowered by the planner, not evaluated directly".into(),
         }),
-        // UDFs are resolved and baked at compile time (see `compile`), so the
-        // interpreted walk never executes one in the compiled SELECT/WHERE path.
-        // It is reached only from positions that interpret instead of compiling
-        // (ORDER BY / UNWIND / GROUP BY), where UDFs are not yet supported.
+        // UDFs are resolved and baked at compile time (see `compile`), and every
+        // query position (WHERE, SELECT, ORDER BY, GROUP BY, aggregate
+        // arguments, JOIN … IN) evaluates the compiled form. The interpreted
+        // walk is left to callers that don't compile (e.g. in-place update
+        // expressions), where UDFs are not supported.
         Expression::Udf { name, .. } => Err(EvalError {
             message: format!("user-defined function udf.{name} is not supported in this position"),
         }),

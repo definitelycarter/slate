@@ -10,11 +10,11 @@
 use bson::{Document, RawBson, RawDocumentBuf};
 use slate_eval::agg::{Accumulator, AggFunc};
 use slate_eval::eval::order_values;
-use slate_eval::raweval;
+use slate_eval::raweval::{self, Compiled};
 use slate_eval::{EvalError, Value};
 use slate_planner::{AggregateExpr, GroupKey, RowBinding};
 
-use super::env::with_row_env;
+use super::env::{sole_alias, with_row_env};
 use crate::budget;
 use crate::{ExecEnv, ExecError, ValueIter};
 
@@ -38,6 +38,19 @@ pub(crate) fn execute<'a>(
         })
         .collect::<Result<_, _>>()?;
 
+    // Compile the group keys and aggregate arguments once (see
+    // `raweval::compile`, which also resolves `udf.*` calls, as in `WHERE`); each
+    // row evaluates the resolved forms.
+    let sole = sole_alias(&binding);
+    let key_programs: Vec<Compiled> = group_keys
+        .iter()
+        .map(|gk| raweval::compile(&gk.expr, sole, env.udf_ctx()))
+        .collect();
+    let arg_programs: Vec<Compiled> = aggregates
+        .iter()
+        .map(|agg| raweval::compile(&agg.arg, sole, env.udf_ctx()))
+        .collect();
+
     // Each group is its key tuple plus one accumulator per aggregate.
     let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
     // OOM guard (Resource Limits RFC, B): cap the *rows consumed*, which bounds
@@ -51,13 +64,13 @@ pub(crate) fn execute<'a>(
         consumed += 1;
         budget::check_cap(consumed, env.materialization_cap, "GroupBy")?;
         let (keys, args) = with_row_env(&row, &binding, &env, |renv| {
-            let mut keys = Vec::with_capacity(group_keys.len());
-            for gk in &group_keys {
-                keys.push(raweval::eval(&gk.expr, renv)?.into_value()?);
+            let mut keys = Vec::with_capacity(key_programs.len());
+            for program in &key_programs {
+                keys.push(raweval::eval_compiled(program, renv)?.into_value()?);
             }
-            let mut args = Vec::with_capacity(aggregates.len());
-            for agg in &aggregates {
-                args.push(raweval::eval(&agg.arg, renv)?.into_value()?);
+            let mut args = Vec::with_capacity(arg_programs.len());
+            for program in &arg_programs {
+                args.push(raweval::eval_compiled(program, renv)?.into_value()?);
             }
             Ok((keys, args))
         })?;
