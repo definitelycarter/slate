@@ -138,6 +138,8 @@ impl Record {
     /// Read the TTL millis from the record header.
     pub fn ttl_millis(&self) -> Option<i64> {
         if self.bytes[0] == TAG_TTL && self.bytes.len() > TTL_SIZE {
+            // Infallible: the length check guarantees `1..1 + TTL_SIZE` is in
+            // bounds, and a `TTL_SIZE`-byte slice always converts to `[u8; 8]`.
             Some(i64::from_le_bytes(
                 self.bytes[1..1 + TTL_SIZE].try_into().unwrap(),
             ))
@@ -149,6 +151,7 @@ impl Record {
     /// Extract TTL millis from raw record bytes without full decode.
     pub fn ttl_millis_raw(data: &[u8]) -> Option<i64> {
         if data.len() > TTL_SIZE && data[0] == TAG_TTL {
+            // Infallible: same length guard as `ttl_millis`.
             Some(i64::from_le_bytes(
                 data[1..1 + TTL_SIZE].try_into().unwrap(),
             ))

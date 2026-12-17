@@ -346,7 +346,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 Ok(())
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
-            _ => unreachable!(),
+            // `read_only` and `Inner::Read` are set together in `new`, so
+            // `check_writable` already rejects this; answer the same way.
+            Inner::Read(_) => Err(StoreError::ReadOnly),
         }
     }
 
@@ -366,7 +368,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 Ok(())
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
-            _ => unreachable!(),
+            // `read_only` and `Inner::Read` are set together in `new`, so
+            // `check_writable` already rejects this; answer the same way.
+            Inner::Read(_) => Err(StoreError::ReadOnly),
         }
     }
 
@@ -384,7 +388,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 Ok(())
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
-            _ => unreachable!(),
+            // `read_only` and `Inner::Read` are set together in `new`, so
+            // `check_writable` already rejects this; answer the same way.
+            Inner::Read(_) => Err(StoreError::ReadOnly),
         }
     }
 
@@ -404,7 +410,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 Ok(())
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
-            _ => unreachable!(),
+            // `read_only` and `Inner::Read` are set together in `new`, so
+            // `check_writable` already rejects this; answer the same way.
+            Inner::Read(_) => Err(StoreError::ReadOnly),
         }
     }
 
@@ -419,7 +427,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 Ok(())
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
-            _ => unreachable!(),
+            // `read_only` and `Inner::Read` are set together in `new`, so
+            // `check_writable` already rejects this; answer the same way.
+            Inner::Read(_) => Err(StoreError::ReadOnly),
         }
     }
 
@@ -434,7 +444,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 Ok(())
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
-            _ => unreachable!(),
+            // `read_only` and `Inner::Read` are set together in `new`, so
+            // `check_writable` already rejects this; answer the same way.
+            Inner::Read(_) => Err(StoreError::ReadOnly),
         }
     }
 
@@ -486,17 +498,19 @@ fn collect_from_readable<T: ReadableTable<&'static [u8], &'static [u8]>>(
         range
             .rev()
             .map(|entry| {
-                let (k, v) = entry.unwrap();
-                (k.value().to_vec(), v.value().to_vec())
+                entry
+                    .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
+                    .map_err(|e| StoreError::Storage(e.to_string()))
             })
-            .collect()
+            .collect::<Result<_, _>>()?
     } else {
         range
             .map(|entry| {
-                let (k, v) = entry.unwrap();
-                (k.value().to_vec(), v.value().to_vec())
+                entry
+                    .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
+                    .map_err(|e| StoreError::Storage(e.to_string()))
             })
-            .collect()
+            .collect::<Result<_, _>>()?
     };
 
     Ok(entries)

@@ -307,6 +307,8 @@ impl std::fmt::Display for BsonValue<'_> {
                 }
                 Ok(())
             }
+            // The `try_into().unwrap()`s below are infallible: each arm's length
+            // guard makes the slice exactly the array size it converts to.
             ElementType::Int32 if self.bytes.len() == 4 => {
                 let n = decode_i32_sortable(self.bytes[..4].try_into().unwrap());
                 write!(f, "{n}")

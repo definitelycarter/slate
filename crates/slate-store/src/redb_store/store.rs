@@ -108,10 +108,11 @@ impl Store for RedbStore {
                 ))
                 .map_err(|e| StoreError::Storage(e.to_string()))?
                 .map(|entry| {
-                    let (k, _) = entry.unwrap();
-                    k.value().to_vec()
+                    entry
+                        .map(|(k, _)| k.value().to_vec())
+                        .map_err(|e| StoreError::Storage(e.to_string()))
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
 
             for key in &keys {
                 table
