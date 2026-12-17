@@ -147,7 +147,11 @@ impl PathTree {
     }
 }
 
-/// `$and` / `$or`: fold a list of sub-filters. Empty list contributes nothing.
+/// `$and` / `$or`: fold a non-empty list of sub-filters.
+///
+/// An empty list is rejected, as Mongo does (an empty `$or` would otherwise
+/// fold to match-all). A match-all (`{}`) sub-filter contributes nothing to an
+/// `$and`, but makes the whole `$or` match-all.
 fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>> {
     let RawBsonRef::Array(arr) = value else {
         return Err(TranslateError::Malformed(
@@ -155,15 +159,27 @@ fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>>
         ));
     };
     let mut parts = Vec::new();
+    let mut any = false;
+    let mut matches_all = false;
     for elem in arr.into_iter() {
+        any = true;
         let RawBsonRef::Document(sub) = elem.map_err(malformed)? else {
             return Err(TranslateError::Malformed(
                 "$and/$or operands must be documents".into(),
             ));
         };
-        if let Some(p) = translate_filter(sub)? {
-            parts.push(p);
+        match translate_filter(sub)? {
+            Some(p) => parts.push(p),
+            None => matches_all = true,
         }
+    }
+    if !any {
+        return Err(TranslateError::Malformed(
+            "$and/$or expects a non-empty array".into(),
+        ));
+    }
+    if matches_all && op == BinOp::Or {
+        return Ok(None);
     }
     Ok(fold(parts, op))
 }
@@ -352,6 +368,13 @@ fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>>
         Some(opts) => format!("(?{opts}){pat}"),
         None => pat,
     };
+    // `REGEXMATCH` yields undefined (no match) for a pattern it can't compile,
+    // which would make a bad pattern silently match nothing.
+    if let Err(e) = regex::Regex::new(&full) {
+        return Err(TranslateError::Malformed(format!(
+            "invalid $regex on field '{field}': {e}"
+        )));
+    }
     Ok(Some(Expression::Function {
         name: "REGEXMATCH".into(),
         args: vec![path(field), Expression::Literal(Literal::Str(full))],
@@ -469,6 +492,17 @@ fn unset_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
 fn inc_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$inc")?.iter() {
         let (field, v) = entry.map_err(malformed)?;
+        // `INC` yields undefined for a non-numeric amount, and assigning
+        // undefined removes the field.
+        if !matches!(
+            v,
+            RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_)
+        ) {
+            return Err(TranslateError::Malformed(format!(
+                "$inc on field '{}' expects a number",
+                field.as_str()
+            )));
+        }
         // Type-preserving increment (Mongo `$inc`), not Cosmos `+` widening.
         out.push(Assignment {
             path: split_path(field.as_str()),
@@ -497,7 +531,30 @@ fn array_op(func: &str, value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<
 
 fn pop_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$pop")?.iter() {
-        let (field, _) = entry.map_err(malformed)?;
+        let (field, v) = entry.map_err(malformed)?;
+        // `POP` removes the last element: Mongo's `1`. Its `-1` removes the
+        // first, which `POP` can't do, so refuse it rather than pop the wrong end.
+        let n = match v {
+            RawBsonRef::Int32(n) => Some(f64::from(n)),
+            RawBsonRef::Int64(n) => Some(n as f64),
+            RawBsonRef::Double(n) => Some(n),
+            _ => None,
+        };
+        match n {
+            Some(1.0) => {}
+            Some(-1.0) => {
+                return Err(TranslateError::Unsupported(format!(
+                    "$pop -1 (remove the first element) on field '{}'",
+                    field.as_str()
+                )));
+            }
+            _ => {
+                return Err(TranslateError::Malformed(format!(
+                    "$pop on field '{}' expects 1",
+                    field.as_str()
+                )));
+            }
+        }
         out.push(Assignment {
             path: split_path(field.as_str()),
             value: Expression::Function {

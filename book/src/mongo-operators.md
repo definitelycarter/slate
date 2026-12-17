@@ -124,11 +124,14 @@ products
 ```
 → `REGEXMATCH(c.name, "(?i)^Premium")`. The options string (`i`, `m`, `s`, `x`) is
 folded into an inline regex flag group. `$regex` is exclusive — it cannot be
-combined with other operators in the same sub-document.
+combined with other operators in the same sub-document. A pattern (or option)
+the regex engine can't compile is an error, not a filter that matches nothing.
 
 ### Logical — `$and`, `$or`
 
-Each takes an array of sub-filters:
+Each takes a non-empty array of sub-filters (an empty array is an error, as in
+MongoDB). An empty sub-filter `{}` matches everything: it adds nothing to an
+`$and`, and makes an `$or` match every document.
 
 ```slate-find
 products
@@ -191,7 +194,7 @@ Removes the field (assigns `undefined`).
 ```
 Type-preserving numeric increment — desugars to [`INC(c.field, delta)`](./functions.md#inccurrent-delta).
 Unlike SQL `+` (which widens to double), `$inc` keeps the field's integer type, and
-a missing field starts from zero.
+a missing field starts from zero. The amount must be a number.
 
 ### `$push` / `$lpush`
 
@@ -209,6 +212,8 @@ becomes a single-element array.
 { "$pop": { "history": 1 } }
 ```
 Removes the last element of the array — desugars to [`POP(c.field)`](./functions.md#poparr).
+The value must be `1`; MongoDB's `-1` (remove the first element) is not supported
+and is rejected.
 
 ### `$rename`
 

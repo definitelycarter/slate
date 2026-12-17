@@ -7,3 +7,5 @@ edition = "2024"
 serde = { version = "1", features = ["derive"] }
 bson = { workspace = true }
 slate-ast = { path = "../slate-ast" }
+# Validates `$regex` patterns at translate time (same engine as `REGEXMATCH`).
+regex = "1"
