@@ -38,6 +38,9 @@ pub trait Transaction {
         -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>;
     fn scan_prefix_rev<'a>(&'a self, cf: &Self::Cf, prefix: &[u8])
         -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>;
+    /// Any key under `prefix`? One seek, no value read, nothing copied.
+    /// Defaults to `scan_prefix`; every backend overrides it.
+    fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError>;
 
     // Writes
     fn put(&self, cf: &Self::Cf, key: &[u8], value: &[u8]) -> Result<(), StoreError>;

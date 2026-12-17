@@ -259,6 +259,25 @@ impl<'db> Transaction for RedbTransaction<'db> {
         }
     }
 
+    fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
+        match &self.inner {
+            Inner::Read(txn) => {
+                let table = txn
+                    .open_table(def)
+                    .map_err(|e| StoreError::Storage(e.to_string()))?;
+                readable_has_prefix(&table, prefix)
+            }
+            Inner::Write(txn) => {
+                let table = txn
+                    .open_table(def)
+                    .map_err(|e| StoreError::Storage(e.to_string()))?;
+                readable_has_prefix(&table, prefix)
+            }
+            Inner::Consumed => Err(StoreError::TransactionConsumed),
+        }
+    }
+
     fn scan_prefix_rev<'a>(
         &'a self,
         cf: &Self::Cf,
@@ -478,6 +497,24 @@ impl<'db> Transaction for RedbTransaction<'db> {
             Inner::Read(_) => Ok(()),
             Inner::Consumed => Err(StoreError::TransactionConsumed),
         }
+    }
+}
+
+/// Whether `table` holds a key starting with `prefix`: one range seek, then a
+/// look at the first key. The value is never read and nothing is copied.
+fn readable_has_prefix<T: ReadableTable<&'static [u8], &'static [u8]>>(
+    table: &T,
+    prefix: &[u8],
+) -> Result<bool, StoreError> {
+    let mut range = table
+        .range::<&[u8]>(prefix..)
+        .map_err(|e| StoreError::Storage(e.to_string()))?;
+    match range.next() {
+        Some(entry) => {
+            let (key, _) = entry.map_err(|e| StoreError::Storage(e.to_string()))?;
+            Ok(key.value().starts_with(prefix))
+        }
+        None => Ok(false),
     }
 }
 

@@ -622,8 +622,11 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
         let prefix =
             KeyPrefix::ArrayMarkerField(Cow::Borrowed(handle.name()), Cow::Borrowed(field))
                 .encode();
-        let mut markers = self.txn.scan_prefix(handle.cf(), &prefix)?;
-        Ok(markers.next().transpose()?.is_some())
+        // Existence only: one seek, no iterator and no key/value copies. Not
+        // cached per transaction — the seek costs about what a (collection,
+        // field) cache lookup would, and a write transaction can add or remove
+        // markers between queries.
+        Ok(self.txn.has_prefix(handle.cf(), &prefix)?)
     }
 
     fn scan_index<'b>(

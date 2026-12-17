@@ -215,6 +215,16 @@ impl<'a> Transaction for MemoryTransaction<'a> {
         Ok(Box::new(PrefixIter::forward(data, prefix.to_vec())))
     }
 
+    fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError> {
+        // Borrow the map in place: the first key at or after `prefix` decides.
+        // No `Arc` clone, no boxed iterator, no key or value copy.
+        self.with_cf(&cf.name, |data| {
+            data.range::<_, [u8]>((Bound::Included(prefix), Bound::Unbounded))
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(prefix))
+        })
+    }
+
     fn scan_prefix_rev<'b>(
         &'b self,
         cf: &Self::Cf,

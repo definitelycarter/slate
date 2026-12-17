@@ -197,6 +197,22 @@ impl<'db> Transaction for RocksTransaction<'db> {
         ))
     }
 
+    fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError> {
+        // A raw iterator seeks without decoding into owned pairs: position at
+        // the first key >= `prefix` and compare that one key. The value is
+        // never touched.
+        let readopts = self.read_options()?;
+        let mut iter = self.txn()?.raw_iterator_cf_opt(&cf.handle, readopts);
+        iter.seek(prefix);
+        if let Some(key) = iter.key() {
+            return Ok(key.starts_with(prefix));
+        }
+        // No current key: either past the end, or the seek failed.
+        iter.status()
+            .map_err(|e| StoreError::Storage(e.to_string()))?;
+        Ok(false)
+    }
+
     fn scan_prefix_rev<'a>(
         &'a self,
         cf: &Self::Cf,
