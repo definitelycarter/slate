@@ -21,7 +21,7 @@ pgrep -ax 'cargo|rustc'
 | `slate-db`       | `query`      | `bench-internals` | SQL queries, compound indexes, UDFs                  |
 | `slate-db`       | `distinct`   | `bench-internals` | Distinct, indexed and not                            |
 | `slate-db`       | `vector`     | `bench-internals` | Vector kNN at each stored width                      |
-| `slate-db`       | `write`      | `bench-internals` | Bulk insert, validators, triggers                    |
+| `slate-db`       | `write`      | `bench-internals` | Every write path, with and without hooks           |
 | `slate-executor` | `nodes`      | `bench-internals` | Each plan node in isolation                          |
 | `slate-eval`     | `apply`      | none              | UPDATE apply step                                    |
 | `slate-sql`      | `sql`        | none              | Lex, parse and execute one query                     |

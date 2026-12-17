@@ -130,15 +130,19 @@ run = [
     "slate-db/write",
 ]
 
-[[rule]] # UPDATE apply step
-paths = ["crates/slate-eval/src/apply/**", "crates/slate-eval/benches/**"]
+[[rule]] # UPDATE apply step: the $set/$inc of every update
+paths = ["crates/slate-eval/src/apply/**"]
+run = ["slate-eval/apply", "slate-db/write"]
+
+[[rule]]
+paths = ["crates/slate-eval/benches/**"]
 run = ["slate-eval/apply"]
 
 [[rule]] # Vector distance
 paths = ["crates/slate-eval/src/vector.rs", "crates/slate-eval/src/functions/vectordistance.rs"]
 run = ["slate-db/vector"]
 
-[[rule]] # Evaluator, and the types it is built on
+[[rule]] # Evaluator, and the types it is built on (update assignments included)
 paths = [
     "crates/slate-ast/src/**",
     "crates/slate-eval/src/**",
@@ -151,6 +155,7 @@ run = [
     "slate-sql/sql",
     "slate-db/find",
     "slate-db/query",
+    "slate-db/write",
 ]
 
 [[rule]]
@@ -161,13 +166,14 @@ run = ["slate-sql/sql"]
 paths = ["crates/slate-sql/src/**"]
 run = ["slate-sql/sql", "slate-db/query"]
 
-[[rule]] # Mongo-style front end
+[[rule]] # Mongo-style front end: find filters, and the update documents and
+# filters of update/replace/delete
 paths = ["crates/slate-query/src/**"]
-run = ["slate-db/find"]
+run = ["slate-db/find", "slate-db/write"]
 
 # ── Planning and execution ──────────────────────────────────
 
-[[rule]]
+[[rule]] # Plans every statement, writes and their hooks included
 paths = ["crates/slate-planner/src/**"]
 run = [
     "slate-executor/nodes",
@@ -175,6 +181,7 @@ run = [
     "slate-db/find",
     "slate-db/query",
     "slate-db/vector",
+    "slate-db/write",
 ]
 
 [[rule]]
