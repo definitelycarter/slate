@@ -73,13 +73,15 @@ impl SlateDatabase {
 #[cfg(feature = "memory")]
 #[uniffi::export]
 impl SlateDatabase {
+    /// Open an in-memory database. Throws like [`open`](Self::open) rather
+    /// than aborting the host app if the database cannot be initialised.
     #[uniffi::constructor]
-    pub fn memory() -> Arc<Self> {
+    pub fn memory() -> Result<Arc<Self>, SlateError> {
         let store = slate_store::MemoryStore::new();
         let db = DatabaseBuilder::new()
             .open(store)
-            .expect("failed to open database");
-        Arc::new(Self { db })
+            .map_err(SlateError::from)?;
+        Ok(Arc::new(Self { db }))
     }
 }
 
@@ -379,5 +381,104 @@ impl SlateDatabase {
             let indexes = self.db.collection(&collection).indexes().list(txn)?;
             Ok(indexes)
         })
+    }
+}
+
+#[cfg(all(test, feature = "memory"))]
+mod tests {
+    use super::*;
+    use bson::rawdoc;
+
+    /// `{ "_id": "a", "n": { "x": 1 }, "after": 2 }` with `n`'s length header
+    /// replaced by `len`. The outer header and trailing nul stay valid, so
+    /// `RawDocumentBuf::from_bytes` (and so `parse_doc`) accepts it.
+    fn nested_len(len: i32) -> Vec<u8> {
+        let mut bytes = rawdoc! { "_id": "a", "n": { "x": 1_i32 }, "after": 2_i32 }.into_bytes();
+        let needle = b"\x03n\x00";
+        let at = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap()
+            + needle.len();
+        bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        bytes
+    }
+
+    fn db_with_index() -> Arc<SlateDatabase> {
+        let db = SlateDatabase::memory().unwrap();
+        db.create_collection("c".into(), vec!["n.x".into()])
+            .unwrap();
+        db.insert_one(
+            "c".into(),
+            rawdoc! { "_id": "ok", "n": { "x": 1_i32 } }.into_bytes(),
+        )
+        .unwrap();
+        db
+    }
+
+    const LENS: [i32; 6] = [i32::MIN, -1, 2, 5, 10_000, i32::MAX];
+
+    #[test]
+    fn memory_opens() {
+        assert!(SlateDatabase::memory().is_ok());
+    }
+
+    #[test]
+    fn insert_one_malformed_nested_throws() {
+        let db = db_with_index();
+        for len in LENS {
+            let err = db.insert_one("c".into(), nested_len(len)).unwrap_err();
+            assert!(
+                matches!(err, SlateError::Serialization { .. }),
+                "len {len}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_many_malformed_nested_throws() {
+        let db = db_with_index();
+        for len in LENS {
+            let good = rawdoc! { "_id": "b" }.into_bytes();
+            assert!(db
+                .insert_many("c".into(), vec![good, nested_len(len)])
+                .is_err());
+        }
+        // Nothing from the failed batches was committed.
+        let all = db.find("c".into(), rawdoc! {}.into_bytes(), None).unwrap();
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn find_with_malformed_nested_filter_throws() {
+        let db = db_with_index();
+        for len in LENS {
+            let err = db.find("c".into(), nested_len(len), None).unwrap_err();
+            assert!(
+                matches!(err, SlateError::InvalidQuery { .. }),
+                "len {len}: {err:?}"
+            );
+            assert!(db.find_one("c".into(), nested_len(len)).is_err());
+        }
+    }
+
+    #[test]
+    fn arbitrary_bytes_never_panic() {
+        // Every truncation of a valid document, and of the nested-corrupt
+        // ones, through each entry point that takes raw bytes.
+        let db = db_with_index();
+        let valid =
+            rawdoc! { "_id": "z", "n": { "x": 1_i32 }, "t": ["a", { "k": 1_i32 }] }.into_bytes();
+        let mut inputs = Vec::new();
+        for cut in 0..=valid.len() {
+            inputs.push(valid[..cut].to_vec());
+        }
+        inputs.extend(LENS.map(nested_len));
+        for bytes in inputs {
+            let _ = db.insert_one("c".into(), bytes.clone());
+            let _ = db.find("c".into(), bytes.clone(), None);
+            let _ = db.find_one("c".into(), bytes.clone());
+            let _ = db.count("c".into(), Some(bytes));
+        }
     }
 }

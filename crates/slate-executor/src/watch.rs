@@ -243,11 +243,7 @@ fn owned(doc: Option<&RawDocumentBuf>) -> Result<RawDocumentBuf, ExecError> {
 fn pk_bytes(doc: &RawDocumentBuf, pk_path: &str) -> Result<Vec<u8>, ExecError> {
     let id = doc
         .get(pk_path)
-        .map_err(|e| {
-            ExecError::Eval(EvalError {
-                message: format!("watch capture: malformed document: {e}"),
-            })
-        })?
+        .map_err(|e| ExecError::malformed_document("watch capture: malformed document", e))?
         .ok_or_else(|| {
             ExecError::Eval(EvalError {
                 message: "watch capture: document has no primary key".into(),

@@ -130,7 +130,5 @@ fn build_doc(
 }
 
 fn decode_err(e: bson::error::Error) -> ExecError {
-    ExecError::Eval(EvalError {
-        message: format!("malformed document: {e}"),
-    })
+    ExecError::malformed_document("malformed document", e)
 }

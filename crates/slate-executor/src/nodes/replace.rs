@@ -36,9 +36,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
         let pk = handle.pk_path();
         let id = old
             .get(pk)
-            .map_err(|e| EvalError {
-                message: format!("malformed document: {e}"),
-            })?
+            .map_err(|e| ExecError::malformed_document("malformed document", e))?
             .ok_or_else(|| EvalError {
                 message: "replace requires a document with a primary key".into(),
             })?;
@@ -47,9 +45,8 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
         let mut buf = RawDocumentBuf::new();
         buf.append(&pk_key, id);
         for entry in replacement.iter() {
-            let (key, value) = entry.map_err(|e| EvalError {
-                message: format!("malformed replacement: {e}"),
-            })?;
+            let (key, value) =
+                entry.map_err(|e| ExecError::malformed_document("malformed replacement", e))?;
             if key != pk {
                 buf.append(key, value);
             }

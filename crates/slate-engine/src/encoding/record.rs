@@ -131,33 +131,28 @@ impl Record {
 
     /// Borrow the BSON document portion, validating on access.
     pub fn doc(&self) -> Result<&RawDocument, EngineError> {
-        RawDocument::from_bytes(&self.bytes[self.bson_start..])
-            .map_err(|e| EncodingError::Bson(e).into())
+        let bson = self
+            .bytes
+            .get(self.bson_start..)
+            .ok_or_else(|| EncodingError::MalformedRecord("truncated record header".into()))?;
+        RawDocument::from_bytes(bson).map_err(|e| EncodingError::Bson(e).into())
     }
 
     /// Read the TTL millis from the record header.
     pub fn ttl_millis(&self) -> Option<i64> {
-        if self.bytes[0] == TAG_TTL && self.bytes.len() > TTL_SIZE {
-            // Infallible: the length check guarantees `1..1 + TTL_SIZE` is in
-            // bounds, and a `TTL_SIZE`-byte slice always converts to `[u8; 8]`.
-            Some(i64::from_le_bytes(
-                self.bytes[1..1 + TTL_SIZE].try_into().unwrap(),
-            ))
-        } else {
-            None
-        }
+        Record::ttl_millis_raw(&self.bytes)
     }
 
     /// Extract TTL millis from raw record bytes without full decode.
+    ///
+    /// `None` when the record has no TTL, and also when `data` is empty or its
+    /// TTL header is truncated.
     pub fn ttl_millis_raw(data: &[u8]) -> Option<i64> {
-        if data.len() > TTL_SIZE && data[0] == TAG_TTL {
-            // Infallible: same length guard as `ttl_millis`.
-            Some(i64::from_le_bytes(
-                data[1..1 + TTL_SIZE].try_into().unwrap(),
-            ))
-        } else {
-            None
+        if *data.first()? != TAG_TTL {
+            return None;
         }
+        let millis = data.get(1..)?.first_chunk::<TTL_SIZE>()?;
+        Some(i64::from_le_bytes(*millis))
     }
 
     /// O(1) TTL expiry check on raw encoded bytes without full decode.
@@ -265,6 +260,36 @@ mod tests {
         let doc = bson::rawdoc! { "_id": "a", "name": "test" };
         let record = Record::encoder().encode(&doc);
         assert!(!Record::is_expired(record.as_bytes(), i64::MAX));
+    }
+
+    #[test]
+    fn ttl_millis_raw_empty_or_truncated_is_none() {
+        assert_eq!(Record::ttl_millis_raw(&[]), None);
+        assert_eq!(Record::ttl_millis_raw(&[TAG_TTL]), None);
+        assert_eq!(Record::ttl_millis_raw(&[TAG_TTL, 1, 2, 3]), None);
+        assert!(!Record::is_expired(&[], i64::MAX));
+        assert!(!Record::is_expired(&[TAG_TTL, 1], i64::MAX));
+    }
+
+    #[test]
+    fn header_only_record_has_ttl_but_no_document() {
+        let mut bytes = vec![TAG_TTL];
+        bytes.extend_from_slice(&42_i64.to_le_bytes());
+        let record = Record::from_bytes(bytes).unwrap();
+        assert_eq!(record.ttl_millis(), Some(42));
+        assert!(record.doc().is_err());
+        assert!(RawDocumentBuf::try_from(record).is_err());
+    }
+
+    #[test]
+    fn record_with_corrupt_bson_errors_not_panics() {
+        // Valid tag, then a BSON body whose length header is negative.
+        let mut bytes = vec![TAG_NO_TTL];
+        bytes.extend_from_slice(&(-1_i32).to_le_bytes());
+        bytes.push(0);
+        let record = Record::from_bytes(bytes).unwrap();
+        assert_eq!(record.ttl_millis(), None);
+        assert!(record.doc().is_err());
     }
 
     #[test]

@@ -22,9 +22,7 @@ pub(crate) fn execute<'a, T: EngineTransaction>(
         if let Some(RawBson::Document(ref doc)) = value {
             let id = doc
                 .get(handle.pk_path())
-                .map_err(|e| EvalError {
-                    message: format!("malformed document: {e}"),
-                })?
+                .map_err(|e| ExecError::malformed_document("malformed document", e))?
                 .ok_or_else(|| EvalError {
                     message: "delete requires a document with a primary key".into(),
                 })?;
