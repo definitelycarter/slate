@@ -175,6 +175,44 @@ impl IndexRecord {
         doc_id: &BsonValue<'_>,
         ttl_millis: Option<i64>,
     ) -> Vec<IndexRecord> {
+        Self::collect(collection, indexes, doc, doc_id, ttl_millis, None)
+    }
+
+    /// [`from_document`](Self::from_document) plus the document's array markers
+    /// (see [`array_markers_from_document`]) found in the **same walk**: each
+    /// single-field, non-multikey path's value is read once, and becomes an index
+    /// entry if it is a scalar or a marker if it is an array. The write path's
+    /// index diff uses this so a write reads each indexed field once.
+    pub fn from_document_with_markers(
+        collection: &str,
+        indexes: &[String],
+        doc: &RawDocument,
+        doc_id: &BsonValue<'_>,
+        ttl_millis: Option<i64>,
+    ) -> (Vec<IndexRecord>, Vec<Vec<u8>>) {
+        let mut markers = Vec::new();
+        let entries = Self::collect(
+            collection,
+            indexes,
+            doc,
+            doc_id,
+            ttl_millis,
+            Some(&mut markers),
+        );
+        (entries, markers)
+    }
+
+    /// The shared walk behind [`from_document`](Self::from_document) and
+    /// [`from_document_with_markers`](Self::from_document_with_markers); array
+    /// markers are collected only when `markers` is given.
+    fn collect(
+        collection: &str,
+        indexes: &[String],
+        doc: &RawDocument,
+        doc_id: &BsonValue<'_>,
+        ttl_millis: Option<i64>,
+        mut markers: Option<&mut Vec<Vec<u8>>>,
+    ) -> Vec<IndexRecord> {
         let mut entries = Vec::new();
         for field in indexes {
             if field.as_bytes().contains(&key::FIELD_SEP) {
@@ -185,14 +223,38 @@ impl IndexRecord {
                 }
                 continue;
             }
-            for val in bson_value::extract_all(doc, field) {
-                // Re-key numerics onto the f64 number tower (unified numeric
-                // index key); a NaN value yields no entry.
-                if let Some(val) = val.into_index_value() {
-                    entries.push(IndexRecord::encode(
-                        collection, field, doc_id, &val, ttl_millis,
-                    ));
+            if !tracks_array_values(field) {
+                // Multikey (`[]`) path: one entry per element.
+                for val in bson_value::extract_all(doc, field) {
+                    // Re-key numerics onto the f64 number tower (unified numeric
+                    // index key); a NaN value yields no entry.
+                    if let Some(val) = val.into_index_value() {
+                        entries.push(IndexRecord::encode(
+                            collection, field, doc_id, &val, ttl_millis,
+                        ));
+                    }
                 }
+                continue;
+            }
+            // Single-field path: read the value once. A scalar becomes an entry
+            // (exactly as `extract_all` would produce it); an array has no entry
+            // and becomes a marker instead; anything else is skipped (sparse).
+            match RawField::get_value(doc.as_bytes(), field) {
+                Some(bson::RawBsonRef::Array(_)) => {
+                    if let Some(markers) = markers.as_deref_mut() {
+                        push_array_marker(markers, collection, field, doc_id);
+                    }
+                }
+                Some(raw) => {
+                    if let Some(val) =
+                        BsonValue::from_raw_bson_ref(raw).and_then(BsonValue::into_index_value)
+                    {
+                        entries.push(IndexRecord::encode(
+                            collection, field, doc_id, &val, ttl_millis,
+                        ));
+                    }
+                }
+                None => {}
             }
         }
         entries
@@ -433,14 +495,24 @@ pub fn array_markers_from_document(
             continue;
         }
         if let Some(bson::RawBsonRef::Array(_)) = RawField::get_value(doc.as_bytes(), path) {
-            let marker = Key::encode_array_marker(collection, path, doc_id);
-            // The TTL path may also be a user index path; keep one marker.
-            if !markers.contains(&marker) {
-                markers.push(marker);
-            }
+            push_array_marker(&mut markers, collection, path, doc_id);
         }
     }
     markers
+}
+
+/// Add `path`'s array marker for `doc_id`, once: the TTL path may also be a user
+/// index path, and both walks visit it.
+fn push_array_marker(
+    markers: &mut Vec<Vec<u8>>,
+    collection: &str,
+    path: &str,
+    doc_id: &BsonValue<'_>,
+) {
+    let marker = Key::encode_array_marker(collection, path, doc_id);
+    if !markers.contains(&marker) {
+        markers.push(marker);
+    }
 }
 
 #[cfg(test)]
@@ -973,5 +1045,90 @@ mod tests {
         assert!(tracks_array_values("a.b"));
         assert!(!tracks_array_values("a.[]"));
         assert!(!tracks_array_values("a\u{1}b"));
+    }
+
+    /// The pre-fusion `from_document`, verbatim: every non-compound path
+    /// through `extract_all`. The reference the fused walk must match.
+    fn from_document_reference(
+        collection: &str,
+        indexes: &[String],
+        doc: &RawDocument,
+        doc_id: &BsonValue<'_>,
+        ttl_millis: Option<i64>,
+    ) -> Vec<IndexRecord> {
+        let mut entries = Vec::new();
+        for field in indexes {
+            if field.as_bytes().contains(&key::FIELD_SEP) {
+                if let Some(values) = compound_index_values(field, doc) {
+                    entries.push(IndexRecord::encode_compound(
+                        collection, field, doc_id, &values, ttl_millis,
+                    ));
+                }
+                continue;
+            }
+            for val in bson_value::extract_all(doc, field) {
+                if let Some(val) = val.into_index_value() {
+                    entries.push(IndexRecord::encode(
+                        collection, field, doc_id, &val, ttl_millis,
+                    ));
+                }
+            }
+        }
+        entries
+    }
+
+    /// The single walk the write path uses yields exactly the index entries of
+    /// the old `extract_all`-based walk and the markers of
+    /// `array_markers_from_document`; `from_document` is unchanged too.
+    #[test]
+    fn from_document_with_markers_matches_the_two_walks() {
+        let doc_id = BsonValue::from_raw_bson_ref(bson::RawBsonRef::String("d1")).unwrap();
+        let paths: Vec<String> = [
+            "s", "n", "i", "nan", "a", "e", "null", "missing", "o.a", "o.s", "a.[]", "ts",
+            "s\u{1}n", "ts",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        let docs = [
+            bson::rawdoc! {
+                "_id": "d1", "s": "x", "n": 2.5, "i": 7_i64, "nan": f64::NAN,
+                "a": ["x", 1], "e": [], "null": null, "o": { "a": [1], "s": "y" },
+                "ts": [bson::DateTime::from_millis(1)],
+            },
+            bson::rawdoc! { "_id": "d1", "s": "only", "a": "scalar", "ts": 5 },
+            bson::rawdoc! { "_id": "d1" },
+        ];
+        for doc in &docs {
+            for ttl in [None, Some(1_000)] {
+                let (entries, markers) =
+                    IndexRecord::from_document_with_markers("c", &paths, doc, &doc_id, ttl);
+                let expected = from_document_reference("c", &paths, doc, &doc_id, ttl);
+                let pairs = |v: &[IndexRecord]| -> Vec<(Vec<u8>, Vec<u8>)> {
+                    v.iter()
+                        .map(|e| (e.key_bytes().to_vec(), e.metadata().to_vec()))
+                        .collect()
+                };
+                assert_eq!(pairs(&entries), pairs(&expected), "{doc:?}");
+                assert_eq!(
+                    pairs(&IndexRecord::from_document("c", &paths, doc, &doc_id, ttl)),
+                    pairs(&expected),
+                    "{doc:?}"
+                );
+                assert_eq!(
+                    markers,
+                    array_markers_from_document("c", &paths, doc, &doc_id),
+                    "{doc:?}"
+                );
+            }
+        }
+        // The duplicated `ts` path yields its marker once.
+        let (_, markers) =
+            IndexRecord::from_document_with_markers("c", &paths, &docs[0], &doc_id, None);
+        let fields: Vec<&str> = markers
+            .iter()
+            .map(|k| Key::decode_array_marker(k).unwrap().1)
+            .collect();
+        assert_eq!(fields, vec!["a", "e", "o.a", "ts"]);
     }
 }
