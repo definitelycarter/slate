@@ -268,6 +268,44 @@ fn bad_filters_are_invalid_query_redb() {
     check_bad_filters(redb);
 }
 
+/// `$options: ""` (which drivers often send by default) means no options: it
+/// must match like a bare `$regex`, not fail as an empty `(?)` flag group.
+fn check_empty_regex_options<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {
+    let (store, _dir) = make();
+    let db = seeded(store);
+    let txn = db.begin(true).unwrap();
+    for pat in ["^str", "2$", "^nope"] {
+        let bare = find_count(&db, &txn, "t", doc! { "s": { "$regex": pat } }).unwrap();
+        let empty = find_count(
+            &db,
+            &txn,
+            "t",
+            doc! { "s": { "$regex": pat, "$options": "" } },
+        );
+        assert_eq!(empty.unwrap(), bare, "{pat:?}");
+    }
+    assert_eq!(
+        find_count(
+            &db,
+            &txn,
+            "t",
+            doc! { "s": { "$regex": "^str", "$options": "" } }
+        )
+        .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn empty_regex_options_match_like_none_memory() {
+    check_empty_regex_options(memory);
+}
+
+#[test]
+fn empty_regex_options_match_like_none_redb() {
+    check_empty_regex_options(redb);
+}
+
 /// `{}` matches everything, so an `$or` with a `{}` branch does too. The
 /// translator used to drop the empty branch, leaving only the others.
 #[test]
