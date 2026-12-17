@@ -236,8 +236,8 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
     let mut conds = Vec::new();
     for entry in doc.iter() {
         let (op, value) = entry.map_err(malformed)?;
-        // Only equality is supported on an explicit multikey path; range/exists
-        // over `.[]` falls back to v1.
+        // Only equality (`$eq`, `$in`) is supported on an explicit multikey
+        // path; range, `$exists`, `$ne` and `$nin` over `.[]` are rejected.
         let multikey = field.contains("[]");
         let cond = match op.as_str() {
             "$eq" => eq_or_contains(field, value)?,
@@ -246,6 +246,13 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
             "$lt" if !multikey => binary(BinOp::Lt, path(field), literal(value)?),
             "$lte" if !multikey => binary(BinOp::Lte, path(field), literal(value)?),
             "$exists" if !multikey => translate_exists(field, value)?,
+            "$in" => translate_in(field, value)?,
+            "$ne" if !multikey => not_matching(eq_or_contains(field, value)?),
+            "$nin" if !multikey => match in_disjunction(field, value)? {
+                Some(any) => not_matching(any),
+                // `$nin: []` excludes nothing.
+                None => Expression::Literal(Literal::Bool(true)),
+            },
             other => {
                 return Err(TranslateError::Unsupported(format!(
                     "operator {other} on field '{field}'"
@@ -256,6 +263,57 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
     }
     fold(conds, BinOp::And)
         .ok_or_else(|| TranslateError::Malformed(format!("empty operator document for '{field}'")))
+}
+
+/// `$in: [a, b, …]` → `eq(a) OR eq(b) OR …`, each branch the same
+/// [`eq_or_contains`] an `$eq` produces (so an array field matches when any
+/// element is in the list, and a `null` entry also matches a missing field).
+/// This is the SQL `IN` desugaring with Mongo equality per branch; every branch
+/// stays an indexable equality, so the planner unions them as an
+/// `IndexMerge(Or)`. An empty list matches nothing.
+fn translate_in(field: &str, value: RawBsonRef) -> Result<Expression> {
+    Ok(in_disjunction(field, value)?.unwrap_or(Expression::Literal(Literal::Bool(false))))
+}
+
+/// The disjunction behind `$in`/`$nin`, or `None` for an empty list.
+fn in_disjunction(field: &str, value: RawBsonRef) -> Result<Option<Expression>> {
+    let RawBsonRef::Array(arr) = value else {
+        return Err(TranslateError::Malformed(format!(
+            "$in/$nin on field '{field}' expects an array"
+        )));
+    };
+    let mut branches = Vec::new();
+    for elem in arr.into_iter() {
+        let elem = elem.map_err(malformed)?;
+        // Mongo matches a regex inside `$in` as a pattern; that isn't translated.
+        if matches!(elem, RawBsonRef::RegularExpression(_)) {
+            return Err(TranslateError::Unsupported(format!(
+                "regex inside $in/$nin on field '{field}'"
+            )));
+        }
+        branches.push(eq_or_contains(field, elem)?);
+    }
+    Ok(fold(branches, BinOp::Or))
+}
+
+/// Negate a Mongo match for `$ne`/`$nin`: `IIF(m, false, true)`.
+///
+/// A plain `NOT` would be wrong here. A Mongo equality evaluates to undefined
+/// rather than `false` when it doesn't match a scalar (its `ARRAY_CONTAINS`
+/// branch is undefined on a non-array) or when the field is missing, and
+/// `NOT undefined` is still undefined — it would drop exactly the documents
+/// `$ne` must keep. `IIF` takes its false branch for anything but a boolean
+/// `true`, so this matches every document the equality doesn't, missing field
+/// included, as Mongo does.
+fn not_matching(matches: Expression) -> Expression {
+    Expression::Function {
+        name: "IIF".into(),
+        args: vec![
+            matches,
+            Expression::Literal(Literal::Bool(false)),
+            Expression::Literal(Literal::Bool(true)),
+        ],
+    }
 }
 
 /// `$regex`/`$options` → `REGEXMATCH(c.field, "(?<opts>)<pat>")`, or `None` if
@@ -645,7 +703,126 @@ mod tests {
 
     #[test]
     fn unsupported_operator_errors() {
-        let err = tf(doc! { "age": { "$in": [1, 2] } }).unwrap_err();
+        let err = tf(doc! { "age": { "$size": 2 } }).unwrap_err();
+        assert!(matches!(err, TranslateError::Unsupported(_)), "{err:?}");
+    }
+
+    fn mongo_eq(field: &str, v: Expression) -> Expression {
+        binary(
+            BinOp::Or,
+            binary(BinOp::Eq, path(field), v.clone()),
+            Expression::Function {
+                name: "ARRAY_CONTAINS".into(),
+                args: vec![path(field), v],
+            },
+        )
+    }
+
+    fn iif_not(e: Expression) -> Expression {
+        Expression::Function {
+            name: "IIF".into(),
+            args: vec![
+                e,
+                Expression::Literal(Literal::Bool(false)),
+                Expression::Literal(Literal::Bool(true)),
+            ],
+        }
+    }
+
+    #[test]
+    fn in_is_a_disjunction_of_mongo_equalities() {
+        // {age: {$in: [1, 2]}} → (age = 1 OR AC(age, 1)) OR (age = 2 OR AC(age, 2))
+        assert_eq!(
+            tf(doc! { "age": { "$in": [1, 2] } }).unwrap().unwrap(),
+            binary(
+                BinOp::Or,
+                mongo_eq("age", lit_i(1)),
+                mongo_eq("age", lit_i(2))
+            )
+        );
+        // A single value is just `$eq`.
+        assert_eq!(
+            tf(doc! { "age": { "$in": [1] } }).unwrap().unwrap(),
+            tf(doc! { "age": { "$eq": 1 } }).unwrap().unwrap()
+        );
+    }
+
+    #[test]
+    fn empty_in_matches_nothing_and_empty_nin_everything() {
+        assert_eq!(
+            tf(doc! { "age": { "$in": [] } }).unwrap().unwrap(),
+            Expression::Literal(Literal::Bool(false))
+        );
+        assert_eq!(
+            tf(doc! { "age": { "$nin": [] } }).unwrap().unwrap(),
+            Expression::Literal(Literal::Bool(true))
+        );
+    }
+
+    #[test]
+    fn in_with_null_keeps_the_missing_field_branch() {
+        // `null` inside `$in` behaves like `{f: null}`: it also matches a missing
+        // field.
+        assert_eq!(
+            tf(doc! { "f": { "$in": [Bson::Null] } }).unwrap().unwrap(),
+            tf(doc! { "f": Bson::Null }).unwrap().unwrap()
+        );
+    }
+
+    #[test]
+    fn ne_and_nin_negate_the_match_with_iif() {
+        assert_eq!(
+            tf(doc! { "age": { "$ne": 1 } }).unwrap().unwrap(),
+            iif_not(mongo_eq("age", lit_i(1)))
+        );
+        assert_eq!(
+            tf(doc! { "age": { "$nin": [1, 2] } }).unwrap().unwrap(),
+            iif_not(binary(
+                BinOp::Or,
+                mongo_eq("age", lit_i(1)),
+                mongo_eq("age", lit_i(2))
+            ))
+        );
+    }
+
+    #[test]
+    fn in_on_multikey_path_is_multikey_eq_per_value() {
+        let mk = |n| Expression::MultikeyEq {
+            base: Box::new(Expression::Identifier(ALIAS.into())),
+            index_path: "tags.[]".into(),
+            value: Box::new(lit_i(n)),
+        };
+        assert_eq!(
+            tf(doc! { "tags.[]": { "$in": [1, 2] } }).unwrap().unwrap(),
+            binary(BinOp::Or, mk(1), mk(2))
+        );
+        for op in ["$ne", "$nin"] {
+            let value = if op == "$ne" {
+                Bson::Int32(1)
+            } else {
+                Bson::Array(vec![])
+            };
+            let err = tf(doc! { "tags.[]": { op: value } }).unwrap_err();
+            assert!(
+                matches!(err, TranslateError::Unsupported(_)),
+                "{op}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_in_operands() {
+        for op in ["$in", "$nin"] {
+            let err = tf(doc! { "f": { op: 1 } }).unwrap_err();
+            assert!(matches!(err, TranslateError::Malformed(_)), "{op}: {err:?}");
+        }
+        let err = tf(doc! { "f": { "$in": [{ "a": 1 }] } }).unwrap_err();
+        assert!(matches!(err, TranslateError::Unsupported(_)), "{err:?}");
+        let re = bson::Regex {
+            pattern: "^a".to_string().try_into().unwrap(),
+            options: "".to_string().try_into().unwrap(),
+        };
+        let err = tf(doc! { "f": { "$in": [re] } }).unwrap_err();
         assert!(matches!(err, TranslateError::Unsupported(_)), "{err:?}");
     }
 

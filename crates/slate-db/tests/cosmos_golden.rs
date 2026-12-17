@@ -364,3 +364,54 @@ fn cosmos_goldens_replay() {
         failures.join("\n")
     );
 }
+
+// ── Mongo find vs the same goldens ───────────────────────────────────────────
+
+/// The Mongo `find` surface has no Cosmos oracle of its own, but where a filter
+/// means the same as a goldened SQL `WHERE` — a defined scalar field, as every
+/// `category` in `products.json` is — `find` must return the Cosmos result too.
+/// Each pair is a golden file and the equivalent filter; the golden's query
+/// projects `c.name`, so we compare the found documents' names.
+#[test]
+fn mongo_find_matches_sql_goldens() {
+    let cases = [
+        // `c.category IN ('Electronics', 'Stationery')`
+        (
+            "products/011.json",
+            bson::rawdoc! { "category": { "$in": ["Electronics", "Stationery"] } },
+        ),
+        // `c.category != 'Furniture'`
+        (
+            "products/012.json",
+            bson::rawdoc! { "category": { "$ne": "Furniture" } },
+        ),
+    ];
+
+    for (file, filter) in cases {
+        let golden = read_json(&parity_dir().join("goldens").join(file));
+        let dataset = golden["dataset"].as_str().expect("golden.dataset");
+        let expected = golden["result"]
+            .as_array()
+            .expect("golden.result array")
+            .clone();
+
+        let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+        seed(&db, &load_dataset(dataset)).unwrap();
+        let txn = db.begin(true).unwrap();
+        let names: Vec<Value> = db
+            .collection("c")
+            .find(filter)
+            .iter_raw(&txn)
+            .unwrap()
+            .map(|doc| Value::String(doc.unwrap().get_str("name").unwrap().to_owned()))
+            .collect();
+        txn.rollback().unwrap();
+
+        assert_eq!(
+            normalize(names, false),
+            normalize(expected, false),
+            "find diverged from Cosmos golden {file} ({})",
+            golden["query"]
+        );
+    }
+}

@@ -6,7 +6,7 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranslateError {
     /// A filter operator or literal shape the AST can't express yet
-    /// (e.g. `$in`, a non-scalar literal). The string names what was hit.
+    /// (e.g. `$size`, a non-scalar literal). The string names what was hit.
     Unsupported(String),
     /// A structurally invalid filter — malformed BSON, or an operator with the
     /// wrong operand type (e.g. `$and` not given an array).
