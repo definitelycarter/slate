@@ -85,15 +85,14 @@ fn both(filter: RawDocumentBuf) -> Vec<String> {
 
 #[test]
 fn in_matches_scalars_and_array_elements() {
-    // Unindexed only: a scalar index holds no entry for an array-valued field,
-    // so an indexed equality — `$eq` as much as `$in` — doesn't find `g` today.
+    // `g` holds an array containing "active": found with and without the
+    // index (a scalar index has no entry for it, so the planner doesn't answer
+    // `$in` from that index alone while `status` holds an array).
     assert_eq!(
-        find_ids(
-            &seed(false),
-            rawdoc! { "status": { "$in": ["active", "snoozed"] } }
-        ),
+        both(rawdoc! { "status": { "$in": ["active", "snoozed"] } }),
         vec!["a", "b", "g"]
     );
+    assert_eq!(both(rawdoc! { "status": "active" }), vec!["a", "g"]);
 }
 
 #[test]

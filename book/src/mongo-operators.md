@@ -37,6 +37,15 @@ products
 As a special case, `{ "field": null }` also matches documents where the field is
 **absent** (missing *or* explicitly null), matching Mongo.
 
+**On an indexed field.** A scalar index on `field` has no entry for a document
+whose `field` is an array, so the index alone can only answer the scalar half.
+The planner uses it on its own only while no document's `field` is an array (the
+engine tracks this per index); otherwise it unions in a `field.[]` element index
+if there is one, and falls back to a filtered scan if not. The results are the
+same either way — only the plan differs. The same applies to `$eq`, each `$in`
+value, and the filters of `update_many`/`delete_many`. For a field that is often
+an array, index both `field` and `field.[]`.
+
 ### `$eq`
 
 Explicit form of implicit equality (same `= OR ARRAY_CONTAINS` semantics):
@@ -71,7 +80,8 @@ products
 when any of its elements is in the list, and a `null` in the list also matches a
 missing field. It's an `OR` of those equalities, the same shape SQL
 `c.category IN (…)` desugars to, so on an indexed field the planner unions one
-index lookup per value (an `IndexMerge`) instead of scanning. An empty list
+index lookup per value (an `IndexMerge`) instead of scanning — subject to the
+same array-valued-field rule as implicit equality above. An empty list
 matches nothing.
 
 `$nin` is the exact complement: it matches every document `$in` doesn't —

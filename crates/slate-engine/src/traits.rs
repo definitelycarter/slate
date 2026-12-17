@@ -228,6 +228,19 @@ pub trait EngineTransaction {
         reverse: bool,
     ) -> Result<Box<dyn Iterator<Item = Result<IndexEntry, EngineError>> + 'a>, EngineError>;
 
+    /// Whether any document in the collection holds an **array** at the
+    /// single-field index path `field` — i.e. whether the collection has an
+    /// array marker for it. A scalar index holds no entry for such a document,
+    /// so while this is `true` the index alone can't answer a Mongo-style
+    /// equality (`{f: v}`, which also matches arrays containing `v`). One prefix
+    /// seek. Conservative around TTL: an expired-but-unpurged document keeps its
+    /// marker until it is purged.
+    fn has_array_values(
+        &self,
+        handle: &CollectionHandle<Self::Cf>,
+        field: &str,
+    ) -> Result<bool, EngineError>;
+
     /// Open a seekable cursor over one **equality** index range (`field = value`),
     /// positioned at the first entry. Reuses `scan_index`'s value-prefix
     /// resolution and per-entry TTL-expiry + `Eq` exact-match filtering, so the

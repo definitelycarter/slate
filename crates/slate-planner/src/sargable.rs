@@ -67,6 +67,13 @@ pub struct CollectionMeta {
     pub vector_indexes: Vec<VectorIndexMeta>,
     /// Primary-key field path (e.g. `"_id"`).
     pub pk_path: String,
+    /// Single-field (non-`.[]`) indexed paths for which some document currently
+    /// holds an **array** (the engine's array markers). A scalar index has no
+    /// entry for such a document, so for these fields the index alone can't
+    /// answer the Mongo implicit equality `f = v OR ARRAY_CONTAINS(f, v)`. Empty
+    /// for a collection whose indexed fields are all scalar — the common case,
+    /// which keeps the consumed index equality.
+    pub array_valued: Vec<String>,
 }
 
 /// What an index can do for one predicate — the declarative decision the
@@ -230,20 +237,10 @@ fn sargable(
     meta: &CollectionMeta,
 ) -> Option<(IndexAccess, Residual)> {
     // Mongo implicit-equality idiom (`f = v OR ARRAY_CONTAINS(f, v)`) on a
-    // scalar index → a consumed Eq. Checked *before* the generic OR arm so the
-    // idiom is recognised whole, not split into its un-indexable
-    // `ARRAY_CONTAINS` branch. A scalar index holds no array entries, so the
-    // idiom is vacuously true over the candidate set — safe to consume.
+    // scalar index. Checked *before* the generic OR arm so the idiom is
+    // recognised whole, not split into its `ARRAY_CONTAINS` branch.
     if let Some((field, value)) = as_mongo_eq(pred, alias) {
-        return meta.indexes.contains(&field).then(|| {
-            (
-                IndexAccess::Scan {
-                    field,
-                    range: IndexScanRange::Eq(value),
-                },
-                Residual::Consumed,
-            )
-        });
+        return mongo_eq_access(field, value, meta);
     }
 
     // A disjunction → union of its branches; sargable only when *every* branch
@@ -321,6 +318,57 @@ fn sargable(
     }
 
     None
+}
+
+/// The index access for the Mongo implicit equality `f = v OR
+/// ARRAY_CONTAINS(f, v)` on a scalar index on `f`, which matches a document whose
+/// `f` is `v` *or an array containing `v`*.
+///
+/// A scalar index holds no entry for a document whose `f` is an array, so it
+/// finds only the scalar half. Whether that is enough depends on the data:
+///
+/// - No document's `f` is an array (`f` not in [`CollectionMeta::array_valued`])
+///   → the scalar `Eq` alone, **consumed**: every candidate already has `f = v`,
+///   so the idiom is true over them and needs no recheck.
+/// - Some `f` is an array and `f.[]` is indexed → the union of the scalar `Eq`
+///   and the `f.[]` element lookup, **retained** (the element scan coerces
+///   numbers like `ARRAY_CONTAINS` does but the recheck keeps it exact).
+/// - Some `f` is an array and there is no `f.[]` index → not sargable: the
+///   array-valued documents can only be found by a filtered scan.
+fn mongo_eq_access(
+    field: String,
+    value: Bson,
+    meta: &CollectionMeta,
+) -> Option<(IndexAccess, Residual)> {
+    if !meta.indexes.contains(&field) {
+        return None;
+    }
+    if !meta.array_valued.contains(&field) {
+        return Some((
+            IndexAccess::Scan {
+                field,
+                range: IndexScanRange::Eq(value),
+            },
+            Residual::Consumed,
+        ));
+    }
+    let element_index = format!("{field}.[]");
+    if !meta.indexes.contains(&element_index) {
+        return None;
+    }
+    // Both lookups need the literal; it is one small plan-time value.
+    let element = IndexAccess::Multikey {
+        field: element_index,
+        value: value.clone(),
+    };
+    let scalar = IndexAccess::Scan {
+        field,
+        range: IndexScanRange::Eq(value),
+    };
+    Some((
+        merge(LogicalOp::Or, vec![scalar, element]),
+        Residual::Retained,
+    ))
 }
 
 /// Lower an [`IndexAccess`] into the id-yielding plan node `KeyLookup` consumes.
@@ -1023,6 +1071,7 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 
@@ -1041,6 +1090,7 @@ mod tests {
             compound_indexes,
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 

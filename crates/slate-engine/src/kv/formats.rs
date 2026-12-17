@@ -42,7 +42,11 @@ use super::transaction::KvTransaction;
 /// - `1` — variable-width (string) index values carry a trailing `u32`
 ///   value-length suffix, making the value/doc_id boundary exact (it was
 ///   previously located by an ambiguous backward scan that could undercount).
-pub(crate) const INDEX_ENCODING_VERSION: u8 = 1;
+/// - `2` — adds array markers: an `a`-tagged key per document whose value at a
+///   single-field, non-multikey index path is an array (which the scalar index
+///   holds no entry for). Additive; the v1 → v2 step derives them from the
+///   records (see [`super::migrate`]).
+pub(crate) const INDEX_ENCODING_VERSION: u8 = 2;
 
 /// Current catalog format version. Bumped whenever the catalog layout
 /// (`CollectionMeta`, the index-config value) changes in a way an older binary

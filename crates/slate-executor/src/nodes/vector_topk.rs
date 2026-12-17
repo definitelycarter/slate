@@ -664,6 +664,7 @@ mod tests {
                 dtype: slate_planner::VectorDataType::Float32,
             }],
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 
@@ -761,6 +762,7 @@ mod tests {
                 dtype: slate_planner::VectorDataType::Float32,
             }],
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         };
         let txn = engine.begin(true).unwrap();
         let sql = "SELECT VALUE c FROM c \
@@ -819,6 +821,7 @@ mod tests {
                 dtype: slate_planner::VectorDataType::Float16,
             }],
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         };
         let txn = engine.begin(true).unwrap();
         let sql = "SELECT VALUE c FROM c ORDER BY VECTORDISTANCE(c.embedding, [0.1, 0.92, 0.2]) DESC LIMIT 3";
@@ -888,6 +891,7 @@ mod tests {
                 dtype: slate_planner::VectorDataType::Int8,
             }],
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         };
         let txn = engine.begin(true).unwrap();
         let sql = "SELECT VALUE c FROM c ORDER BY VECTORDISTANCE(c.embedding, [0.1, 0.92, 0.2]) DESC LIMIT 3";
@@ -961,6 +965,7 @@ mod tests {
                 dtype: slate_planner::VectorDataType::Int8,
             }],
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         };
         let txn = engine.begin(true).unwrap();
         let sql = "SELECT VALUE c FROM c WHERE c.tenant = 'acme' \

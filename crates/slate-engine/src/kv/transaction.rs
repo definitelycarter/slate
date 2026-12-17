@@ -614,6 +614,18 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
         })))
     }
 
+    fn has_array_values(
+        &self,
+        handle: &CollectionHandle<Self::Cf>,
+        field: &str,
+    ) -> Result<bool, EngineError> {
+        let prefix =
+            KeyPrefix::ArrayMarkerField(Cow::Borrowed(handle.name()), Cow::Borrowed(field))
+                .encode();
+        let mut markers = self.txn.scan_prefix(handle.cf(), &prefix)?;
+        Ok(markers.next().transpose()?.is_some())
+    }
+
     fn scan_index<'b>(
         &'b self,
         handle: &CollectionHandle<Self::Cf>,

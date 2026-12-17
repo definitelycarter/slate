@@ -576,6 +576,7 @@ mod end_to_end {
             compound_indexes,
             vector_indexes: Vec::new(),
             pk_path: handle.pk_path().to_string(),
+            array_valued: Vec::new(),
         };
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), people_ref(), &meta);
         Executor::new(&txn).execute_collect(plan).unwrap()
@@ -596,6 +597,7 @@ mod end_to_end {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: handle.pk_path().to_string(),
+            array_valued: Vec::new(),
         };
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), people_ref(), &meta);
         let render_plan = plan.clone();
@@ -1439,6 +1441,7 @@ mod exec_env {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: handle.pk_path().to_string(),
+            array_valued: Vec::new(),
         }
     }
 

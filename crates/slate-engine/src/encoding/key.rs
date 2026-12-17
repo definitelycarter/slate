@@ -20,6 +20,13 @@ const VECTOR_TAG: u8 = b'w';
 /// self-describing serialized `VectorIndexSpec`. Parallels `x` (secondary index
 /// config) but distinct, so loading secondary indexes never sees vector config.
 const VECTOR_CONFIG_TAG: u8 = b'y';
+/// Array markers in a collection's CF: `a\0{collection}\0{field}\0{doc_id_lp}`
+/// → empty. One per document whose value at a single-field, non-multikey index
+/// path is an array. A scalar index holds no entry for such a document, so the
+/// planner checks this keyspace before letting a scalar index alone answer a
+/// Mongo-style equality (which also matches array elements). Kept out of the `i`
+/// keyspace so index range, covering and unique scans never see it.
+const ARRAY_MARKER_TAG: u8 = b'a';
 const SEP: u8 = 0x00;
 
 /// Separator between the component field names of a compound index's identity.
@@ -350,6 +357,38 @@ impl<'a> Key<'a> {
         buf
     }
 
+    /// Encode an array-marker key: `a\x00{collection}\x00{field}\x00{doc_id_lp}`.
+    ///
+    /// Marks that `doc_id`'s value at the single-field index path `field` is an
+    /// array (see `ARRAY_MARKER_TAG`).
+    pub fn encode_array_marker(collection: &str, field: &str, doc_id: &BsonValue<'_>) -> Vec<u8> {
+        let mut buf =
+            Vec::with_capacity(2 + collection.len() + 1 + field.len() + 1 + 3 + doc_id.bytes.len());
+        buf.push(ARRAY_MARKER_TAG);
+        buf.push(SEP);
+        buf.extend_from_slice(collection.as_bytes());
+        buf.push(SEP);
+        buf.extend_from_slice(field.as_bytes());
+        buf.push(SEP);
+        doc_id.write_length_prefixed(&mut buf);
+        buf
+    }
+
+    /// Decode an array-marker key into `(collection, field, doc_id)`.
+    pub fn decode_array_marker(key: &'a [u8]) -> Option<(&'a str, &'a str, BsonValue<'a>)> {
+        if key.len() < 2 || key[0] != ARRAY_MARKER_TAG || key[1] != SEP {
+            return None;
+        }
+        let rest = &key[2..];
+        let first_sep = rest.iter().position(|&b| b == SEP)?;
+        let collection = std::str::from_utf8(&rest[..first_sep]).ok()?;
+        let after_collection = &rest[first_sep + 1..];
+        let second_sep = after_collection.iter().position(|&b| b == SEP)?;
+        let field = std::str::from_utf8(&after_collection[..second_sep]).ok()?;
+        let (doc_id, tail) = BsonValue::parse_length_prefixed(&after_collection[second_sep + 1..])?;
+        tail.is_empty().then_some((collection, field, doc_id))
+    }
+
     /// Decode a unique-index key into `(collection, field, value_bytes)`.
     ///
     /// Layout: `u\x00{collection}\x00{field}\x00{value_bytes}`.
@@ -487,6 +526,10 @@ pub enum KeyPrefix<'a> {
     IndexValue(Cow<'a, str>, Cow<'a, str>, &'a [u8]),
     /// All unique-index entries for a field (`u\x00{collection}\x00{field}\x00`).
     UniqueIndexField(Cow<'a, str>, Cow<'a, str>),
+    /// All array markers for a field (`a\x00{collection}\x00{field}\x00`).
+    ArrayMarkerField(Cow<'a, str>, Cow<'a, str>),
+    /// All array markers for a collection (`a\x00{collection}\x00`).
+    ArrayMarkerCollection(Cow<'a, str>),
     /// All vector data entries for a field (`w\x00{collection}\x00{field}\x00`).
     VectorField(Cow<'a, str>, Cow<'a, str>),
     /// All vector-index configs for a collection in `_sys_`
@@ -563,6 +606,24 @@ impl<'a> KeyPrefix<'a> {
                 buf.extend_from_slice(collection.as_bytes());
                 buf.push(SEP);
                 buf.extend_from_slice(field.as_bytes());
+                buf.push(SEP);
+                buf
+            }
+            KeyPrefix::ArrayMarkerField(collection, field) => {
+                let mut buf = Vec::with_capacity(2 + collection.len() + 1 + field.len() + 1);
+                buf.push(ARRAY_MARKER_TAG);
+                buf.push(SEP);
+                buf.extend_from_slice(collection.as_bytes());
+                buf.push(SEP);
+                buf.extend_from_slice(field.as_bytes());
+                buf.push(SEP);
+                buf
+            }
+            KeyPrefix::ArrayMarkerCollection(collection) => {
+                let mut buf = Vec::with_capacity(2 + collection.len() + 1);
+                buf.push(ARRAY_MARKER_TAG);
+                buf.push(SEP);
+                buf.extend_from_slice(collection.as_bytes());
                 buf.push(SEP);
                 buf
             }
@@ -945,5 +1006,27 @@ mod tests {
     fn decode_too_short() {
         assert!(Key::decode(b"r").is_none());
         assert!(Key::decode(b"").is_none());
+    }
+
+    #[test]
+    fn array_marker_roundtrip_and_prefixes() {
+        let id = str_id("doc-1");
+        let key = Key::encode_array_marker("users", "tags", &id);
+        let (collection, field, doc_id) = Key::decode_array_marker(&key).unwrap();
+        assert_eq!((collection, field), ("users", "tags"));
+        assert_eq!(doc_id, id);
+        assert!(key.starts_with(
+            &KeyPrefix::ArrayMarkerField(Cow::Borrowed("users"), Cow::Borrowed("tags")).encode()
+        ));
+        assert!(
+            key.starts_with(&KeyPrefix::ArrayMarkerCollection(Cow::Borrowed("users")).encode())
+        );
+        // A field whose name extends another's doesn't share its prefix.
+        assert!(!key.starts_with(
+            &KeyPrefix::ArrayMarkerField(Cow::Borrowed("users"), Cow::Borrowed("tag")).encode()
+        ));
+        // Inert to the generic decoder and not an index/unique key.
+        assert!(Key::decode(&key).is_none());
+        assert!(Key::decode_unique_index(&key).is_none());
     }
 }

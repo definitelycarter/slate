@@ -10,6 +10,9 @@
 //!    slot, owned by that record's `doc_id`.
 //! 3. **record → TTL** — the TTL path is just an `i` entry, so it is covered by
 //!    (1); a record carrying a TTL must have its TTL `i` entry.
+//! 4. **record → `a` array marker** — every record whose value at a
+//!    single-field, non-multikey index path is an array has that path's marker,
+//!    and no marker outlives its reason.
 //!
 //! Records are the source of truth (the same premise the encoding migration
 //! relies on), so the diff is computed *from* the records: anything an `i`/`u`
@@ -25,7 +28,7 @@ use std::collections::HashMap;
 
 use slate_store::{Store, Transaction};
 
-use crate::encoding::index_record::unique_entries_from_document;
+use crate::encoding::index_record::{array_markers_from_document, unique_entries_from_document};
 use crate::encoding::{IndexRecord, Key, KeyPrefix, Record};
 use crate::error::EngineError;
 use crate::traits::{Catalog, Engine, EngineTransaction};
@@ -60,6 +63,12 @@ pub enum IntegrityIssue {
         /// The `doc_id` the stored slot actually names.
         found: String,
     },
+    /// A record's value at an indexed path is an array, but that path's array
+    /// marker is not in the store (the planner would trust the scalar index
+    /// alone and miss the record).
+    MissingArrayMarker { field: String, doc_id: String },
+    /// An array marker exists that no live record accounts for.
+    OrphanArrayMarker { field: String, doc_id: String },
     /// A stored record could not be decoded as BSON.
     UndecodableRecord { doc_id: String },
 }
@@ -76,6 +85,8 @@ pub struct IntegrityReport {
     pub index_entries_checked: u64,
     /// `u` unique-slots walked.
     pub unique_slots_checked: u64,
+    /// `a` array markers walked.
+    pub array_markers_checked: u64,
     /// Every problem found, in no particular order.
     pub issues: Vec<IntegrityIssue>,
 }
@@ -100,7 +111,7 @@ impl<S: Store> KvEngine<S> {
         Ok(report)
     }
 
-    /// Rebuild a collection's `i` and `u` index entries from its records, the
+    /// Rebuild a collection's `i` and `u` index entries and array markers from its records, the
     /// authoritative source of truth, in one atomic write transaction.
     ///
     /// Reuses the encoding migration's reindex path for the `i` entries and
@@ -147,6 +158,9 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         // directly rather than caching an owned `String` per entry.
         let mut expected_index: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
         let mut expected_unique: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        // `expected_markers`: the `a` keys the records call for.
+        let mut expected_markers: std::collections::HashSet<Vec<u8>> =
+            std::collections::HashSet::new();
 
         let rec_prefix = KeyPrefix::Record(Cow::Borrowed(collection)).encode();
         for result in self.txn.scan_prefix(&cf_handle, &rec_prefix)? {
@@ -186,6 +200,13 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             {
                 expected_unique.insert(key, value);
             }
+
+            expected_markers.extend(array_markers_from_document(
+                collection,
+                &index_paths,
+                doc,
+                &doc_id,
+            ));
         }
 
         // ── Pass 2: walk stored `i` entries, diff against expected ─────────
@@ -266,10 +287,30 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                 .push(IntegrityIssue::MissingUniqueSlot { field, doc_id });
         }
 
+        // ── Pass 4: walk stored `a` markers, diff against expected ─────────
+        let prefix = KeyPrefix::ArrayMarkerCollection(Cow::Borrowed(collection)).encode();
+        for result in self.txn.scan_prefix(&cf_handle, &prefix)? {
+            let (key_bytes, _) = result?;
+            report.array_markers_checked += 1;
+            if !expected_markers.remove(&key_bytes) {
+                let (field, doc_id) = render_array_marker(&key_bytes);
+                report
+                    .issues
+                    .push(IntegrityIssue::OrphanArrayMarker { field, doc_id });
+            }
+        }
+        for key in expected_markers {
+            let (field, doc_id) = render_array_marker(&key);
+            report
+                .issues
+                .push(IntegrityIssue::MissingArrayMarker { field, doc_id });
+        }
+
         Ok(report)
     }
 
-    /// The repair body (see [`KvEngine::repair`]). Rebuilds `i` then `u` entries.
+    /// The repair body (see [`KvEngine::repair`]). Rebuilds `i` entries and
+    /// array markers, then `u` entries.
     pub(crate) fn repair_collection(&self, cf: &str, collection: &str) -> Result<(), EngineError> {
         // `i` entries (user indexes + TTL) — reuse the migration reindex path,
         // which is the proven rebuild-from-records routine.
@@ -321,6 +362,14 @@ fn stored_index_doc_id(key_bytes: &[u8], metadata: &[u8]) -> String {
 /// The field name embedded in an `i` index key, if it parses.
 fn field_of_index_key(key: &[u8]) -> Option<String> {
     crate::encoding::key::parse_index_collection_field(key).map(|(_, field)| field.to_string())
+}
+
+/// The field and rendered `doc_id` of an array-marker key, for an issue message.
+fn render_array_marker(key: &[u8]) -> (String, String) {
+    match Key::decode_array_marker(key) {
+        Some((_, field, doc_id)) => (field.to_string(), doc_id.to_string()),
+        None => ("<unknown>".to_string(), "<unknown>".to_string()),
+    }
 }
 
 /// Render a length-prefixed `doc_id` value (a `u` slot's stored owner).
@@ -652,7 +701,7 @@ mod tests {
     }
 
     /// Property/fuzz pass (RFC Thread B2): a random insert/update/delete stream
-    /// against an indexed collection, asserting record ↔ `i` ↔ `u` consistency
+    /// against an indexed collection, asserting record ↔ `i` ↔ `u` ↔ `a` consistency
     /// (via the Thread-C `verify` oracle) after *every* committed mutation.
     ///
     /// The unique `email` index makes this a real test of slot maintenance: each
@@ -687,11 +736,19 @@ mod tests {
                 // to the id so the unique slot stays owned by exactly this doc.
                 0 | 1 => {
                     let bucket = (rng.next() % 5) as i64;
-                    let doc = bson::rawdoc! {
+                    // Sometimes an array, so documents move in and out of the
+                    // `bucket` array markers as well as its `i` entries.
+                    let bucket = if rng.next().is_multiple_of(3) {
+                        bson::bson!([bucket, bucket + 1])
+                    } else {
+                        bson::Bson::Int64(bucket)
+                    };
+                    let doc = bson::RawDocumentBuf::try_from(&bson::doc! {
                         "_id": id_str.as_str(),
                         "bucket": bucket,
                         "email": format!("e{id}@x.com"),
-                    };
+                    })
+                    .unwrap();
                     tx.put(&handle, &doc).unwrap();
                 }
                 // Delete (no-op if absent).
@@ -731,5 +788,66 @@ mod tests {
         assert_eq!(report.records_checked, 4);
         // TTL path yields one `i` entry per doc.
         assert_eq!(report.index_entries_checked, 4);
+    }
+
+    /// Seed `c` with an index on `tags` and one array-valued and one scalar doc.
+    fn seeded_with_array(engine: &KvEngine<MemoryStore>) {
+        let tx = engine.begin(false).unwrap();
+        tx.create_collection(DEFAULT_CF, "c", &Default::default())
+            .unwrap();
+        tx.create_index(DEFAULT_CF, "c", "tags").unwrap();
+        let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+        tx.put(&handle, &bson::rawdoc! { "_id": "arr", "tags": ["a", "b"] })
+            .unwrap();
+        tx.put(&handle, &bson::rawdoc! { "_id": "one", "tags": "a" })
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn verify_counts_array_markers() {
+        let engine = engine();
+        seeded_with_array(&engine);
+        let report = engine.verify(DEFAULT_CF, "c").unwrap();
+        assert!(report.ok(), "{:?}", report.issues);
+        assert_eq!(report.array_markers_checked, 1);
+    }
+
+    #[test]
+    fn verify_detects_missing_and_orphan_array_markers_and_repair_fixes_them() {
+        let engine = engine();
+        seeded_with_array(&engine);
+        {
+            let tx = engine.begin(false).unwrap();
+            let cf = tx.txn.cf(DEFAULT_CF).unwrap();
+            tx.txn
+                .delete(
+                    &cf,
+                    &Key::encode_array_marker("c", "tags", &str_value("arr")),
+                )
+                .unwrap();
+            tx.txn
+                .put(
+                    &cf,
+                    &Key::encode_array_marker("c", "tags", &str_value("one")),
+                    &[],
+                )
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let report = engine.verify(DEFAULT_CF, "c").unwrap();
+        assert!(report.issues.contains(&IntegrityIssue::MissingArrayMarker {
+            field: "tags".into(),
+            doc_id: "arr".into(),
+        }));
+        assert!(report.issues.contains(&IntegrityIssue::OrphanArrayMarker {
+            field: "tags".into(),
+            doc_id: "one".into(),
+        }));
+        assert_eq!(report.issues.len(), 2, "{:?}", report.issues);
+
+        engine.repair(DEFAULT_CF, "c").unwrap();
+        let report = engine.verify(DEFAULT_CF, "c").unwrap();
+        assert!(report.ok(), "{:?}", report.issues);
     }
 }

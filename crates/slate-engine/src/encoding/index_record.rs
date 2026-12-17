@@ -1,6 +1,8 @@
 use bson::raw::RawDocument;
 use bson::spec::ElementType;
 
+use slate_rawbson::RawField;
+
 use super::bson_value::{self, BsonValue};
 use super::key::{self, Key};
 
@@ -403,6 +405,42 @@ pub fn unique_entries_from_document(
         }
     }
     entries
+}
+
+/// Whether `path` is a single-field, non-multikey index path — the kind that
+/// can hold a document whose value is an array without indexing it. Only these
+/// paths get array markers: a `.[]` index already indexes each element, and a
+/// compound index only ever serves plain comparisons.
+pub fn tracks_array_values(path: &str) -> bool {
+    !path.contains("[]") && !path.as_bytes().contains(&key::FIELD_SEP)
+}
+
+/// Build the array-marker keys for a document: one
+/// `a\0{collection}\0{field}\0{doc_id_lp}` key per path in `paths` (see
+/// [`tracks_array_values`]) whose value in `doc` is an array, including an empty
+/// one. A scalar index holds no entry for such a document; the marker lets the
+/// planner tell whether it may answer a Mongo-style equality from that index
+/// alone. Markers carry an empty value.
+pub fn array_markers_from_document(
+    collection: &str,
+    paths: &[String],
+    doc: &RawDocument,
+    doc_id: &BsonValue<'_>,
+) -> Vec<Vec<u8>> {
+    let mut markers = Vec::new();
+    for path in paths {
+        if !tracks_array_values(path) {
+            continue;
+        }
+        if let Some(bson::RawBsonRef::Array(_)) = RawField::get_value(doc.as_bytes(), path) {
+            let marker = Key::encode_array_marker(collection, path, doc_id);
+            // The TTL path may also be a user index path; keep one marker.
+            if !markers.contains(&marker) {
+                markers.push(marker);
+            }
+        }
+    }
+    markers
 }
 
 #[cfg(test)]
@@ -909,5 +947,31 @@ mod tests {
             unique_entries_from_document("members", &[identity], &same_email_diff_org_b, &doc_id);
         // Same email but different org → different unique keys (allowed).
         assert_ne!(a[0].0, b[0].0);
+    }
+
+    #[test]
+    fn array_markers_only_for_array_values_on_single_field_paths() {
+        let doc_id = BsonValue::from_raw_bson_ref(bson::RawBsonRef::String("d1")).unwrap();
+        let doc = bson::rawdoc! {
+            "_id": "d1",
+            "s": "scalar",
+            "a": ["x", 1],
+            "e": [],
+            "n": null,
+            "o": { "a": [1] },
+        };
+        let paths: Vec<String> = ["s", "a", "e", "n", "missing", "o.a", "a.[]", "a\u{1}s"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let markers = array_markers_from_document("c", &paths, &doc, &doc_id);
+        let fields: Vec<&str> = markers
+            .iter()
+            .map(|k| Key::decode_array_marker(k).unwrap().1)
+            .collect();
+        assert_eq!(fields, vec!["a", "e", "o.a"]);
+        assert!(tracks_array_values("a.b"));
+        assert!(!tracks_array_values("a.[]"));
+        assert!(!tracks_array_values("a\u{1}b"));
     }
 }

@@ -266,6 +266,7 @@ mod tests {
                 compound_indexes: Vec::new(),
                 vector_indexes: Vec::new(),
                 pk_path: "_id".into(),
+                array_valued: Vec::new(),
             },
             validators: Vec::new(),
             triggers: Vec::new(),

@@ -798,6 +798,7 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
         let handle = self.txn.collection(cf, collection)?;
         let mut indexes = Vec::new();
         let mut compound_indexes = Vec::new();
+        let mut array_valued = Vec::new();
         // `indexes()` yields identities borrowed from the catalog snapshot; the
         // planner's `CollectionMeta` owns its identity strings, so each is cloned
         // once here. This is per-plan setup (not a per-row path), so the cost is
@@ -807,6 +808,13 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
             if components.len() > 1 {
                 compound_indexes.push((identity.clone(), components));
             } else {
+                // A single-field index has no entry for a document whose value
+                // is an array; tell the planner which fields currently hold one
+                // (one prefix seek each), so it never answers a Mongo equality
+                // from such an index alone. `.[]` indexes hold the elements.
+                if !identity.contains("[]") && self.txn.has_array_values(&handle, identity)? {
+                    array_valued.push(identity.clone());
+                }
                 indexes.push(identity.clone());
             }
         }
@@ -828,6 +836,7 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
             compound_indexes,
             vector_indexes,
             pk_path: handle.pk_path().to_string(),
+            array_valued,
         })
     }
 

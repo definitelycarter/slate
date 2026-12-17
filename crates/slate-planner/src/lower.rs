@@ -856,6 +856,7 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 
@@ -865,6 +866,7 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 
@@ -1072,6 +1074,7 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 
@@ -1505,10 +1508,11 @@ mod tests {
 
     #[test]
     fn mongo_eq_on_indexed_field_uses_index_and_consumes_recheck() {
-        // `{age: 41}` on a scalar-indexed field → index Eq, with the idiom
-        // *consumed* (no residual Filter): a scalar index returns only docs
-        // whose `age` already equals 41, so the `OR ARRAY_CONTAINS` recheck is
-        // always true over the candidates and is dropped.
+        // `{age: 41}` on a scalar-indexed field whose values are all scalar
+        // (`array_valued` empty) → index Eq, with the idiom *consumed* (no
+        // residual Filter): the index returns only docs whose `age` already
+        // equals 41, so the `OR ARRAY_CONTAINS` recheck is always true over the
+        // candidates, and with no array-valued `age` it misses nothing.
         let node = lower_with(
             "SELECT VALUE c FROM c WHERE c.age = 41 OR ARRAY_CONTAINS(c.age, 41)",
             &age_indexed(),
@@ -1544,6 +1548,96 @@ mod tests {
         assert!(matches!(*source, Node::Scan { .. }));
     }
 
+    /// `age_indexed()` where some document's `age` is an array, optionally with
+    /// the `age.[]` element index too.
+    fn age_array_valued(element_index: bool) -> CollectionMeta {
+        let mut meta = age_indexed();
+        meta.array_valued = vec!["age".into()];
+        if element_index {
+            meta.indexes.push("age.[]".into());
+        }
+        meta
+    }
+
+    #[test]
+    fn mongo_eq_on_array_valued_field_without_element_index_scans() {
+        // The scalar index has no entry for the array-valued docs, so it can't
+        // serve the idiom alone → scan + recheck.
+        let node = lower_with(
+            "SELECT VALUE c FROM c WHERE c.age = 41 OR ARRAY_CONTAINS(c.age, 41)",
+            &age_array_valued(false),
+        );
+        let Node::Project { source, .. } = node else {
+            panic!("expected Project");
+        };
+        let Node::Filter { source, .. } = *source else {
+            panic!("expected a recheck Filter");
+        };
+        assert!(matches!(*source, Node::Scan { .. }), "got {source:?}");
+    }
+
+    #[test]
+    fn mongo_eq_on_array_valued_field_unions_element_index() {
+        // Scalar `Eq` ∪ deduped `age.[]` element scan, with the idiom retained.
+        let node = lower_with(
+            "SELECT VALUE c FROM c WHERE c.age = 41 OR ARRAY_CONTAINS(c.age, 41)",
+            &age_array_valued(true),
+        );
+        let Node::Project { source, .. } = node else {
+            panic!("expected Project");
+        };
+        let Node::Filter { source, .. } = *source else {
+            panic!("expected a recheck Filter over the union");
+        };
+        let Node::KeyLookup { source, .. } = *source else {
+            panic!("expected KeyLookup, got {source:?}");
+        };
+        let Node::IndexMerge {
+            logical: LogicalOp::Or,
+            lhs,
+            ..
+        } = *source
+        else {
+            panic!("expected IndexMerge(Or), got {source:?}");
+        };
+        assert!(
+            matches!(*lhs, Node::IndexScan { ref field, range: IndexScanRange::Eq(_), .. } if field == "age"),
+            "got {lhs:?}"
+        );
+    }
+
+    #[test]
+    fn mongo_in_on_array_valued_field_scans() {
+        // `{age: {$in: [41, 44]}}`: every branch must be sargable for the union,
+        // and neither is while `age` holds arrays (no `age.[]`).
+        let node = lower_with(
+            "SELECT VALUE c FROM c WHERE (c.age = 41 OR ARRAY_CONTAINS(c.age, 41)) \
+             OR (c.age = 44 OR ARRAY_CONTAINS(c.age, 44))",
+            &age_array_valued(false),
+        );
+        assert!(matches!(source_under_bind(node), Node::Scan { .. }));
+    }
+
+    #[test]
+    fn plain_eq_on_array_valued_field_still_uses_index() {
+        // SQL `=` never matches an array, so the sparse scalar index stays a
+        // correct (consumed) source for it.
+        let node = lower_with(
+            "SELECT VALUE c FROM c WHERE c.age = 41",
+            &age_array_valued(false),
+        );
+        match source_under_bind(node) {
+            Node::KeyLookup { source, .. } => assert!(matches!(
+                *source,
+                Node::IndexScan {
+                    range: IndexScanRange::Eq(_),
+                    ..
+                }
+            )),
+            other => panic!("expected KeyLookup(IndexScan), got {other:?}"),
+        }
+    }
+
     // ── Vector kNN recognition (VectorTopK) ─────────────────────
 
     /// Meta with a flat vector index on `embedding` of the given metric (plus an
@@ -1558,6 +1652,7 @@ mod tests {
                 dtype: crate::plan::VectorDataType::Float32,
             }],
             pk_path: "_id".into(),
+            array_valued: Vec::new(),
         }
     }
 
