@@ -328,8 +328,34 @@ uninstrumented:
 
 ## Test Coverage
 
-Backlog of targeted hardening tests: **error paths** (malformed queries, missing
-collections, invalid filter operators); **encoding edge cases** (negative ints in
-index keys, empty strings, special characters in record IDs, very long values); and
-**`ClientPool`** connection pooling (checkout/return, behavior under contention,
-dropped connections).
+Targeted hardening tests, on the memory and redb stores:
+
+- **Index key encoding** — *covered* (`slate-db/tests/index_key_edge_cases.rs`).
+  Indexed Mongo and SQL queries (equality, every range operator, sort) must
+  match an unindexed scan for negative and signed-zero numbers, one value at
+  three numeric widths, integers past 2^53, NaN, empty strings, NUL and `\x01`
+  bytes, unicode and strings past 64 KiB, on single-field and compound indexes
+  (the value in each component). Awkward `_id`s (NUL, `\x01`, empty, unicode,
+  ints, ObjectIds, past 64 KiB) round-trip through find, indexed update and
+  delete.
+- **Error paths** — *covered* (`slate-db/tests/error_paths.rs`). Malformed SQL,
+  unknown and malformed Mongo filter and update operators, missing collections
+  for reads, writes and index creation, and unique-key violations each return
+  their `DbError` variant, and a rejected write leaves the data untouched.
+  Dropping a missing collection or index is idempotent by design.
+- **`ClientPool`** — dropped: slate has no connection pool to test.
+
+Known bugs these found, each pinned by an `#[ignore]`d test until a design
+decision lands:
+
+- A compound index has no entry for a document missing a component (or holding
+  null, an array or a sub-document there), yet the planner serves queries that
+  leave a component unconstrained from it, so those documents drop out.
+- `$inc` on a non-numeric field, and `$push`/`$lpush` onto a non-array, delete
+  the field: the `INC`/`RPUSH`/`LPUSH` helpers return `undefined` on a type
+  mismatch (documented SQL behavior).
+- A unique index lets `1`, `1_i64` and `1.0` (and `-0.0` and `0`) coexist,
+  though equality treats them as one value; fixing it changes the on-disk
+  unique key.
+- An unknown SQL function is reported only when a row is evaluated, so it
+  passes on an empty collection.
