@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bson::RawDocumentBuf;
 use slate_eval::raweval::UdfCtx;
@@ -38,6 +39,18 @@ use slate_validator::ValidatorBag;
 use crate::budget::Deadline;
 use crate::nodes::env::Rand;
 use crate::watch::WatchSink;
+
+/// Every collection's validator bindings, as `(validator_name,
+/// native_function_name)` lists keyed by column family and collection.
+///
+/// A plan carries only its own collection's validators. A trigger can write to
+/// any collection in its column family, so the executor looks up the target's
+/// validators here when a trigger calls `put` or `merge`. The db layer
+/// implements it over the hook snapshot frozen at `begin`.
+pub trait ValidatorBindings {
+    /// The validator bindings of `collection` in `cf`. Empty when it has none.
+    fn validators_for(&self, cf: &str, collection: &str) -> &[(String, String)];
+}
 
 /// The capabilities an [`Executor`](crate::Executor) feeds to expression
 /// evaluation for one query.
@@ -94,6 +107,11 @@ pub struct ExecEnv<'a> {
     /// query, at fire time. `None` (the default) skips triggers — the write path
     /// always attaches it.
     pub(crate) trigger: Option<&'a TriggerBag>,
+    /// Every collection's validator bindings, for the writes a trigger makes
+    /// through its context: those go to a collection the plan may not name, so
+    /// its validators cannot be planned in. Shared (`Arc`) with the db layer's
+    /// hook snapshot. `None` (the default) validates no trigger write.
+    pub(crate) validator_bindings: Option<Arc<dyn ValidatorBindings>>,
     /// The query's cooperative deadline (Resource Limits RFC, A), shared (`Rc`)
     /// into each source node so it folds the between-rows check into its scan
     /// loop. `None` (the default) means no deadline and is zero-cost.
@@ -167,6 +185,14 @@ impl<'a> ExecEnv<'a> {
     /// resolve bound triggers. `None` (the default) skips triggers.
     pub fn with_trigger(mut self, trigger: Option<&'a TriggerBag>) -> Self {
         self.trigger = trigger;
+        self
+    }
+
+    /// Attach every collection's validator bindings, so a trigger's `put` and
+    /// `merge` run the target collection's validators. `None` (the default)
+    /// leaves trigger writes unvalidated.
+    pub fn with_validator_bindings(mut self, bindings: Option<Arc<dyn ValidatorBindings>>) -> Self {
+        self.validator_bindings = bindings;
         self
     }
 

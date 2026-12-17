@@ -6,7 +6,8 @@
 //! [`before_write`](WriteGate::before_write) with the finished document, which
 //! validates it and only then fires the before-triggers. A rejected document
 //! therefore fires no trigger, and a trigger's own writes cannot change what was
-//! validated: the node stores that same document.
+//! validated: the node stores that same document. Those writes are validated
+//! against their own target collection (see [`trigger`]).
 
 use bson::RawDocument;
 use slate_engine::{Catalog, EngineTransaction};
@@ -16,17 +17,19 @@ use super::{trigger, validate};
 use crate::{ExecEnv, ExecError};
 
 /// A write's hooks, resolved against the live bags once per statement.
-pub(crate) struct WriteGate {
+pub(crate) struct WriteGate<'a> {
     cf: String,
     validators: Vec<validate::ResolvedValidator>,
     triggers: Vec<trigger::ResolvedTrigger>,
+    /// The validators a trigger's own writes must pass, by target collection.
+    targets: trigger::TargetValidators<'a>,
 }
 
-impl WriteGate {
+impl<'a> WriteGate<'a> {
     /// Resolve `hooks` up front, so a dangling binding aborts the statement
     /// before any document is touched.
     pub(crate) fn resolve(
-        env: &ExecEnv<'_>,
+        env: &ExecEnv<'a>,
         cf: String,
         hooks: WriteHooks,
     ) -> Result<Self, ExecError> {
@@ -34,6 +37,7 @@ impl WriteGate {
             cf,
             validators: validate::resolve(env.validator, hooks.validators)?,
             triggers: trigger::resolve(env.trigger, hooks.triggers)?,
+            targets: trigger::TargetValidators::from_env(env),
         })
     }
 
@@ -59,6 +63,6 @@ impl WriteGate {
         action: &str,
         doc: &RawDocument,
     ) -> Result<(), ExecError> {
-        trigger::fire(txn, &self.cf, &self.triggers, action, doc)
+        trigger::fire(txn, &self.targets, &self.cf, &self.triggers, action, doc)
     }
 }

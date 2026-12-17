@@ -161,6 +161,23 @@ into `slate-trigger`). The exact `TriggerCtx` shape (event payload, pre/post tim
 is trigger-specific detailed design; the requirement here is that it **inherits
 today's `ReadWrite` capability**, not that it resets to read-only-candidate-only.
 
+**Trigger writes are validated, and do not cascade** *(shipped)*. A validator is
+an invariant on what a collection stores, whoever writes it, so a trigger's
+`ctx.put` / `ctx.merge` runs the **target** collection's validators on the
+document as stored (the merged result for a merge). The plan only carries its own
+collection's validators, so the executor env holds a `ValidatorBindings` view of
+the transaction's `HookSnapshot` and resolves the target's bindings per write. A
+rejection stores nothing and returns `TriggerError::Invalid`; it is also
+recorded, so the user write fails with a validation error even if the trigger
+swallows it. `ctx.delete` stores nothing and is not validated.
+
+A trigger's writes **do not fire the target's triggers**. Triggers are side
+effects of the user's write; cascading would need an insert-or-update read per
+`put` to pick an action, make side-effect order hard to reason about, and need a
+recursion guard for a trigger writing into its own collection. Not cascading
+rules recursion out, so there is no depth limit. This matches Cosmos DB, whose
+triggers fire only for the operation that names them.
+
 **Panic boundary (all three roles).** A native closure is user code in-process, so
 `call`/`check`/`fire` must wrap the body in `catch_unwind`:
 
@@ -323,6 +340,10 @@ only **when exercised**:
 |---|---|---|
 | **UDF** (read path) | a query that references it | just that query — writes never blocked |
 | **Validator / Trigger** (write path) | any write to the collection | **all writes to that collection** (fail-safe) |
+
+A dangling **validator** also refuses a trigger's `put` / `merge` into its
+collection, failing the user write that fired the trigger. A trigger's writes
+fire no triggers, so a dangling *trigger* on the target is not exercised by them.
 
 > The UDF row holds **only as long as UDFs stay read-only**. If a future SQL
 > `UPDATE` makes `udf.*` reachable on the write path, a dangling UDF could block

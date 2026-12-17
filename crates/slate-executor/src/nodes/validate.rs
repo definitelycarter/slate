@@ -16,6 +16,7 @@
 //! bound function is not registered) aborts the write up front, before any
 //! document is processed — fail-safe *and* fail-fast.
 
+use std::fmt::Display;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
@@ -24,31 +25,38 @@ use slate_validator::{Validator, ValidatorBag, ValidatorCtx, Verdict};
 use crate::ExecError;
 
 /// A resolved validator binding: its name (kept for error messages) paired with
-/// its live implementation.
-pub(crate) type ResolvedValidator = (String, Arc<dyn Validator>);
+/// its live implementation. A plan owns its names (`String`); a trigger's write
+/// borrows them from the snapshot (`&str`).
+pub(crate) type ResolvedValidator<N = String> = (N, Arc<dyn Validator>);
 
-/// Resolve every binding against the live bag, once per statement.
-pub(crate) fn resolve(
+/// Resolve every `(validator_name, native_function_name)` binding against the
+/// live bag, once per statement (or per trigger write).
+pub(crate) fn resolve<N, F>(
     bag: Option<&ValidatorBag>,
-    validators: Vec<(String, String)>,
-) -> Result<Vec<ResolvedValidator>, ExecError> {
+    validators: impl IntoIterator<Item = (N, F)>,
+) -> Result<Vec<ResolvedValidator<N>>, ExecError>
+where
+    N: Display,
+    F: AsRef<str>,
+{
     let Some(bag) = bag else {
         return Ok(Vec::new());
     };
     validators
         .into_iter()
-        .map(|(name, func)| match bag.get(&func) {
+        .map(|(name, func)| match bag.get(func.as_ref()) {
             Some(validator) => Ok((name, validator)),
             None => Err(ExecError::Validation(format!(
-                "validator '{name}' is bound to native function '{func}', which is not registered"
+                "validator '{name}' is bound to native function '{}', which is not registered",
+                func.as_ref()
             ))),
         })
         .collect()
 }
 
 /// Run each validator on `doc`, stopping at the first that does not accept it.
-pub(crate) fn check(
-    validators: &[ResolvedValidator],
+pub(crate) fn check<N: Display>(
+    validators: &[ResolvedValidator<N>],
     doc: &bson::RawDocument,
 ) -> Result<(), ExecError> {
     let ctx = ValidatorCtx::new(doc);

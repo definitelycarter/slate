@@ -896,12 +896,21 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
             .with_udf(Some(self.udf_bag))
             .with_validator(Some(self.validator_bag))
             .with_trigger(Some(self.trigger_bag))
+            .with_validator_bindings(self.validator_bindings())
             .with_params(params.map(Rc::new))
             .with_rand(self.exec_rand())
             .with_watch(self.watch_sink.clone())
             .with_clock(Some(self.now_millis()))
             .with_deadline(self.build_deadline(effective.deadline))
             .with_materialization_cap(effective.materialization_cap)
+    }
+
+    /// Every collection's validator bindings, for the writes triggers make. A
+    /// refcount bump on the snapshot `Arc`, once per query.
+    fn validator_bindings(&self) -> Option<Arc<dyn slate_executor::ValidatorBindings>> {
+        self.snapshot
+            .as_ref()
+            .map(|s| Arc::clone(s) as Arc<dyn slate_executor::ValidatorBindings>)
     }
 
     /// Build the executor [`Deadline`](slate_executor::Deadline) for an effective

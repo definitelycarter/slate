@@ -13,7 +13,22 @@
 //! but never registered) aborts up front, before any document is processed —
 //! fail-safe, mirroring the validator path. A trigger body that errors or panics
 //! likewise aborts the write (the panic is caught at this seam).
+//!
+//! ## Trigger writes
+//!
+//! A trigger's `put` and `merge` run the **target** collection's validators on
+//! the document as it will be stored (for a merge, the merged result), looked up
+//! per write through [`TargetValidators`]. A rejection, or a dangling validator
+//! binding on the target, stores nothing and returns
+//! [`TriggerError::Invalid`]; it is also recorded, so the user write fails even
+//! if the trigger ignores the error. `delete` stores nothing and is not
+//! validated, as for a user delete.
+//!
+//! A trigger's writes do **not** fire the target collection's triggers. Triggers
+//! are side effects of the user's write, not of each other's, so a trigger that
+//! writes into its own collection cannot recurse.
 
+use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -21,16 +36,58 @@ use bson::raw::{RawBsonRef, RawDocumentBuf};
 use bson::{RawBson, RawDocument};
 use slate_engine::{Catalog, EngineTransaction};
 use slate_trigger::{Trigger, TriggerBag, TriggerCtx, TriggerError, TriggerTxn};
+use slate_validator::ValidatorBag;
 
-use crate::{ExecError, ValueIter};
+use super::validate;
+use crate::{ExecEnv, ExecError, ValidatorBindings, ValueIter};
 
 /// A resolved trigger binding: the trigger's name (kept for error messages)
 /// paired with its live implementation, looked up from the bag once per query.
 pub(crate) type ResolvedTrigger = (String, Arc<dyn Trigger>);
 
+/// What a trigger's `put` and `merge` must pass: the validators of the
+/// collection written to, resolved per write against the live bag.
+#[derive(Clone, Default)]
+pub(crate) struct TargetValidators<'a> {
+    bag: Option<&'a ValidatorBag>,
+    bindings: Option<Arc<dyn ValidatorBindings>>,
+}
+
+impl<'a> TargetValidators<'a> {
+    /// Take the validator bag and every collection's bindings from `env`.
+    pub(crate) fn from_env(env: &ExecEnv<'a>) -> Self {
+        Self {
+            bag: env.validator,
+            // A refcount bump, once per write statement: the trigger stream
+            // outlives the executor's env, so it holds its own handle.
+            bindings: env.validator_bindings.clone(),
+        }
+    }
+
+    /// Resolve the validators of `collection` in `cf` against the live bag.
+    /// A dangling binding is an error, as for a user write.
+    fn resolve(
+        &self,
+        cf: &str,
+        collection: &str,
+    ) -> Result<Vec<validate::ResolvedValidator<&str>>, ExecError> {
+        let Some(bindings) = &self.bindings else {
+            return Ok(Vec::new());
+        };
+        validate::resolve(
+            self.bag,
+            bindings
+                .validators_for(cf, collection)
+                .iter()
+                .map(|(name, func)| (name.as_str(), func.as_str())),
+        )
+    }
+}
+
 pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     txn: &'a T,
     bag: Option<&'a TriggerBag>,
+    targets: TargetValidators<'a>,
     cf: String,
     action: String,
     triggers: Vec<(String, String)>,
@@ -44,7 +101,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     Ok(Box::new(source.map(move |result| {
         let opt = result?;
         if let Some(RawBson::Document(ref d)) = opt {
-            fire(txn, &cf, &resolved, &action, d)?;
+            fire(txn, &targets, &cf, &resolved, &action, d)?;
         }
         Ok(opt)
     })))
@@ -76,19 +133,32 @@ pub(crate) fn resolve(
 }
 
 /// Fire each resolved trigger for `action` on `doc`, under `catch_unwind`. A
-/// returned error or a panic aborts the write. Exposed so the write nodes reuse
-/// it for the triggers they fire themselves.
+/// returned error or a panic aborts the write, and so does a write the trigger
+/// made that the target's validators refused, even if the trigger ignored it.
+/// Exposed so the write nodes reuse it for the triggers they fire themselves.
 pub(crate) fn fire<T: EngineTransaction + Catalog>(
     txn: &T,
+    targets: &TargetValidators<'_>,
     cf: &str,
     triggers: &[ResolvedTrigger],
     action: &str,
     doc: &RawDocument,
 ) -> Result<(), ExecError> {
-    let scoped = CfScopedTxn { txn, cf };
+    let scoped = CfScopedTxn {
+        txn,
+        cf,
+        targets,
+        refused: RefCell::new(None),
+    };
     let ctx = TriggerCtx::new(action, doc, &scoped);
     for (name, trigger) in triggers {
-        match catch_unwind(AssertUnwindSafe(|| trigger.fire(&ctx))) {
+        let outcome = catch_unwind(AssertUnwindSafe(|| trigger.fire(&ctx)));
+        // A refused write wins over whatever the body returned: it is the cause
+        // of a propagated error, and it must not be lost if the body swallowed it.
+        if let Some(refusal) = scoped.refused.borrow_mut().take() {
+            return Err(ExecError::Validation(format!("trigger '{name}' {refusal}")));
+        }
+        match outcome {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 return Err(ExecError::Trigger(format!(
@@ -108,9 +178,54 @@ pub(crate) fn fire<T: EngineTransaction + Catalog>(
 /// collection's column family); the trait exposes only a *collection* argument,
 /// so a trigger structurally cannot reach across column families. A failing
 /// capability operation surfaces as [`TriggerError::Txn`], which aborts the write.
+///
+/// `put` and `merge` validate against the target collection first; the first
+/// refusal is kept in `refused` for [`fire`] to report.
 struct CfScopedTxn<'a, T> {
     txn: &'a T,
     cf: &'a str,
+    targets: &'a TargetValidators<'a>,
+    refused: RefCell<Option<String>>,
+}
+
+impl<'a, T> CfScopedTxn<'a, T> {
+    /// Resolve `collection`'s validators before anything is read or written, so
+    /// a dangling binding refuses even a write that turns out to change nothing.
+    fn validators(
+        &self,
+        collection: &str,
+    ) -> Result<Vec<validate::ResolvedValidator<&'a str>>, TriggerError> {
+        self.targets
+            .resolve(self.cf, collection)
+            .map_err(|err| self.refuse(collection, err))
+    }
+
+    /// Check `doc`, about to be stored in `collection`, against `validators`.
+    fn check(
+        &self,
+        collection: &str,
+        validators: &[validate::ResolvedValidator<&str>],
+        doc: &RawDocument,
+    ) -> Result<(), TriggerError> {
+        validate::check(validators, doc).map_err(|err| self.refuse(collection, err))
+    }
+
+    /// Record a refusal for [`fire`] (the first one only) and return it to the
+    /// trigger as [`TriggerError::Invalid`].
+    fn refuse(&self, collection: &str, err: ExecError) -> TriggerError {
+        // The reason alone: `fire` wraps the refusal in a validation error again.
+        let reason = match err {
+            ExecError::Validation(reason) => reason,
+            other => other.to_string(),
+        };
+        let mut refused = self.refused.borrow_mut();
+        if refused.is_none() {
+            *refused = Some(format!(
+                "wrote a document to '{collection}' that was refused: {reason}"
+            ));
+        }
+        TriggerError::Invalid(format!("'{collection}' refused the document: {reason}"))
+    }
 }
 
 impl<T: EngineTransaction + Catalog> TriggerTxn for CfScopedTxn<'_, T> {
@@ -125,11 +240,14 @@ impl<T: EngineTransaction + Catalog> TriggerTxn for CfScopedTxn<'_, T> {
 
     fn put(&self, collection: &str, doc: &RawDocument) -> Result<(), TriggerError> {
         let handle = self.txn.collection(self.cf, collection).map_err(txn_err)?;
+        let validators = self.validators(collection)?;
+        self.check(collection, &validators, doc)?;
         self.txn.put(&handle, doc).map_err(txn_err)
     }
 
     fn merge(&self, collection: &str, doc: &RawDocument) -> Result<(), TriggerError> {
         let handle = self.txn.collection(self.cf, collection).map_err(txn_err)?;
+        let validators = self.validators(collection)?;
         let pk_path = handle.pk_path();
         // Locate the existing row by `doc`'s own pk value. Note the row is read
         // twice on the existing-row leg: once here to feed `raw_merge`, then
@@ -142,12 +260,19 @@ impl<T: EngineTransaction + Catalog> TriggerTxn for CfScopedTxn<'_, T> {
         match self.txn.get(&handle, &id).map_err(txn_err)? {
             // Existing row → overlay `doc`'s fields onto it (pk preserved).
             // `raw_merge` returns `None` when nothing changed — a no-op write.
+            // Only the merged result is validated, as for a user merge.
             Some(old) => match slate_rawbson::raw_merge(&old, doc, pk_path).map_err(txn_err)? {
-                Some(merged) => self.txn.put(&handle, &merged).map_err(txn_err),
+                Some(merged) => {
+                    self.check(collection, &validators, &merged)?;
+                    self.txn.put(&handle, &merged).map_err(txn_err)
+                }
                 None => Ok(()),
             },
             // No row → insert `doc` as-is (the upsert leg).
-            None => self.txn.put(&handle, doc).map_err(txn_err),
+            None => {
+                self.check(collection, &validators, doc)?;
+                self.txn.put(&handle, doc).map_err(txn_err)
+            }
         }
     }
 

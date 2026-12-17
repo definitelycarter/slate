@@ -111,6 +111,10 @@ impl<'a> TriggerCtx<'a> {
     }
 
     /// Write `doc` into `collection` (within this trigger's column family).
+    ///
+    /// The target collection's validators check `doc` first; a refusal stores
+    /// nothing and returns [`TriggerError::Invalid`]. The write does not fire
+    /// the target collection's triggers.
     pub fn put(&self, collection: &str, doc: &RawDocument) -> Result<(), TriggerError> {
         self.txn.put(collection, doc)
     }
@@ -118,7 +122,8 @@ impl<'a> TriggerCtx<'a> {
     /// Field-merge `doc` into the row with the same pk in `collection` (within
     /// this trigger's column family): overlay each field onto the existing
     /// document, leaving untouched fields intact and the pk unchanged; insert
-    /// `doc` as-is if no row exists.
+    /// `doc` as-is if no row exists. Validated like [`put`](Self::put), on the
+    /// merged result.
     pub fn merge(&self, collection: &str, doc: &RawDocument) -> Result<(), TriggerError> {
         self.txn.merge(collection, doc)
     }
@@ -171,6 +176,12 @@ pub enum TriggerError {
     /// A `get`/`put`/`delete` through the confined transaction failed.
     #[error("trigger transaction error: {0}")]
     Txn(String),
+    /// A `put` or `merge` was refused by the target collection's validators:
+    /// one rejected the document, or a validator binding is dangling. The
+    /// document is not stored, and the write that fired the trigger fails even
+    /// if the trigger ignores this error.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// The live, in-process **bag** of native triggers — a flat, database-scoped map

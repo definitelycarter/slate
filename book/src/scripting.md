@@ -22,7 +22,21 @@ Some consequences:
 - A document that is already invalid, such as one stored before the validator was bound, can be repaired: only the new state counts. A change that leaves it invalid is rejected, even if it touches other fields.
 - A write that stores nothing is not validated: a delete, or an update or merge that changes nothing.
 - Binding a validator does not check documents already in the collection.
-- **Writes made by triggers are not validated yet.** `ctx.put` and `ctx.merge` store the document without running the target collection's validators.
+- Writes made by triggers are validated too: see below.
+
+### Writes made by triggers
+
+`ctx.put` and `ctx.merge` run the **target** collection's validators before storing anything, whether the target is another collection or the trigger's own. They check the document as it will be stored: for a merge into an existing row, the merged result. A merge that changes nothing is not validated, and `ctx.delete` never is, as for user writes.
+
+If a validator rejects the document, or the target has a dangling validator binding, the document is not stored, the call returns `TriggerError::Invalid`, and the **user write that fired the trigger fails** with a validation error naming the trigger, the target collection and the reason:
+
+```text
+invalid document: trigger 'audit' wrote a document to 'audit_log' that was refused: valid_age: age must not be negative
+```
+
+The user write fails even if the trigger ignores the error, so a trigger cannot store around a validator or hide a rejection. Roll the transaction back afterwards, as for any failed write (see below).
+
+**Trigger writes do not fire triggers.** A `ctx.put` into a collection with triggers of its own does not fire them: triggers are side effects of the user's write, not of each other's. This keeps the order of side effects simple, and a trigger that writes into its own collection cannot recurse, so there is no depth limit to hit. A trigger that needs another collection's side effect must do that work itself.
 
 ### A failed statement is not undone
 
