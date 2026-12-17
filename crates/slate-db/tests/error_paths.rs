@@ -687,6 +687,118 @@ fn check_update_many_stops<S: Store + Send + Sync + 'static>(make: fn() -> (S, O
     }
 }
 
+/// The same through the streaming terminals: the stream ends at the error,
+/// and calling `next` again writes nothing more.
+fn check_update_many_stream_stops<S: Store + Send + Sync + 'static>(
+    make: fn() -> (S, Option<TempDir>),
+) {
+    let (store, _dir) = make();
+    let db = DatabaseBuilder::new().open(store).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("u").execute(&txn).unwrap();
+    db.collection("u")
+        .insert_many(vec![
+            doc! { "_id": 1, "v": 1 },
+            doc! { "_id": 2, "v": "x" },
+            doc! { "_id": 3, "v": 3 },
+        ])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+
+    let values = |txn: &DatabaseTransaction<'_, S>| -> Vec<Option<Bson>> {
+        let mut seen: Vec<Document> = db
+            .collection("u")
+            .find(doc! {})
+            .iter::<Document>(txn)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        seen.sort_by_key(|d| format!("{:?}", d.get("_id")));
+        seen.iter().map(|d| d.get("v").cloned()).collect()
+    };
+    let want = vec![
+        Some(Bson::Int32(2)),
+        Some(Bson::String("x".into())),
+        Some(Bson::Int32(3)),
+    ];
+    let is_mismatch = |r: &Result<(), DbError>| matches!(r, Err(DbError::TypeMismatch { .. }));
+
+    for update in on_both_paths(&doc! { "$inc": { "v": 1 } }) {
+        // Typed: collect everything, then poll past the end.
+        let txn = db.begin(false).unwrap();
+        let mut iter = db
+            .collection("u")
+            .find(doc! {})
+            .update(update.clone())
+            .iter::<Document>(&txn)
+            .unwrap();
+        let got: Vec<Result<(), DbError>> = iter.by_ref().map(|r| r.map(|_| ())).collect();
+        assert_eq!(got.len(), 2, "{update:?}: {got:?}");
+        assert!(
+            got[0].is_ok() && is_mismatch(&got[1]),
+            "{update:?}: {got:?}"
+        );
+        assert!(iter.next().is_none(), "{update:?}: the stream went on");
+        drop(iter);
+        assert_eq!(values(&txn), want, "{update:?}");
+        txn.rollback().unwrap();
+
+        // Raw.
+        let txn = db.begin(false).unwrap();
+        let got: Vec<Result<(), DbError>> = db
+            .collection("u")
+            .find(doc! {})
+            .update(update.clone())
+            .iter_raw(&txn)
+            .unwrap()
+            .map(|r| r.map(|_| ()))
+            .collect();
+        assert_eq!(got.len(), 2, "{update:?}: {got:?}");
+        assert!(
+            got[0].is_ok() && is_mismatch(&got[1]),
+            "{update:?}: {got:?}"
+        );
+        assert_eq!(values(&txn), want, "{update:?}");
+        txn.rollback().unwrap();
+    }
+
+    // Any write stream: an insert that hits a duplicate key inserts nothing
+    // after it.
+    let txn = db.begin(false).unwrap();
+    let got: Vec<bool> = db
+        .collection("u")
+        .insert_many(vec![
+            doc! { "_id": 10, "v": 0 },
+            doc! { "_id": 1, "v": 0 },
+            doc! { "_id": 11, "v": 0 },
+        ])
+        .iter_raw(&txn)
+        .unwrap()
+        .map(|r| r.is_ok())
+        .collect();
+    assert_eq!(got, vec![true, false]);
+    let ids: Vec<Bson> = db
+        .collection("u")
+        .find(doc! {})
+        .iter::<Document>(&txn)
+        .unwrap()
+        .map(|r| r.unwrap().get("_id").cloned().unwrap())
+        .collect();
+    assert!(!ids.contains(&Bson::Int32(11)), "{ids:?}");
+    txn.rollback().unwrap();
+}
+
+#[test]
+fn update_many_stream_stops_at_the_failing_document_memory() {
+    check_update_many_stream_stops(memory);
+}
+
+#[test]
+fn update_many_stream_stops_at_the_failing_document_redb() {
+    check_update_many_stream_stops(redb);
+}
+
 #[test]
 fn update_many_stops_at_the_failing_document_memory() {
     check_update_many_stops(memory);
