@@ -1,7 +1,8 @@
 //! Native validators.
 //!
 //! A validator is a write-path gate: before a document is written it inspects
-//! the candidate and either accepts it or rejects it with a reason. It is
+//! the candidate — the final document, exactly as it will be stored — and either
+//! accepts it or rejects it with a reason. It is
 //! fundamentally a `Fn(&ValidatorCtx) -> Result<Verdict, ValidatorError>` — the
 //! native counterpart of the Lua validators it replaces, minus the VM. A Lua
 //! (or other runtime) validator arrives later as just another [`Validator`]
@@ -32,8 +33,9 @@
 //!
 //! A native validator is user code in-process. The write-path seam in
 //! `slate-executor` wraps [`Validator::check`] in `catch_unwind`; a panic
-//! **aborts the transaction** (fail-safe), as does a [`Verdict::Reject`] or a
-//! returned [`ValidatorError`]. The boundary lives at the firing site, not in
+//! **fails the statement** (fail-safe), as does a [`Verdict::Reject`] or a
+//! returned [`ValidatorError`]. Documents the statement already wrote stay in the
+//! transaction until the caller rolls it back. The boundary lives at the firing site, not in
 //! this crate, so the trait stays a plain function.
 
 use std::collections::HashMap;

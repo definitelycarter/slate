@@ -1,10 +1,11 @@
 //! The `Upsert` write node — insert-or-update, with runtime-conditional triggers.
 //!
 //! For each source document: ensure a primary key, look up the existing doc. If
-//! present, fire `updating`, write (`Replace` overwrite or `Merge` field-merge),
-//! fire `updated`. If absent, fire `inserting`, `put_nx`, fire `inserted`. The
-//! trigger *action* depends on the per-document runtime branch, so the hooks
-//! stay inside this node rather than a static `Trigger` wrapper.
+//! present, build the result (`Replace` overwrite or `Merge` field-merge),
+//! validate it, fire `updating`, write, fire `updated`. If absent, validate the
+//! new doc, fire `inserting`, `put_nx`, fire `inserted`. The trigger *action*
+//! depends on the per-document runtime branch, so the after-triggers stay inside
+//! this node too, rather than a static `Trigger` wrapper.
 
 use std::rc::Rc;
 
@@ -14,26 +15,19 @@ use slate_engine::{Catalog, CollectionHandle, EngineTransaction};
 use slate_eval::EvalError;
 use slate_planner::UpsertMode;
 use slate_rawbson::raw_merge;
-use slate_trigger::TriggerBag;
 
-use super::trigger::{fire, resolve};
+use super::hooks::WriteGate;
 use crate::watch::WatchSink;
 use crate::{ExecError, ValueIter};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     txn: &'a T,
-    bag: Option<&'a TriggerBag>,
-    triggers: Vec<(String, String)>,
     handle: CollectionHandle<T::Cf>,
+    gate: WriteGate,
     mode: UpsertMode,
     source: ValueIter<'a>,
     watch: Option<Rc<WatchSink>>,
 ) -> Result<ValueIter<'a>, ExecError> {
-    let cf = handle.cf_name().to_string();
-    // Resolve the bindings once, up front — a dangling trigger aborts the whole
-    // upsert before any document is touched (fail-safe).
-    let resolved = resolve(bag, triggers)?;
     let pk_key = CString::try_from(handle.pk_path()).map_err(|e| EvalError {
         message: format!("invalid pk path: {e}"),
     })?;
@@ -63,15 +57,19 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
 
         match txn.get(&handle, &raw_id)? {
             Some(old) => {
-                fire(txn, &cf, &resolved, "updating", &old)?;
                 let written = match build_doc(pk, &pk_key, mode, &new_doc, &old)? {
                     Some(doc) => doc,
-                    // Merge no-op: nothing written, so nothing for a watch to
-                    // observe — return the existing doc unchanged.
-                    None => return Ok(Some(RawBson::Document(old.clone()))),
+                    // Merge no-op: nothing written, so nothing to validate and
+                    // nothing for a watch to observe — return the existing doc
+                    // unchanged.
+                    None => {
+                        gate.fire(txn, "updating", &old)?;
+                        return Ok(Some(RawBson::Document(old)));
+                    }
                 };
+                gate.before_write(txn, "updating", &old, &written)?;
                 txn.put(&handle, &written)?;
-                fire(txn, &cf, &resolved, "updated", &written)?;
+                gate.fire(txn, "updated", &written)?;
                 // Existing doc overwritten: both old and new states in hand.
                 if let Some(sink) = &watch {
                     sink.capture(
@@ -85,9 +83,9 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
                 Ok(Some(RawBson::Document(written)))
             }
             None => {
-                fire(txn, &cf, &resolved, "inserting", &new_doc)?;
+                gate.before_write(txn, "inserting", &new_doc, &new_doc)?;
                 txn.put_nx(&handle, &new_doc)?;
-                fire(txn, &cf, &resolved, "inserted", &new_doc)?;
+                gate.fire(txn, "inserted", &new_doc)?;
                 // Absent before: a fresh insert (only the new state).
                 if let Some(sink) = &watch {
                     sink.capture(

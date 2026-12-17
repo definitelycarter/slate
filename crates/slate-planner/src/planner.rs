@@ -2,8 +2,8 @@
 //!
 //! [`plan`] is the single fallible entry point both query surfaces go through.
 //! It owns *all* plan shaping — validating a read, lowering it (sargability,
-//! index choice), and, for writes, wrapping the matched-document source with the
-//! collection's validators and before/after triggers. The caller supplies only
+//! index choice), and, for writes, attaching the collection's validators and
+//! before/after triggers. The caller supplies only
 //! the catalog state ([`PlanContext`]: the target collection, its index
 //! metadata, and its resolved hooks); it builds no `Node`/`Plan` trees itself.
 
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use slate_ast::{Assignment, Expression, OrderByItem, SortDirection, Statement};
 
 use crate::lower::lower_query;
-use crate::plan::{CollectionRef, Node, Plan, RowBinding};
+use crate::plan::{CollectionRef, Node, Plan, RowBinding, WriteHooks};
 use crate::sargable::CollectionMeta;
 use crate::validate::{PlanError, validate_bindings, validate_grouping, validate_udfs};
 
@@ -49,8 +49,8 @@ pub struct PlanContext {
 /// Lower a statement into an executable [`Plan`] against `ctx`.
 ///
 /// Reads are validated then lowered; writes lower their matched-document source,
-/// wrap it with validators + before-triggers, build the mutation plan, and wrap
-/// that with after-triggers — the order the engine requires.
+/// build the mutation plan with its validators and before-triggers ([`WriteHooks`])
+/// and wrap that with after-triggers.
 pub fn plan(stmt: Statement, ctx: &PlanContext) -> Result<Plan, PlanError> {
     match stmt {
         Statement::Query(query) => {
@@ -68,21 +68,21 @@ pub fn plan(stmt: Statement, ctx: &PlanContext) -> Result<Plan, PlanError> {
         }
 
         Statement::Insert { docs } => {
-            let source = wrap_before(ctx, "inserting", Node::Values(docs));
             let plan = Plan::Insert {
                 collection: ctx.container.clone(),
-                source,
+                hooks: write_hooks(ctx),
+                source: Node::Values(docs),
             };
             Ok(wrap_after(ctx, "inserted", plan))
         }
 
         Statement::Upsert { docs, mode } => {
             // Upsert decides insert-vs-update per document at runtime, so it fires
-            // the inserting/updating hooks internally rather than via wrappers.
+            // its after-triggers internally too, rather than via a wrapper.
             Ok(Plan::Upsert {
                 collection: ctx.container.clone(),
                 mode,
-                triggers: ctx.triggers.clone(),
+                hooks: write_hooks(ctx),
                 source: Node::Values(docs),
             })
         }
@@ -92,21 +92,21 @@ pub fn plan(stmt: Statement, ctx: &PlanContext) -> Result<Plan, PlanError> {
             // (This is the check that used to live in `parse_mutation`; it needs
             // the catalog's pk path, which only exists here at plan time.)
             reject_pk_mutation(&assignments, &ctx.meta.pk_path)?;
-            let source = wrap_before(ctx, "updating", write_source(query, ctx));
             let plan = Plan::Update {
                 collection: ctx.container.clone(),
                 assignments,
-                source,
+                hooks: write_hooks(ctx),
+                source: write_source(query, ctx),
             };
             Ok(wrap_after(ctx, "updated", plan))
         }
 
         Statement::Replace { query, replacement } => {
-            let source = wrap_before(ctx, "updating", write_source(query, ctx));
             let plan = Plan::Replace {
                 collection: ctx.container.clone(),
                 replacement,
-                source,
+                hooks: write_hooks(ctx),
+                source: write_source(query, ctx),
             };
             Ok(wrap_after(ctx, "updated", plan))
         }
@@ -153,22 +153,17 @@ fn reject_pk_mutation(assignments: &[Assignment], pk_path: &str) -> Result<(), P
     Ok(())
 }
 
-/// Wrap a write source with the collection's validators then before-triggers
-/// (`Trigger(before) → Validate → source`).
-fn wrap_before(ctx: &PlanContext, action: &str, source: Node) -> Node {
-    let node = if ctx.validators.is_empty() {
-        source
-    } else {
-        Node::Validate {
-            validators: ctx.validators.clone(),
-            source: Box::new(source),
-        }
-    };
-    wrap_before_triggers(ctx, action, node)
+/// The validators and before-triggers a write runs on each document it builds.
+/// Cloned because the plan owns its bindings and outlives the context.
+fn write_hooks(ctx: &PlanContext) -> WriteHooks {
+    WriteHooks {
+        validators: ctx.validators.clone(),
+        triggers: ctx.triggers.clone(),
+    }
 }
 
-/// Wrap a write source with the collection's before-triggers only (no
-/// validators) — used by delete, which performs no write.
+/// Wrap a delete's source with the collection's before-triggers. Delete stores no
+/// document, so it has nothing to validate and needs no [`WriteHooks`].
 fn wrap_before_triggers(ctx: &PlanContext, action: &str, source: Node) -> Node {
     if ctx.triggers.is_empty() {
         source
@@ -331,11 +326,46 @@ mod tests {
 
     #[test]
     fn insert_with_no_hooks_is_bare() {
-        // No validators/triggers configured → no wrapper nodes.
+        // No validators/triggers configured → no hooks and no wrapper.
         let docs = vec![RawBson::Int32(1)];
         match plan(Statement::Insert { docs }, &ctx()).unwrap() {
-            Plan::Insert { source, .. } => assert!(matches!(source, Node::Values(_))),
+            Plan::Insert { hooks, source, .. } => {
+                assert_eq!(hooks, WriteHooks::default());
+                assert!(matches!(source, Node::Values(_)));
+            }
             other => panic!("expected bare Insert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_storing_write_carries_the_validators() {
+        let mut c = ctx();
+        c.validators = vec![("v".into(), "check".into())];
+        let select = || slate_sql::parse("SELECT VALUE c FROM c").unwrap();
+        let writes = [
+            Statement::Insert { docs: Vec::new() },
+            Statement::Upsert {
+                docs: Vec::new(),
+                mode: UpsertMode::Merge,
+            },
+            Statement::Update {
+                query: select(),
+                assignments: Vec::new(),
+            },
+            Statement::Replace {
+                query: select(),
+                replacement: bson::RawDocumentBuf::new(),
+            },
+        ];
+        for stmt in writes {
+            let (Plan::Insert { hooks, .. }
+            | Plan::Upsert { hooks, .. }
+            | Plan::Update { hooks, .. }
+            | Plan::Replace { hooks, .. }) = plan(stmt, &c).unwrap()
+            else {
+                panic!("expected a bare write plan");
+            };
+            assert_eq!(hooks.validators, c.validators);
         }
     }
 

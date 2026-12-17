@@ -14,7 +14,7 @@ A document database built in Rust. Schema-flexible BSON documents with pluggable
 - **Vector search** — flat (exact, brute-force) k-nearest-neighbour over embedding fields: `ORDER BY VECTORDISTANCE(c.embedding, @q) LIMIT k` seeks a per-field vector index (cosine / dot-product / euclidean), with `WHERE` pre-filtering before the top-k; on-device RAG / semantic search (the app supplies embeddings, Slate stores and searches them). Optional **quantized storage** — `float16` (2× smaller) or `int8` (~4×) via `VectorIndexOptions::float16`/`::int8` — stays effectively exact by rescoring the shortlist against each document's full-precision vector
 - **Observability** — `EXPLAIN` plus `EXPLAIN ANALYZE` (the plan tree annotated with per-node `rows=`/`examined=` counts), a `stats()` size/cardinality surface, and feature-gated `tracing` spans (off by default, zero-cost when off)
 - **Native functions (UDFs)** — register Rust functions in a database-scoped bag (`with_udf` / `functions().register`) and bind them per-collection (`functions().create`), callable as `udf.name(...)` in SQL; the binding resolves at plan build (a dangling binding fails before execution, with per-collection isolation) and runs behind a panic boundary
-- **Native validators** — register Rust functions in a database-scoped bag and bind them per collection (`with_validator` / `validators().register` + `validators().create`) to gate writes: a validator returns `Verdict::accept`/`reject`, runs behind a panic boundary, and a dangling binding fails writes safely (the binding resolves once per query, then runs per row)
+- **Native validators** — register Rust functions in a database-scoped bag and bind them per collection (`with_validator` / `validators().register` + `validators().create`) to gate every insert, update, replace, upsert and merge: a validator sees the final document as it will be stored, returns `Verdict::Accept` or `Verdict::reject(reason)`, runs behind a panic boundary, and a dangling binding fails writes safely (the binding resolves once per statement, then runs per document)
 - **Native triggers** — register Rust functions in a database-scoped bag and bind them per collection (`with_trigger` / `triggers().register` + `triggers().create`) to run side effects on writes: a trigger sees the action and candidate document and can read/write other documents in the same column family, runs behind a panic boundary, and a dangling binding fails writes safely (the binding resolves once per query)
 - **Online backup** — `db.backup(path)` for hot snapshots (RocksDB checkpoint, redb snapshot copy)
 - **Logical export / import** — `db.export(path)` / `db.import(path)` write a portable BSON dump (manifest + per-collection document streams) that rebuilds indexes on load, for cross-backend migration (e.g. redb → RocksDB), seeding, and recovery
@@ -184,6 +184,12 @@ accounts.triggers()
     .execute(&txn)?;
 txn.commit()?;
 ```
+
+Validators check the final document of every insert, update, replace, upsert and
+merge, so an already invalid document can still be repaired. Writes made by
+triggers are not validated yet. A failed multi-document write keeps its earlier
+documents in the transaction, so roll back unless you want them. See
+[Triggers & Validators](book/src/scripting.md).
 
 ## Performance
 

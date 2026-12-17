@@ -1,7 +1,9 @@
 //! The `Trigger` node — fire native triggers on each document as a side effect.
 //!
-//! Used both before a mutation (a tap that passes documents through) and after
-//! (wrapping a mutation plan's output). Each trigger receives the firing action,
+//! Used before a delete (a tap that passes documents through) and after any
+//! mutation but upsert (wrapping the plan's output). The other before-triggers
+//! fire inside the write nodes, through [`WriteGate`](super::hooks::WriteGate),
+//! which reuses [`resolve`] and [`fire`]. Each trigger receives the firing action,
 //! the candidate document, and a [`TriggerCtx`] exposing `get`/`put`/`delete`/
 //! `merge` over the transaction — confined to the firing column family by [`CfScopedTxn`]
 //! (the trigger names a collection, never a cf). With no trigger bag or no
@@ -24,7 +26,7 @@ use crate::{ExecError, ValueIter};
 
 /// A resolved trigger binding: the trigger's name (kept for error messages)
 /// paired with its live implementation, looked up from the bag once per query.
-type ResolvedTrigger = (String, Arc<dyn Trigger>);
+pub(crate) type ResolvedTrigger = (String, Arc<dyn Trigger>);
 
 pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     txn: &'a T,
@@ -54,8 +56,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
 /// With no bag, nothing resolves (triggers are skipped), exactly as a database
 /// that never registers a trigger fires none.
 ///
-/// Exposed so the upsert node (which fires conditional per-document actions)
-/// shares the same resolve-once + fail-fast behavior.
+/// Exposed so the write nodes share the same resolve-once + fail-fast behavior.
 pub(crate) fn resolve(
     bag: Option<&TriggerBag>,
     triggers: Vec<(String, String)>,
@@ -75,8 +76,8 @@ pub(crate) fn resolve(
 }
 
 /// Fire each resolved trigger for `action` on `doc`, under `catch_unwind`. A
-/// returned error or a panic aborts the write. Exposed so the upsert node reuses
-/// it for its conditional per-document actions.
+/// returned error or a panic aborts the write. Exposed so the write nodes reuse
+/// it for the triggers they fire themselves.
 pub(crate) fn fire<T: EngineTransaction + Catalog>(
     txn: &T,
     cf: &str,

@@ -112,8 +112,7 @@ fn count_node(node: &Node) -> usize {
         | Node::Limit { source, .. }
         | Node::Distinct { source, .. }
         | Node::Aggregate { source, .. }
-        | Node::Trigger { source, .. }
-        | Node::Validate { source, .. } => count_node(source),
+        | Node::Trigger { source, .. } => count_node(source),
 
         Node::IndexMerge { lhs, rhs, .. } => count_node(lhs) + count_node(rhs),
 

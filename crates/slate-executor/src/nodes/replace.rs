@@ -8,15 +8,17 @@ use std::rc::Rc;
 
 use bson::RawBson;
 use bson::raw::{CString, RawDocumentBuf};
-use slate_engine::{CollectionHandle, EngineTransaction};
+use slate_engine::{Catalog, CollectionHandle, EngineTransaction};
 use slate_eval::EvalError;
 
+use super::hooks::WriteGate;
 use crate::watch::WatchSink;
 use crate::{ExecError, ValueIter};
 
-pub(crate) fn execute<'a, T: EngineTransaction>(
+pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     txn: &'a T,
     handle: CollectionHandle<T::Cf>,
+    gate: WriteGate,
     replacement: RawDocumentBuf,
     source: ValueIter<'a>,
     watch: Option<Rc<WatchSink>>,
@@ -53,6 +55,7 @@ pub(crate) fn execute<'a, T: EngineTransaction>(
             }
         }
 
+        gate.before_write(txn, "updating", &old, &buf)?;
         txn.put(&handle, &buf)?;
         // Replace has both states (old matched row, rebuilt new doc).
         if let Some(sink) = &watch {

@@ -17,7 +17,7 @@ use slate_ast::{BinOp, Expression, Literal, OrderByItem, SortDirection, Subquery
 
 use crate::plan::{
     AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, GroupKey, IndexScanRange,
-    LogicalOp, Node, Plan, ScanDirection, UpsertMode, VectorMetric,
+    LogicalOp, Node, Plan, ScanDirection, UpsertMode, VectorMetric, WriteHooks,
 };
 use crate::stats::PlanStats;
 
@@ -116,8 +116,16 @@ fn line(lines: &mut Vec<String>, depth: usize, text: String) {
 fn render_plan(plan: &Plan, depth: usize, lines: &mut Vec<String>, ctx: &mut RenderCtx) {
     match plan {
         Plan::Query(node) => render_node(node, depth, lines, ctx),
-        Plan::Insert { collection, source } => {
-            line(lines, depth, format!("Insert {}", coll(collection)));
+        Plan::Insert {
+            collection,
+            hooks,
+            source,
+        } => {
+            line(
+                lines,
+                depth,
+                format!("Insert {}{}", coll(collection), hook_list(hooks)),
+            );
             render_node(source, depth + 1, lines, ctx);
         }
         Plan::Delete { collection, source } => {
@@ -127,6 +135,7 @@ fn render_plan(plan: &Plan, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
         Plan::Update {
             collection,
             assignments,
+            hooks,
             source,
         } => {
             let sets = assignments
@@ -137,21 +146,28 @@ fn render_plan(plan: &Plan, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
             line(
                 lines,
                 depth,
-                format!("Update {} SET {sets}", coll(collection)),
+                format!("Update {} SET {sets}{}", coll(collection), hook_list(hooks)),
             );
             render_node(source, depth + 1, lines, ctx);
         }
         Plan::Replace {
-            collection, source, ..
+            collection,
+            hooks,
+            source,
+            ..
         } => {
-            line(lines, depth, format!("Replace {}", coll(collection)));
+            line(
+                lines,
+                depth,
+                format!("Replace {}{}", coll(collection), hook_list(hooks)),
+            );
             render_node(source, depth + 1, lines, ctx);
         }
         Plan::Upsert {
             collection,
             mode,
+            hooks,
             source,
-            ..
         } => {
             let mode = match mode {
                 UpsertMode::Replace => "replace",
@@ -160,7 +176,7 @@ fn render_plan(plan: &Plan, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
             line(
                 lines,
                 depth,
-                format!("Upsert {} ({mode})", coll(collection)),
+                format!("Upsert {} ({mode}){}", coll(collection), hook_list(hooks)),
             );
             render_node(source, depth + 1, lines, ctx);
         }
@@ -169,6 +185,22 @@ fn render_plan(plan: &Plan, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
             render_plan(plan, depth + 1, lines, ctx);
         }
     }
+}
+
+/// The hooks a write runs itself, as a suffix: ` validators=[a, b] triggers=[c]`.
+/// Empty when the collection has none.
+fn hook_list(hooks: &WriteHooks) -> String {
+    let mut out = String::new();
+    for (label, bindings) in [
+        ("validators", &hooks.validators),
+        ("triggers", &hooks.triggers),
+    ] {
+        if !bindings.is_empty() {
+            let names: Vec<&str> = bindings.iter().map(|(name, _)| name.as_str()).collect();
+            out.push_str(&format!(" {label}=[{}]", names.join(", ")));
+        }
+    }
+    out
 }
 
 /// Render a read [`Node`] and its children.
@@ -388,11 +420,6 @@ fn render_node(node: &Node, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
         Node::Trigger { action, source, .. } => {
             let suffix = ctx.annotate(index, child_examined());
             line(lines, depth, format!("Trigger {action}{suffix}"));
-            render_node(source, depth + 1, lines, ctx);
-        }
-        Node::Validate { source, .. } => {
-            let suffix = ctx.annotate(index, child_examined());
-            line(lines, depth, format!("Validate{suffix}"));
             render_node(source, depth + 1, lines, ctx);
         }
         Node::Subquery {
@@ -652,6 +679,26 @@ mod tests {
             cf: "default".to_string(),
             collection: "users".to_string(),
         }
+    }
+
+    #[test]
+    fn writes_list_their_hooks() {
+        let insert = |hooks| Plan::Insert {
+            collection: cref(),
+            hooks,
+            source: Node::Values(Vec::new()),
+        };
+        let hooks = WriteHooks {
+            validators: vec![("a".into(), "f".into()), ("b".into(), "g".into())],
+            triggers: vec![("audit".into(), "h".into())],
+        };
+        let bare = insert(WriteHooks::default()).explain();
+        let hooked = insert(hooks).explain();
+        let first = |text: &str| text.lines().next().unwrap_or_default().to_string();
+        assert_eq!(
+            first(&hooked),
+            format!("{} validators=[a, b] triggers=[audit]", first(&bare))
+        );
     }
 
     #[test]

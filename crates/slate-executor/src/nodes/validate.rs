@@ -1,12 +1,14 @@
-//! The `Validate` node — run native validators on each candidate document.
+//! Native validators: resolve a collection's bindings, then check a document.
 //!
 //! Each entry is a binding `(validator_name, native_function_name)`. The native
 //! names are resolved against the database-scoped [`ValidatorBag`] **once, up
 //! front** — not per row: the executor is single-threaded per query and the bag
 //! is read live, so one lookup per validator per query suffices (this mirrors how
 //! UDFs bake their resolved handle once at compile). A [`Verdict::Reject`] aborts
-//! the write with an error; otherwise the document passes through. With no bag
-//! attached, validation is skipped.
+//! the write with an error. With no bag attached, validation is skipped.
+//!
+//! The write nodes call this through [`WriteGate`](super::hooks::WriteGate), with
+//! the final document, because only they know it.
 //!
 //! The body is user code, so it runs behind a `catch_unwind`: a panic aborts the
 //! write (fail-safe), as does a validator returning a
@@ -17,23 +19,23 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use bson::RawBson;
 use slate_validator::{Validator, ValidatorBag, ValidatorCtx, Verdict};
 
-use crate::{ExecError, ValueIter};
+use crate::ExecError;
 
-pub(crate) fn execute<'a>(
-    bag: Option<&'a ValidatorBag>,
+/// A resolved validator binding: its name (kept for error messages) paired with
+/// its live implementation.
+pub(crate) type ResolvedValidator = (String, Arc<dyn Validator>);
+
+/// Resolve every binding against the live bag, once per statement.
+pub(crate) fn resolve(
+    bag: Option<&ValidatorBag>,
     validators: Vec<(String, String)>,
-    source: ValueIter<'a>,
-) -> Result<ValueIter<'a>, ExecError> {
+) -> Result<Vec<ResolvedValidator>, ExecError> {
     let Some(bag) = bag else {
-        return Ok(source);
+        return Ok(Vec::new());
     };
-
-    // Resolve every binding against the bag once. A dangling binding (bound but
-    // never registered) aborts here, before any document is processed.
-    let resolved = validators
+    validators
         .into_iter()
         .map(|(name, func)| match bag.get(&func) {
             Some(validator) => Ok((name, validator)),
@@ -41,23 +43,12 @@ pub(crate) fn execute<'a>(
                 "validator '{name}' is bound to native function '{func}', which is not registered"
             ))),
         })
-        .collect::<Result<Vec<(String, Arc<dyn Validator>)>, ExecError>>()?;
-
-    if resolved.is_empty() {
-        return Ok(source);
-    }
-
-    Ok(Box::new(source.map(move |result| {
-        let opt = result?;
-        if let Some(RawBson::Document(ref d)) = opt {
-            run_validators(&resolved, d)?;
-        }
-        Ok(opt)
-    })))
+        .collect()
 }
 
-fn run_validators(
-    validators: &[(String, Arc<dyn Validator>)],
+/// Run each validator on `doc`, stopping at the first that does not accept it.
+pub(crate) fn check(
+    validators: &[ResolvedValidator],
     doc: &bson::RawDocument,
 ) -> Result<(), ExecError> {
     let ctx = ValidatorCtx::new(doc);
