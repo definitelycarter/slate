@@ -1436,23 +1436,28 @@ mod tests {
             Compiled::Call { .. }
         ));
 
-        // The Mongo `$regex` translation emits the pattern as a BSON string.
-        let mongo = Expression::Function {
-            name: "REGEXMATCH".into(),
-            args: vec![
-                parse_expr("c.name"),
-                Expression::Value(bson::Bson::String("(?i)^ADA".into())),
-            ],
-        };
-        let prog = compile(&mongo, Some("c"), UdfCtx::default());
-        assert!(matches!(prog, Compiled::RegexMatch { regex: Ok(_), .. }));
+        // The Mongo `$regex` translation (`translate_regex` in slate-query)
+        // emits the pattern as a source literal, `Literal::Str`; a constant
+        // built as a raw BSON string (`Expression::Value`) is lowered the same
+        // way.
         let raw_doc = RawDocumentBuf::try_from(&bson::doc! { "name": "ada" }).unwrap();
         let rbinds = [("c", RawBsonRef::Document(&raw_doc))];
-        let got = eval_compiled(&prog, &RowEnv::new(&rbinds, None))
-            .unwrap()
-            .into_value()
-            .unwrap();
-        assert_eq!(got, Value::Defined(bson::Bson::Boolean(true)));
+        for pattern in [
+            Expression::Literal(Literal::Str("(?i)^ADA".into())),
+            Expression::Value(bson::Bson::String("(?i)^ADA".into())),
+        ] {
+            let call = Expression::Function {
+                name: "REGEXMATCH".into(),
+                args: vec![parse_expr("c.name"), pattern],
+            };
+            let prog = compile(&call, Some("c"), UdfCtx::default());
+            assert!(matches!(prog, Compiled::RegexMatch { regex: Ok(_), .. }));
+            let got = eval_compiled(&prog, &RowEnv::new(&rbinds, None))
+                .unwrap()
+                .into_value()
+                .unwrap();
+            assert_eq!(got, Value::Defined(bson::Bson::Boolean(true)));
+        }
 
         // Wrong arity is still an error on the compiled path.
         let prog = compiled("REGEXMATCH(c.name)");

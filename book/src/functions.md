@@ -541,7 +541,7 @@ SELECT VALUE LTRIM("AdventureWorks", "Adventure")
 ### `REGEXMATCH(str, pattern[, modifiers])`
 Reports whether a string matches a regular expression.
 - **Returns:** Boolean; undefined for an unknown modifier or invalid pattern. The optional modifiers string accepts `i`, `m`, `s`, and `x`.
-- **Compiled once per query** when the pattern and modifiers are string literals (including a translated Mongo `$regex`); a pattern or modifiers computed per row are compiled on each call.
+- **Compiled once per query** in `WHERE` filters and projections (and other expressions the executor compiles ahead of time) when the pattern and modifiers are string literals, including a translated Mongo `$regex`. Elsewhere — `ORDER BY` keys, `GROUP BY` keys and aggregate arguments, `JOIN … IN` unwinding — and for a pattern or modifiers that come from a parameter (`@p`) or the row, the regex is compiled on each call.
 - **Index-accelerated** when the pattern has a `^`-anchored literal prefix and is case-sensitive: the prefix becomes a `[pre, pre⁺)` range `IndexScan` with the full pattern rechecked. This is how `LIKE 'pre%'` is accelerated — it desugars to `REGEXMATCH(x, "^pre.*$")`. A non-anchored or case-insensitive (`i`) pattern stays a full scan. See [Plan Scenarios](./plan-scenarios.md).
 - **Example:** `REGEXMATCH("abcd", "ABC", "i")` → `true`
 
