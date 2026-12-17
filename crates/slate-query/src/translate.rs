@@ -365,8 +365,9 @@ fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>>
         ));
     }
     let full = match options {
-        Some(opts) => format!("(?{opts}){pat}"),
-        None => pat,
+        // Drivers often send `$options: ""`; `(?)` is not a valid flag group.
+        Some(opts) if !opts.is_empty() => format!("(?{opts}){pat}"),
+        _ => pat,
     };
     // `REGEXMATCH` yields undefined (no match) for a pattern it can't compile,
     // which would make a bad pattern silently match nothing.
