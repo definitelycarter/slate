@@ -362,6 +362,10 @@ Targeted hardening tests, on the memory and redb stores:
   a non-array, a dotted path through a scalar or an array) returns
   `DbError::TypeMismatch` and leaves the document alone; it used to delete or
   overwrite the field.
+- **NaN ordering** — *covered* (`slate-db/tests/nan_ordering.rs`). `ORDER BY`,
+  `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
+  below every other number in any insertion order, with and without an index;
+  `WHERE` with a `NaN` operand is pinned as unchanged.
 - **`ClientPool`** — dropped: slate has no connection pool to test.
 
 Known bugs these found, each pinned by an `#[ignore]`d test until a design

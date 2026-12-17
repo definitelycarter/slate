@@ -142,6 +142,14 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable, so a `WHERE` over them matches nothing. One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
+#### NaN
+
+Sorting and filtering treat `NaN` differently, on purpose:
+
+- **Ordering follows MongoDB.** In `ORDER BY` / `.sort(...)`, `GROUP BY` and `MIN`/`MAX`, `NaN` equals `NaN` and sorts below every other number, `-Infinity` included (and above `null`). Ascending, `[5, NaN, 1, -Infinity, null]` sorts as `null, NaN, -Infinity, 1, 5`. All `NaN`s form one `GROUP BY` group; over numbers, `MIN` is `NaN` when one is present and `MAX` ignores `NaN` unless every value is `NaN`.
+- **Comparisons in `WHERE` don't match `NaN`.** `NaN` is incomparable there, as in IEEE 754: `c.v = NaN`, `c.v < NaN` and even `c.v = c.v` are false for a `NaN` value, and `c.v != NaN` is true. The same goes for `find` (`{v: NaN}` and `{v: {$in: [NaN]}}` match nothing), which differs from MongoDB, where `{v: NaN}` matches `NaN`.
+- **A `NaN` bound on an indexed field is an error.** `NaN` is never an index key, so with an index on `v` the query fails with an error for `{v: {$lt: NaN}}` (any range operator) and SQL `c.v = NaN`, `c.v < NaN` or `c.v IN (NaN)` instead of returning no rows. `find`'s `{v: NaN}` and `{v: {$in: [NaN]}}` still return no rows.
+
 ### Iterating results
 
 A terminal turns a `find` or `query` builder into a std [`Iterator`], so
