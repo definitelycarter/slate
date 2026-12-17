@@ -26,6 +26,7 @@ use crate::eval::{
     Num, Scalar, and3, arith, as_number, cmp_pred, compare_scalar, decimal_to_f64, or3,
     scalar_of_bson,
 };
+use crate::functions::InvalidRegex;
 use crate::value::Value;
 use slate_ast::{BinOp, Expression, Literal, UnaryOp};
 use slate_rawbson::RawField;
@@ -728,6 +729,16 @@ pub enum Compiled {
         base: Box<Compiled>,
         value: Box<Compiled>,
     },
+    /// `REGEXMATCH(subject, "<pattern>" [, "<modifiers>"])` with a literal
+    /// pattern and modifiers: the regex is built **once** here instead of per
+    /// row (compiling a regex costs far more than matching one). `regex` is
+    /// `Err` when the pattern or modifiers are invalid, which makes every row
+    /// `Undefined`, as the per-row path does. Non-literal patterns stay a
+    /// generic [`Compiled::Call`].
+    RegexMatch {
+        subject: Box<Compiled>,
+        regex: std::result::Result<regex::Regex, InvalidRegex>,
+    },
     Call {
         name: String,
         args: Vec<Compiled>,
@@ -939,9 +950,48 @@ fn compile_function(
             needle: c(&args[1]),
         };
     }
+    if name.eq_ignore_ascii_case("REGEXMATCH")
+        && let Some(compiled) = compile_regexmatch(args, sole, udf)
+    {
+        return compiled;
+    }
     Compiled::Call {
         name: name.to_string(),
         args: args.iter().map(|a| compile(a, sole, udf)).collect(),
+    }
+}
+
+/// Lower `REGEXMATCH` to [`Compiled::RegexMatch`] when its pattern (and
+/// modifiers, if given) are string literals, building the regex once. `None`
+/// for any other shape — a wrong arity, or a pattern/modifiers argument that
+/// is not a string literal — which then takes the generic call path, so arity
+/// errors and non-string arguments behave exactly as before.
+fn compile_regexmatch(
+    args: &[Expression],
+    sole: Option<&str>,
+    udf: UdfCtx<'_>,
+) -> Option<Compiled> {
+    let (subject, pattern, modifiers) = match args {
+        [subject, pattern] => (subject, string_literal(pattern)?, None),
+        [subject, pattern, mods] => (
+            subject,
+            string_literal(pattern)?,
+            Some(string_literal(mods)?),
+        ),
+        _ => return None,
+    };
+    Some(Compiled::RegexMatch {
+        subject: Box::new(compile(subject, sole, udf)),
+        regex: crate::functions::regexmatch::compile_pattern(pattern, modifiers),
+    })
+}
+
+/// The text of a string constant, whether written in SQL (`Literal::Str`) or
+/// built by a front-end such as the Mongo translator (`Bson::String`).
+fn string_literal(expr: &Expression) -> Option<&str> {
+    match expr {
+        Expression::Literal(Literal::Str(s)) | Expression::Value(Bson::String(s)) => Some(s),
+        _ => None,
     }
 }
 
@@ -1034,6 +1084,26 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             }
             let contains = array_contains(&b, &needle).as_bool();
             Ok(RawValue::from_value(or3(eq, contains)))
+        }
+        Compiled::RegexMatch { subject, regex } => {
+            let subject = eval_compiled(subject, env)?;
+            let text = match &subject {
+                RawValue::Ref(RawBsonRef::String(s)) => Some(*s),
+                RawValue::Owned(Bson::String(s)) => Some(s.as_str()),
+                RawValue::OwnedRaw(RawBson::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            match (text, regex) {
+                (Some(text), Ok(re)) => Ok(bool_value(re.is_match(text))),
+                (Some(_), Err(_)) => Ok(RawValue::Undefined),
+                // Not a string: undefined. Still materialize it as the generic
+                // call path does, so a value that fails to decode errors the
+                // same way rather than being silently skipped.
+                (None, _) => {
+                    subject.into_value()?;
+                    Ok(RawValue::Undefined)
+                }
+            }
         }
         Compiled::Call { name, args } => {
             if args.is_empty() && crate::functions::is_current_time(name) {
@@ -1241,6 +1311,152 @@ mod tests {
         ] {
             assert_agree(src, &doc);
         }
+    }
+
+    /// `REGEXMATCH` with a literal pattern lowers to `Compiled::RegexMatch`
+    /// (regex built once per query); `assert_agree` pins its results to the
+    /// owned evaluator and the interpreter, which still compile per call. Covers
+    /// matches, modifiers, invalid patterns and modifiers (undefined), a
+    /// non-string subject, and the non-literal patterns that keep the generic
+    /// call path.
+    #[test]
+    fn regexmatch_compiled_matches_eval() {
+        let doc = bson!({
+            "name": "Admin@example.com",
+            "pat": "^Admin",
+            "badpat": "[",
+            "mods": "i",
+            "age": 30_i32,
+            "multi": "one\ntwo",
+        });
+
+        for src in [
+            // literal pattern: match, no match, missing subject, non-string subject
+            r#"REGEXMATCH(c.name, "^Admin")"#,
+            r#"REGEXMATCH(c.name, "^admin")"#,
+            r#"REGEXMATCH(c.nope, "^Admin")"#,
+            r#"REGEXMATCH(c.age, "3")"#,
+            // literal modifiers, including empty and inline flags
+            r#"REGEXMATCH(c.name, "^admin", "i")"#,
+            r#"REGEXMATCH(c.name, "^admin", "")"#,
+            r#"REGEXMATCH(c.name, "(?i)^admin")"#,
+            r#"REGEXMATCH(c.multi, "^two$", "m")"#,
+            r#"REGEXMATCH(c.name, "ad min", "ix")"#,
+            // invalid pattern / unknown modifier stay undefined, not an error
+            r#"REGEXMATCH(c.name, "[")"#,
+            r#"REGEXMATCH(c.name, "A", "z")"#,
+            r#"REGEXMATCH(c.age, "[")"#,
+            // non-literal pattern or modifiers keep the generic call path
+            "REGEXMATCH(c.name, c.pat)",
+            "REGEXMATCH(c.name, c.badpat)",
+            r#"REGEXMATCH(c.name, "^admin", c.mods)"#,
+            "REGEXMATCH(c.name, 5)",
+            r#"REGEXMATCH(c.name, "^Admin", 5)"#,
+            // used as a predicate
+            r#"REGEXMATCH(c.name, "example") AND c.age > 1"#,
+            r#"NOT REGEXMATCH(c.name, "[")"#,
+        ] {
+            assert_agree(src, &doc);
+        }
+
+        // Pin the actual results too, not just agreement between evaluators.
+        let raw_doc = RawDocumentBuf::try_from(doc.as_document().unwrap()).unwrap();
+        let rbinds = [("c", RawBsonRef::Document(&raw_doc))];
+        let run = |src: &str| {
+            let prog = compile(&parse_expr(src), Some("c"), UdfCtx::default());
+            eval_compiled(&prog, &RowEnv::new(&rbinds, None))
+                .unwrap()
+                .into_value()
+                .unwrap()
+        };
+        let t = Value::Defined(bson::Bson::Boolean(true));
+        let f = Value::Defined(bson::Bson::Boolean(false));
+        assert_eq!(run(r#"REGEXMATCH(c.name, "^Admin")"#), t);
+        assert_eq!(run(r#"REGEXMATCH(c.name, "^admin")"#), f);
+        assert_eq!(run(r#"REGEXMATCH(c.name, "^admin", "i")"#), t);
+        assert_eq!(run(r#"REGEXMATCH(c.name, "^admin", "")"#), f);
+        assert_eq!(run(r#"REGEXMATCH(c.multi, "^two$", "m")"#), t);
+        assert_eq!(run(r#"REGEXMATCH(c.multi, "^two$")"#), f);
+        assert_eq!(run("REGEXMATCH(c.name, c.pat)"), t);
+        assert_eq!(run(r#"REGEXMATCH(c.name, "^admin", c.mods)"#), t);
+        for undefined in [
+            r#"REGEXMATCH(c.name, "[")"#,
+            r#"REGEXMATCH(c.name, "A", "z")"#,
+            r#"REGEXMATCH(c.age, "3")"#,
+            r#"REGEXMATCH(c.nope, "^Admin")"#,
+            "REGEXMATCH(c.name, c.badpat)",
+        ] {
+            assert!(
+                run(undefined).is_undefined(),
+                "`{undefined}` should be undefined"
+            );
+        }
+    }
+
+    /// Only literal string patterns (and modifiers) are compiled ahead of time,
+    /// whether written in SQL or built by the Mongo translator as a raw BSON
+    /// string. Anything else, including a wrong arity, keeps the generic call
+    /// path and its behaviour (an arity error stays an error).
+    #[test]
+    fn regexmatch_lowering() {
+        let compiled = |src: &str| compile(&parse_expr(src), Some("c"), UdfCtx::default());
+
+        assert!(matches!(
+            compiled(r#"REGEXMATCH(c.name, "^a")"#),
+            Compiled::RegexMatch { regex: Ok(_), .. }
+        ));
+        assert!(matches!(
+            compiled(r#"regexmatch(c.name, "^a", "i")"#),
+            Compiled::RegexMatch { regex: Ok(_), .. }
+        ));
+        assert!(matches!(
+            compiled(r#"REGEXMATCH(c.name, "[")"#),
+            Compiled::RegexMatch {
+                regex: Err(InvalidRegex::Pattern(_)),
+                ..
+            }
+        ));
+        assert!(matches!(
+            compiled(r#"REGEXMATCH(c.name, "a", "q")"#),
+            Compiled::RegexMatch {
+                regex: Err(InvalidRegex::Modifiers),
+                ..
+            }
+        ));
+        assert!(matches!(
+            compiled("REGEXMATCH(c.name, c.pat)"),
+            Compiled::Call { .. }
+        ));
+        assert!(matches!(
+            compiled(r#"REGEXMATCH(c.name, "a", c.mods)"#),
+            Compiled::Call { .. }
+        ));
+        assert!(matches!(
+            compiled(r#"REGEXMATCH(c.name)"#),
+            Compiled::Call { .. }
+        ));
+
+        // The Mongo `$regex` translation emits the pattern as a BSON string.
+        let mongo = Expression::Function {
+            name: "REGEXMATCH".into(),
+            args: vec![
+                parse_expr("c.name"),
+                Expression::Value(bson::Bson::String("(?i)^ADA".into())),
+            ],
+        };
+        let prog = compile(&mongo, Some("c"), UdfCtx::default());
+        assert!(matches!(prog, Compiled::RegexMatch { regex: Ok(_), .. }));
+        let raw_doc = RawDocumentBuf::try_from(&bson::doc! { "name": "ada" }).unwrap();
+        let rbinds = [("c", RawBsonRef::Document(&raw_doc))];
+        let got = eval_compiled(&prog, &RowEnv::new(&rbinds, None))
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert_eq!(got, Value::Defined(bson::Bson::Boolean(true)));
+
+        // Wrong arity is still an error on the compiled path.
+        let prog = compiled("REGEXMATCH(c.name)");
+        assert!(eval_compiled(&prog, &RowEnv::new(&rbinds, None)).is_err());
     }
 
     /// `RAND()` draws from the injected source — a *fresh* value per call — and

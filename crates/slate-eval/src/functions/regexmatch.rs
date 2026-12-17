@@ -7,6 +7,8 @@
 //! (e.g. `(?i)`) are also honored. A non-string argument, an unknown modifier, or
 //! an invalid pattern yields `Undefined`.
 
+use std::borrow::Cow;
+
 use bson::Bson;
 
 use crate::error::Result;
@@ -19,29 +21,67 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
     let (Some(s), Some(pat)) = (str_arg(&args[0]), str_arg(&args[1])) else {
         return Ok(Value::Undefined);
     };
-
-    // Fold the optional modifiers into an inline flag group `(?imsx)`.
-    let pattern = match args.get(2) {
-        None => pat.to_string(),
-        Some(arg) => {
-            let Some(mods) = str_arg(arg) else {
-                return Ok(Value::Undefined);
-            };
-            if !mods.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'x')) {
-                return Ok(Value::Undefined);
-            }
-            if mods.is_empty() {
-                pat.to_string()
-            } else {
-                format!("(?{mods}){pat}")
-            }
-        }
+    let mods = match args.get(2) {
+        None => None,
+        Some(arg) => match str_arg(arg) {
+            Some(mods) => Some(mods),
+            None => return Ok(Value::Undefined),
+        },
     };
-
-    Ok(match regex::Regex::new(&pattern) {
+    Ok(match compile_pattern(pat, mods) {
         Ok(re) => Value::Defined(Bson::Boolean(re.is_match(s))),
         Err(_) => Value::Undefined,
     })
+}
+
+/// Why a `REGEXMATCH` pattern could not be built. Either case makes the call
+/// `Undefined`, not an error (Cosmos semantics).
+#[derive(Debug)]
+pub enum InvalidRegex {
+    /// The modifiers string holds something other than `i`, `m`, `s`, `x`.
+    Modifiers,
+    /// The pattern (with any modifiers folded in) does not compile.
+    Pattern(regex::Error),
+}
+
+impl std::fmt::Display for InvalidRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InvalidRegex::Modifiers => f.write_str("REGEXMATCH modifiers must be i, m, s or x"),
+            InvalidRegex::Pattern(e) => write!(f, "invalid REGEXMATCH pattern: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidRegex {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            InvalidRegex::Modifiers => None,
+            InvalidRegex::Pattern(e) => Some(e),
+        }
+    }
+}
+
+/// Build the regex for `pattern` with the optional `modifiers` folded into an
+/// inline flag group `(?imsx)`.
+///
+/// Shared by the per-call path above and the compiled evaluator, which calls
+/// it once per query when the pattern and modifiers are literals (see
+/// `Compiled::RegexMatch` in `raweval`), so both agree on every input.
+pub(crate) fn compile_pattern(
+    pattern: &str,
+    modifiers: Option<&str>,
+) -> std::result::Result<regex::Regex, InvalidRegex> {
+    let full = match modifiers {
+        None | Some("") => Cow::Borrowed(pattern),
+        Some(mods) => {
+            if !mods.chars().all(|c| matches!(c, 'i' | 'm' | 's' | 'x')) {
+                return Err(InvalidRegex::Modifiers);
+            }
+            Cow::Owned(format!("(?{mods}){pattern}"))
+        }
+    };
+    regex::Regex::new(&full).map_err(InvalidRegex::Pattern)
 }
 
 #[cfg(test)]
