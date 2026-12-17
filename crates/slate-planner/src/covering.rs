@@ -34,6 +34,11 @@
 //!   uncoverable — as does a parent, extension, or sibling of any index component
 //!   (`user` / `user.id.x` / `user.name` against an index on `user.id`).
 //!
+//! A compound entry may hold a null or *undefined* component (missing, an array
+//! or a sub-document). Null is rebuilt as `null`; an undefined component can't
+//! be rebuilt, so the executor's covering scan fetches the document for that
+//! row. The analysis here doesn't change: covering stays correct per row.
+//!
 //! Covered aggregates are a later phase (they add the aggregate binding-shift);
 //! the RFC has the full design.
 

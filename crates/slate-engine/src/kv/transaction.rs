@@ -7,7 +7,7 @@ use bson::raw::{RawBsonRef, RawDocument, RawDocumentBuf};
 use bson::spec::ElementType;
 use slate_store::{Store, StoreError, Transaction};
 
-use crate::encoding::bson_value::BsonValue;
+use crate::encoding::bson_value::{BsonValue, encode_f64_sortable};
 use crate::encoding::index_record::is_index_expired;
 use crate::encoding::{IndexRecord, Key, KeyPrefix, Record};
 use crate::error::EngineError;
@@ -207,12 +207,15 @@ fn resolve_compound_scan(
         }
         CompoundTail::Range { lower, upper } => {
             // Upper first so the unbounded-lower case can move `prefix`.
+            let mut numeric_upper = false;
             let hi = match upper {
                 Some((v, _incl)) => {
                     // The ranged component is followed by the doc id only when it
                     // is the last one; otherwise the next component's bytes follow.
                     let last = range.eq_prefix.len() + 1 == type_byte_count;
-                    range_upper(&prefix, &encode_index_value(v, field)?, last)
+                    let upper = encode_index_value(v, field)?;
+                    numeric_upper = is_numeric_tag(upper.tag);
+                    range_upper(&prefix, &upper, last)
                 }
                 None => upper_after(&prefix),
             };
@@ -220,6 +223,14 @@ fn resolve_compound_scan(
                 Some((v, _incl)) => {
                     let mut key = prefix;
                     key.extend_from_slice(encode_index_value(v, field)?.bytes.as_ref());
+                    Bound::Included(key)
+                }
+                // A numeric `<` / `<=` can only match numbers, and every numeric
+                // key is at least `-inf`'s. Starting there skips the null and
+                // undefined markers, which sort below it (`UNDEFINED_KEY`).
+                None if numeric_upper => {
+                    let mut key = prefix;
+                    key.extend_from_slice(&encode_f64_sortable(f64::NEG_INFINITY));
                     Bound::Included(key)
                 }
                 None => Bound::Included(prefix),

@@ -18,13 +18,35 @@ Phase 1 is the scalar-component case of the design below:
   field names joined with `\x01` (`status\x01created_at`), so the whole key
   machinery — prefix scans, `IndexField`, `drop_index`, purge — treats it as one
   opaque field segment. The key concatenates the per-component sortable value
-  bytes, then the length-prefixed doc_id, then one trailing `u32` value-length
-  suffix per *variable-width* (string) component in field order. Fixed-width
-  components recover their length from their type byte (carried in the metadata),
-  so they need no suffix. Because the suffixes sit *after* the doc_id, the
-  seek-relevant prefix is just the concatenated value bytes: a leading-field
-  equality seek is a plain byte prefix. Numerics use the unified order-preserving
-  `f64` key per component, exactly as single-field indexes do.
+  bytes, then the length-prefixed doc_id. The metadata carries one type byte per
+  component and the cumulative end offset of each component's bytes, so the key
+  needs no length suffixes and the seek-relevant prefix is just the concatenated
+  value bytes: a leading-field equality seek is a plain byte prefix. Numerics use
+  the unified order-preserving `f64` key per component, exactly as single-field
+  indexes do.
+- **Every document is indexed (Cosmos DB parity).** A compound index holds
+  exactly one entry per document, never none, as Cosmos DB's composite indexes
+  do. A null component is indexed as **null** (type byte `Null`, key bytes
+  `00 01`); a missing, array or sub-document component — or a scalar the index
+  can't key, such as NaN or Decimal128 — as a single **undefined** marker (type
+  byte `Undefined`, key bytes `00 00`). Arrays get the marker only, no
+  per-element entries. Until index-encoding v3 a document missing a component had
+  no entry, so a leftmost-prefix or leading-range query served from the index
+  silently dropped it (issue #18); the v2 → v3 migration rebuilds compound
+  entries from the records.
+  - *Ordering.* Index keys carry no type tag, so no byte string sorts outside
+    every type's range. The markers sort below every number (the lowest numeric
+    key, `-inf`, is `00 0F …`), every realistic datetime and ObjectId, and every
+    string that doesn't start with `\0`; they can interleave with `false`. A
+    numeric range with no lower bound starts its seek at `-inf`, so neither a
+    lower- nor an upper-bounded numeric range scans into the markers.
+  - *Recheck.* Correctness never rests on the order: the executor's
+    `CompoundIndexScan` recheck fails an undefined component against every
+    comparison, and null against every non-null literal. The planner still never
+    seeks on a `null` literal, so `c.g = null` stays a filter.
+  - *Covered scans.* A null component is rebuilt as `null`. An undefined one
+    can't be rebuilt (it may be an array or a sub-document), so a covering scan
+    fetches the document for any entry with an undefined component.
 - **Planner.** `best_compound_scan` picks the compound index whose leftmost
   prefix covers the most predicates, lowering to a `CompoundIndexScan` source
   node bounded by a `CompoundScanRange` (an equality prefix plus an optional
@@ -37,7 +59,10 @@ Phase 1 is the scalar-component case of the design below:
   values across `fields` (e.g. unique on `(org_id, email)` allows the same email
   across different orgs). Composes with the existing `u` keyspace by
   concatenating the per-component sortable values into one `u` key, exactly as
-  the `i` key does. Scalar-only and sparse rules carry over per component.
+  the `i` key does. Unlike the `i` entries, compound `u` keys stay **sparse**: a
+  document with a missing, null or non-scalar component writes none. Whether a
+  missing value should count as null there, as in Cosmos DB, is decided
+  separately (issue #20).
 
 ### Remaining
 

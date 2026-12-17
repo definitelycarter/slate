@@ -262,6 +262,8 @@ The engine seeks the leading-equality prefix as a conservative superset (a strin
 
 **Compound-unique** enforces uniqueness of the whole tuple: two documents may share `status` or `created_at` individually, but not the same `(status, created_at)` pair. Backfill on creation fails with `UniqueViolation` if existing data already holds a duplicate combination.
 
+**Every document is indexed.** As in Cosmos DB, a compound index holds an entry for every document, so a query on a leading prefix (`WHERE status = 'open'`) still returns documents whose `created_at` is missing, null, an array or a sub-document. Those components are indexed as null or as an *undefined* marker, which never satisfies a comparison; a covered query fetches the document for a row whose component is undefined. `WHERE created_at = null` is not served from the index.
+
 **Scalar components only (Phase 1).** Every component must resolve to a single scalar; a multikey (`[]`) component is rejected at creation, since an array component would fan one document across a cross-product of keys a leftmost-prefix seek can't address. Multikey compound indexes are tracked in the [roadmap](roadmap.md). A single-field index is exactly the one-component case of the same encoding.
 
 ### Covered scans

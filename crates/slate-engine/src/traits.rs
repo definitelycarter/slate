@@ -489,7 +489,18 @@ impl IndexEntry {
         self.component_element_type(0)
     }
 
+    /// Whether component `idx` holds a compound index's *undefined* marker — the
+    /// document's value there is missing, an array, a sub-document or a scalar
+    /// the index can't key, so the entry can't rebuild it. O(1), from the
+    /// metadata type byte; `false` when `idx` is out of range.
+    #[inline]
+    pub fn component_is_undefined(&self, idx: usize) -> bool {
+        self.component_element_type(idx) == Some(bson::spec::ElementType::Undefined)
+    }
+
     /// Decode component `idx`'s value to `RawBson`, or `None` if out of range.
+    /// A compound component's null marker decodes to `Null` and its undefined
+    /// marker to `Undefined`.
     pub fn component_value(&self, idx: usize) -> Result<Option<RawBson>, EngineError> {
         let Some(bytes) = self.component_value_bytes(idx) else {
             return Ok(None);
@@ -741,5 +752,32 @@ mod tests {
             format!("{:?}", bson::RawBson::String("order-1".into()))
         );
         assert!(!entry.is_expired(i64::MAX));
+    }
+
+    /// A document's null and undefined (missing) components decode through the
+    /// scan-path decoder as `Null` / `Undefined`, and only the undefined one
+    /// reports [`IndexEntry::component_is_undefined`].
+    #[test]
+    fn from_raw_decodes_null_and_undefined_components() {
+        let doc_id = BsonValue::from_bson(&bson::Bson::String("d".to_string())).unwrap();
+        let field = "a\u{1}b\u{1}c";
+        let doc = bson::rawdoc! { "_id": "d", "a": bson::RawBson::Null, "c": 3 };
+        let (key, metadata) =
+            IndexRecord::from_document("k", &[field.to_string()], &doc, &doc_id, None)
+                .into_iter()
+                .next()
+                .expect("one compound entry")
+                .into_parts();
+        let prefix_len = 2 + "k".len() + 1 + field.len() + 1;
+        let entry = IndexEntry::from_raw(key, metadata, prefix_len, 3).expect("decodes");
+
+        assert_eq!(entry.component_value(0).unwrap(), Some(RawBson::Null));
+        assert_eq!(entry.component_value(1).unwrap(), Some(RawBson::Undefined));
+        assert_eq!(entry.component_value(2).unwrap(), Some(RawBson::Int32(3)));
+        assert!(!entry.component_is_undefined(0));
+        assert!(entry.component_is_undefined(1));
+        assert!(!entry.component_is_undefined(2));
+        assert!(!entry.component_is_undefined(3));
+        assert_eq!(entry.doc_id().unwrap(), RawBson::String("d".into()));
     }
 }

@@ -278,10 +278,10 @@ fn delete_maintains_compound_index() {
     );
 }
 
-// ── Sparsity: a missing component yields no entry ───────────────
+// ── A missing component still gets an entry ─────────────────────
 
 #[test]
-fn missing_component_is_not_indexed() {
+fn missing_component_is_still_indexed() {
     let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
     {
         let txn = db.begin(false).unwrap();
@@ -289,7 +289,7 @@ fn missing_component_is_not_indexed() {
         db.collection("orders")
             .insert_many(vec![
                 doc! { "_id": "a", "status": "active", "created_at": 10 },
-                // No `created_at` → not in the compound index.
+                // No `created_at` → indexed with an undefined `created_at`.
                 doc! { "_id": "b", "status": "active" },
             ])
             .execute(&txn)
@@ -301,13 +301,19 @@ fn missing_component_is_not_indexed() {
             .unwrap();
         txn.commit().unwrap();
     }
-    // The compound-index path returns only "a"; the residual recheck applied by
-    // the planner over the index source keeps "b" out (it has no created_at).
+    // The leading-prefix query is served from the compound index and still
+    // finds "b", as a full scan does.
+    let sql = "SELECT VALUE c._id FROM c WHERE c.status = 'active'";
+    assert!(explain(&db, sql).contains("CompoundIndexScan"));
+    assert_eq!(ids(&db, sql), vec!["a".to_string(), "b".to_string()]);
+    // A predicate on the missing component never matches it.
     assert_eq!(
-        ids(&db, "SELECT VALUE c._id FROM c WHERE c.status = 'active'"),
+        ids(
+            &db,
+            "SELECT VALUE c._id FROM c WHERE c.status = 'active' AND c.created_at < 100"
+        ),
         vec!["a".to_string()]
     );
-    // But a full-scan equality on just `status` still sees both (no index used).
     let txn = db.begin(true).unwrap();
     let found = db
         .collection("orders")

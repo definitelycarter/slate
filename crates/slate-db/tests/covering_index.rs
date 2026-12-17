@@ -320,3 +320,79 @@ fn dotted_sibling_keeps_key_lookup() {
         "needs the fetch for `meta.tag`:\n{plan}"
     );
 }
+
+// ── Compound: null and undefined components ─────────────────────────────────
+
+/// Seed `people` with a compound index on `["status", "rank"]` (when `indexed`)
+/// over rows whose `rank` is a number, null, missing, an array or a
+/// sub-document, plus rows whose `status` is null or missing. A covered scan
+/// rebuilds a null component from the entry; it can't rebuild an undefined one
+/// (missing / array / sub-document), so it must fetch those rows.
+fn seed_compound(indexed: bool) -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("people").execute(&txn).unwrap();
+    if indexed {
+        db.collection("people")
+            .indexes()
+            .create(["status", "rank"], IndexOptions::default())
+            .execute(&txn)
+            .unwrap();
+    }
+    db.collection("people")
+        .insert_many(vec![
+            doc! { "_id": "1", "status": "active", "rank": 3, "name": "ada" },
+            doc! { "_id": "2", "status": "active", "rank": bson::Bson::Null },
+            doc! { "_id": "3", "status": "active", "name": "cy" },
+            doc! { "_id": "4", "status": "active", "rank": [1, 2] },
+            doc! { "_id": "5", "status": "active", "rank": { "tier": 1 } },
+            doc! { "_id": "6", "status": bson::Bson::Null, "rank": 3 },
+            doc! { "_id": "7", "rank": 3 },
+            doc! { "_id": "8", "status": "inactive", "rank": 1 },
+        ])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+/// Queries that read only `status`, `rank` and the pk — so they are covered —
+/// over rows with null and undefined components.
+const COMPOUND_COVERED: [&str; 6] = [
+    "SELECT c.status, c.rank FROM c WHERE c.status = 'active'",
+    "SELECT c._id, c.rank FROM c WHERE c.status = 'active'",
+    "SELECT VALUE c.rank FROM c WHERE c.status = 'active'",
+    "SELECT VALUE c.rank FROM c WHERE c.status >= 'a'",
+    "SELECT c.status, c.rank FROM c WHERE c.status = 'active' AND c.rank > 0",
+    "SELECT c.status, c.rank FROM c WHERE c.status = 'active' ORDER BY c.rank",
+];
+
+#[test]
+fn covered_compound_with_null_and_undefined_components_matches_materialized() {
+    for sql in COMPOUND_COVERED {
+        assert_eq!(
+            query_sorted(&seed_compound(true), sql),
+            query_sorted(&seed_compound(false), sql),
+            "covered/materialized mismatch for `{sql}`",
+        );
+    }
+    // Sanity: the null and undefined rows are in the result, not dropped.
+    let rows = query_sorted(
+        &seed_compound(true),
+        "SELECT c._id, c.rank FROM c WHERE c.status = 'active'",
+    );
+    assert_eq!(rows.len(), 5, "{rows:?}");
+}
+
+#[test]
+fn compound_queries_over_null_and_undefined_components_are_covered() {
+    // The differential above would pass vacuously if these never covered.
+    for sql in COMPOUND_COVERED {
+        let plan = explain(&seed_compound(true), sql);
+        assert!(
+            plan.contains("CompoundIndexScan") && plan.contains("covering"),
+            "expected a covering compound scan for `{sql}`:\n{plan}"
+        );
+        assert!(!plan.contains("KeyLookup"), "`{sql}`:\n{plan}");
+    }
+}

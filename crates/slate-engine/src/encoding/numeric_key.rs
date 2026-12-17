@@ -72,7 +72,8 @@ pub(crate) fn decode_numeric_index(key: [u8; 8], tag: ElementType) -> Option<Bso
 /// Decode an index *value* (key bytes + metadata tag) back to `RawBson`.
 ///
 /// Numeric tags decode the 8-byte f64 key (the unified numeric key) and cast to
-/// the stored type — f64-precision, exact within 2^53. Every other type decodes
+/// the stored type — f64-precision, exact within 2^53. A compound component's
+/// null and undefined markers decode to `Null` and `Undefined`. Every other type decodes
 /// per-type via [`BsonValue::to_raw_bson`]. Distinct from doc_id decoding, which
 /// is always per-type — a doc_id is never f64-projected.
 pub(crate) fn decode_index_value(tag: ElementType, bytes: &[u8]) -> Option<bson::RawBson> {
@@ -85,6 +86,10 @@ pub(crate) fn decode_index_value(tag: ElementType, bytes: &[u8]) -> Option<bson:
                 _ => bson::RawBson::Double(f),
             })
         }
+        // A compound component's null / undefined marker: the tag alone says
+        // which, the key bytes only place it in the sort order.
+        ElementType::Null => Some(bson::RawBson::Null),
+        ElementType::Undefined => Some(bson::RawBson::Undefined),
         _ => super::bson_value::BsonValue::from_parts(tag, bytes).to_raw_bson(),
     }
 }
