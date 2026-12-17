@@ -9,8 +9,9 @@ use std::rc::Rc;
 
 use bson::{Document, RawBson};
 use slate_ast::Assignment;
-use slate_engine::{CollectionHandle, EngineTransaction};
+use slate_engine::{Catalog, CollectionHandle, EngineTransaction};
 
+use super::hooks::WriteGate;
 use crate::watch::WatchSink;
 use crate::{ExecError, ValueIter};
 
@@ -20,9 +21,10 @@ use crate::{ExecError, ValueIter};
 /// write path — a future SQL `UPDATE` would thread its own alias.
 const UPDATE_ALIAS: &str = "c";
 
-pub(crate) fn execute<'a, T: EngineTransaction>(
+pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     txn: &'a T,
     handle: CollectionHandle<T::Cf>,
+    gate: WriteGate,
     assignments: Vec<Assignment>,
     source: ValueIter<'a>,
     watch: Option<Rc<WatchSink>>,
@@ -37,6 +39,7 @@ pub(crate) fn execute<'a, T: EngineTransaction>(
 
         match slate_eval::apply_assignments(&old, UPDATE_ALIAS, &assignments, &params)? {
             Some(mutated) => {
+                gate.before_write(txn, "updating", &old, &mutated)?;
                 txn.put(&handle, &mutated)?;
                 // Update has both states — the watch recasts (enter/leave/stay)
                 // from the filter evaluated on each.
@@ -51,7 +54,11 @@ pub(crate) fn execute<'a, T: EngineTransaction>(
                 }
                 Ok(Some(RawBson::Document(mutated)))
             }
-            None => Ok(None), // unchanged
+            // Unchanged: nothing is stored, so there is nothing to validate.
+            None => {
+                gate.fire(txn, "updating", &old)?;
+                Ok(None)
+            }
         }
     })))
 }

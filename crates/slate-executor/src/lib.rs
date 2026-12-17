@@ -49,6 +49,7 @@ pub use budget::Deadline;
 use budget::Ticker;
 pub use env::ExecEnv;
 pub use error::ExecError;
+use nodes::hooks::WriteGate;
 pub use watch::{CapturedEvent, ChangeEvent, Compiled, CompiledWatch, WatchSink};
 
 /// Map the planner's [`VectorMetric`](slate_planner::VectorMetric) onto
@@ -130,12 +131,17 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
         match plan {
             Plan::Query(node) => self.execute_node(node, None),
 
-            Plan::Insert { collection, source } => {
+            Plan::Insert {
+                collection,
+                hooks,
+                source,
+            } => {
                 let handle = self
                     .txn
                     .collection(&collection.cf, &collection.collection)?;
+                let gate = WriteGate::resolve(&self.env, collection.cf, hooks)?;
                 let source = self.execute_node(source, None)?;
-                nodes::insert::execute(self.txn, handle, source, self.env.watch.clone())
+                nodes::insert::execute(self.txn, handle, gate, source, self.env.watch.clone())
             }
 
             Plan::Delete { collection, source } => {
@@ -149,15 +155,18 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
             Plan::Replace {
                 collection,
                 replacement,
+                hooks,
                 source,
             } => {
                 let handle = self
                     .txn
                     .collection(&collection.cf, &collection.collection)?;
+                let gate = WriteGate::resolve(&self.env, collection.cf, hooks)?;
                 let source = self.execute_node(source, None)?;
                 nodes::replace::execute(
                     self.txn,
                     handle,
+                    gate,
                     replacement,
                     source,
                     self.env.watch.clone(),
@@ -167,15 +176,18 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
             Plan::Update {
                 collection,
                 assignments,
+                hooks,
                 source,
             } => {
                 let handle = self
                     .txn
                     .collection(&collection.cf, &collection.collection)?;
+                let gate = WriteGate::resolve(&self.env, collection.cf, hooks)?;
                 let source = self.execute_node(source, None)?;
                 nodes::mutate::execute(
                     self.txn,
                     handle,
+                    gate,
                     assignments,
                     source,
                     self.env.watch.clone(),
@@ -195,22 +207,15 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
             Plan::Upsert {
                 collection,
                 mode,
-                triggers,
+                hooks,
                 source,
             } => {
                 let handle = self
                     .txn
                     .collection(&collection.cf, &collection.collection)?;
+                let gate = WriteGate::resolve(&self.env, collection.cf, hooks)?;
                 let source = self.execute_node(source, None)?;
-                nodes::upsert::execute(
-                    self.txn,
-                    self.env.trigger,
-                    triggers,
-                    handle,
-                    mode,
-                    source,
-                    self.env.watch.clone(),
-                )
+                nodes::upsert::execute(self.txn, handle, gate, mode, source, self.env.watch.clone())
             }
         }
     }
@@ -438,11 +443,6 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
             } => {
                 let source = self.execute_node(*source, current)?;
                 nodes::trigger::execute(self.txn, self.env.trigger, cf, action, triggers, source)?
-            }
-
-            Node::Validate { validators, source } => {
-                let source = self.execute_node(*source, current)?;
-                nodes::validate::execute(self.env.validator, validators, source)?
             }
 
             // The single outer row fed in by an enclosing `Subquery`.
@@ -898,12 +898,12 @@ mod end_to_end {
 
 #[cfg(test)]
 mod hooks {
-    use crate::nodes::test_support::seeded_people;
+    use crate::nodes::test_support::{people_ref, seeded_people};
     use crate::{ExecEnv, ExecError, Executor};
     use bson::raw::RawBsonRef;
     use bson::{RawBson, rawdoc};
     use slate_engine::{Catalog, DEFAULT_CF, Engine, EngineTransaction};
-    use slate_planner::{Node, Plan};
+    use slate_planner::{Node, Plan, WriteHooks};
     use slate_trigger::{TriggerBag, TriggerCtx, TriggerError};
     use slate_validator::{ValidatorBag, ValidatorCtx, Verdict};
 
@@ -911,35 +911,43 @@ mod hooks {
         RawBson::Document(rawdoc! { "_id": "1", "age": 50 })
     }
 
-    // A native validate plan: bind the validator named `v` to the native
-    // function `func`, which the executor resolves against the supplied bag.
-    fn validate_plan(func: &str) -> Plan {
-        Plan::Query(Node::Validate {
-            validators: vec![("v".to_string(), func.to_string())],
-            source: Box::new(Node::Values(vec![doc()])),
-        })
+    fn new_doc() -> RawBson {
+        RawBson::Document(rawdoc! { "_id": "new", "age": 50 })
+    }
+
+    // Insert `new_doc` through one validator: bind the validator named `v` to the
+    // native function `func`, which the executor resolves against the supplied bag.
+    fn validated_insert(func: &str) -> Plan {
+        Plan::Insert {
+            collection: people_ref(),
+            hooks: WriteHooks {
+                validators: vec![("v".to_string(), func.to_string())],
+                triggers: Vec::new(),
+            },
+            source: Node::Values(vec![new_doc()]),
+        }
     }
 
     #[test]
     fn validator_passes_document_through() {
         let engine = seeded_people();
-        let txn = engine.begin(true).unwrap();
+        let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
         bag.register("pass", |_: &ValidatorCtx<'_>| Ok(Verdict::Accept));
         let out = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validate_plan("pass"))
+            .execute_collect(validated_insert("pass"))
             .unwrap();
-        assert_eq!(out, vec![doc()]);
+        assert_eq!(out, vec![new_doc()]);
     }
 
     #[test]
     fn validator_rejection_is_an_error() {
         let engine = seeded_people();
-        let txn = engine.begin(true).unwrap();
+        let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
         bag.register("reject", |_: &ValidatorCtx<'_>| Ok(Verdict::reject("nope")));
         let err = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validate_plan("reject"))
+            .execute_collect(validated_insert("reject"))
             .unwrap_err();
         assert!(matches!(err, ExecError::Validation(_)), "got {err:?}");
     }
@@ -949,10 +957,10 @@ mod hooks {
         // The binding points at `absent`, which is not in the bag — a dangling
         // validator aborts the write (fail-safe), rather than silently passing.
         let engine = seeded_people();
-        let txn = engine.begin(true).unwrap();
+        let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
         let err = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validate_plan("absent"))
+            .execute_collect(validated_insert("absent"))
             .unwrap_err();
         assert!(matches!(err, ExecError::Validation(_)), "got {err:?}");
     }
@@ -961,11 +969,11 @@ mod hooks {
     fn validator_panic_aborts_the_write() {
         // A panicking validator is caught at the seam and aborts the write.
         let engine = seeded_people();
-        let txn = engine.begin(true).unwrap();
+        let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
         bag.register("boom", |_: &ValidatorCtx<'_>| panic!("kaboom"));
         let err = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validate_plan("boom"))
+            .execute_collect(validated_insert("boom"))
             .unwrap_err();
         assert!(matches!(err, ExecError::Validation(_)), "got {err:?}");
     }
@@ -973,13 +981,13 @@ mod hooks {
     #[test]
     fn no_bag_skips_validation() {
         let engine = seeded_people();
-        let txn = engine.begin(true).unwrap();
+        let txn = engine.begin(false).unwrap();
         // No validator bag attached → validation skipped → document passes,
         // even though the plan names a (here unregistered) validator.
         let out = Executor::new(&txn)
-            .execute_collect(validate_plan("reject"))
+            .execute_collect(validated_insert("reject"))
             .unwrap();
-        assert_eq!(out, vec![doc()]);
+        assert_eq!(out, vec![new_doc()]);
     }
 
     // A native trigger plan: bind the trigger named `t` to native function
@@ -1158,7 +1166,7 @@ mod write_path {
     use crate::nodes::test_support::{people_ref, pred, seeded_people, sv};
     use bson::{RawBson, rawdoc};
     use slate_engine::{Engine, EngineTransaction, KvEngine};
-    use slate_planner::{Node, Plan, RowBinding, UpsertMode};
+    use slate_planner::{Node, Plan, RowBinding, UpsertMode, WriteHooks};
     use slate_store::MemoryStore;
 
     /// Find the document with `_id` in a scan result.
@@ -1214,6 +1222,7 @@ mod write_path {
             &engine,
             Plan::Insert {
                 collection: people_ref(),
+                hooks: WriteHooks::default(),
                 source: Node::Values(vec![RawBson::Document(
                     rawdoc! { "_id": "4", "name": "kay", "age": 50 },
                 )]),
@@ -1230,6 +1239,7 @@ mod write_path {
             &engine,
             Plan::Insert {
                 collection: people_ref(),
+                hooks: WriteHooks::default(),
                 source: Node::Values(vec![RawBson::Document(rawdoc! { "name": "nopk" })]),
             },
         );
@@ -1292,6 +1302,7 @@ mod write_path {
                         rhs: Box::new(Expression::Value(bson::Bson::Int32(1))),
                     },
                 }],
+                hooks: WriteHooks::default(),
                 source: matched_docs("c.age > 40"),
             },
         );
@@ -1315,7 +1326,7 @@ mod write_path {
         Plan::Upsert {
             collection: people_ref(),
             mode,
-            triggers: vec![],
+            hooks: WriteHooks::default(),
             source: Node::Values(vec![RawBson::Document(doc)]),
         }
     }
@@ -1370,6 +1381,7 @@ mod write_path {
             Plan::Replace {
                 collection: people_ref(),
                 replacement: rawdoc! { "name": "bob", "age": 99 },
+                hooks: WriteHooks::default(),
                 source: Node::Values(vec![RawBson::Document(rawdoc! { "_id": "2" })]),
             },
         );
@@ -1399,7 +1411,7 @@ mod exec_env {
     use crate::{ChangeEvent, ExecEnv, Executor, WatchSink};
     use bson::{RawBson, RawDocumentBuf, rawdoc};
     use slate_engine::{Catalog, DEFAULT_CF, Engine};
-    use slate_planner::{CollectionMeta, Node, Plan};
+    use slate_planner::{CollectionMeta, Node, Plan, WriteHooks};
     use std::rc::Rc;
 
     /// The `people` fixture's collection metadata (only `age` is indexed), which
@@ -1487,6 +1499,7 @@ mod exec_env {
         )]));
         let insert = Plan::Insert {
             collection: people_ref(),
+            hooks: WriteHooks::default(),
             source: Node::Values(vec![RawBson::Document(
                 rawdoc! { "_id": "9", "name": "kay", "age": 50 },
             )]),

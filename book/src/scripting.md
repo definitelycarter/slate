@@ -4,13 +4,50 @@ Collections can attach **validators** (constraints) and **triggers** (side effec
 
 Both are **native Rust functions** — registered in a database-scoped bag and bound per collection (the [native-functions](./rfcs/native-functions.md) model, shared with UDFs), never code stored in the database. A validator is `Fn(&ValidatorCtx) -> Result<Verdict, ValidatorError>`; a trigger is `Fn(&TriggerCtx) -> Result<(), TriggerError>`. There is no embedded VM. See [Architecture](./architecture.md) for how each is wired.
 
-Either way the *shape* is the same: mutations (insert, update, replace, delete, upsert) have their hooks **resolved at plan time** from a `HookSnapshot` — a frozen view captured when the transaction begins — and the planner wraps the mutation pipeline with typed nodes the executor runs.
+Either way the *shape* is the same: mutations (insert, update, replace, delete, upsert, merge) have their hooks **resolved at plan time** from a `HookSnapshot` — a frozen view captured when the transaction begins — and the planner attaches them to the mutation plan the executor runs.
+
+### What a validator checks
+
+A validator sees the **final document, exactly as it will be stored**: after the update or merge is applied, with the original primary key kept, and with a generated `_id` filled in. It runs just before the write, for every verb that stores a document:
+
+| Write | Document validated |
+|-------|--------------------|
+| `insert_one`, `insert_many` | The new document |
+| `update` | The document after the update is applied |
+| `replace` | The replacement, with the original primary key |
+| `upsert_many`, `merge_many` | The new document, or the replaced/merged result if one exists |
+
+Some consequences:
+
+- A document that is already invalid, such as one stored before the validator was bound, can be repaired: only the new state counts. A change that leaves it invalid is rejected, even if it touches other fields.
+- A write that stores nothing is not validated: a delete, or an update or merge that changes nothing.
+- Binding a validator does not check documents already in the collection.
+- **Writes made by triggers are not validated yet.** `ctx.put` and `ctx.merge` store the document without running the target collection's validators.
+
+### A failed statement is not undone
+
+Documents are validated and written one at a time, and a transaction has no per-statement rollback. If `insert_many` rejects its third document, the first two **stay in the transaction**, and so do any writes their triggers made. The same goes for every multi-document write (`update`, `delete`, `upsert_many`, `merge_many`) and every kind of failure, such as a duplicate key or a trigger error.
+
+The transaction itself is still all-or-nothing, so after a failed write, roll back unless you want to keep the part that succeeded:
+
+```rust
+let txn = db.begin(false)?;
+match users.insert_many(docs).execute(&txn) {
+    Ok(_) => txn.commit()?,
+    Err(e) => {
+        txn.rollback()?; // committing here would keep the earlier documents
+        return Err(e);
+    }
+}
+```
 
 ### Node Types
 
-**`Node::Validate`** — a gate. Runs each bound native validator against the document. A validator is `Fn(&ValidatorCtx) -> Result<Verdict, ValidatorError>`; if any returns `Verdict::Reject(reason)` — or errors, or panics — the mutation is rejected and the write is aborted (fail-safe). On success, the document passes through unchanged. Validators are `Pure`: `ValidatorCtx` exposes only the candidate document (`ctx.doc()`), so a validator structurally cannot touch the database. The node carries `(validator_name, native_function)` bindings; the executor resolves each against the live validator bag once per query — a dangling binding (bound but unregistered) aborts the write up front.
+**`WriteHooks`** — the validators and before-triggers carried by `Plan::Insert`, `Plan::Update`, `Plan::Replace`, and `Plan::Upsert`. Only the write node knows the final document, so it runs these hooks itself: build the document, validate it, fire the before-triggers, store it. A rejected document fires no triggers of its own.
 
-**`Node::Trigger`** — a tap. Fires each bound native trigger as a side effect, passing the document through unchanged. A trigger is `Fn(&TriggerCtx) -> Result<(), TriggerError>`: `ctx.action()` is the firing event, `ctx.doc()` the candidate document, and it has read-write access to *other* documents via `ctx.get`/`ctx.put`/`ctx.delete`/`ctx.merge` (the last a field-merge upsert: overlay a document's fields onto the row with the same pk, inserting it if absent). That access is **confined to the firing column family** — the context names a collection, never a cf, so cross-cf access is structurally impossible. An error or panic aborts the write (fail-safe). Like validators, the node carries `(trigger_name, native_function)` bindings, resolved against the live trigger bag once per query — a dangling binding aborts the write up front.
+A validator is `Fn(&ValidatorCtx) -> Result<Verdict, ValidatorError>`; if any returns `Verdict::Reject(reason)` — or errors, or panics — the document is not written and the statement fails. Validators are `Pure`: `ValidatorCtx` exposes only the candidate document (`ctx.doc()`), so a validator structurally cannot touch the database. Hooks are `(hook_name, native_function)` bindings; the executor resolves each against its live bag once per statement — a dangling binding (bound but unregistered) aborts the statement up front.
+
+**`Node::Trigger`** — a tap, used before a delete. Fires each bound native trigger as a side effect, passing the document through unchanged. A trigger is `Fn(&TriggerCtx) -> Result<(), TriggerError>`: `ctx.action()` is the firing event, `ctx.doc()` the candidate document, and it has read-write access to *other* documents via `ctx.get`/`ctx.put`/`ctx.delete`/`ctx.merge` (the last a field-merge upsert: overlay a document's fields onto the row with the same pk, inserting it if absent). That access is **confined to the firing column family** — the context names a collection, never a cf, so cross-cf access is structurally impossible. An error or panic aborts the write (fail-safe). Like validators, the node carries `(trigger_name, native_function)` bindings, resolved against the live trigger bag once per query — a dangling binding aborts the write up front.
 
 **`Plan::Trigger`** — identical behavior to `Node::Trigger`, but wraps an entire `Plan` instead of a `Node`. Used for after-mutation triggers that need to see the result of the mutation.
 
@@ -25,7 +62,9 @@ Each mutation type fires before/after trigger pairs:
 | Replace | `updating` | `updated` |
 | Delete | `deleting` | `deleted` |
 
-Before-triggers see the **source** document (old state for updates, new doc for inserts). After-triggers see the **result** document (the doc as written to storage).
+Upsert and merge fire the insert or update pair, depending on whether the document exists.
+
+Before-triggers see the **source** document (old state for updates, new doc for inserts, including a generated `_id`). After-triggers see the **result** document (the doc as written to storage).
 
 ### Plan Trees
 
@@ -33,21 +72,19 @@ Before-triggers see the **source** document (old state for updates, new doc for 
 
 ```
 Plan::Trigger { action: "inserted", triggers }
-  └── Plan::Insert { collection }
-        └── Node::Trigger { action: "inserting", triggers }
-              └── Node::Validate { validators }
-                    └── Node::Values([...docs])
+  └── Plan::Insert { collection, hooks: { validators, triggers } }
+        └── Node::Values([...docs])
 ```
 
-**Update with triggers (no validation — mutation applies to existing docs):**
+**Update with validators and triggers** (replace has the same shape):
 
 ```
 Plan::Trigger { action: "updated", triggers }
-  └── Plan::Update { collection, mutation }
-        └── Node::Trigger { action: "updating", triggers }
-              └── Node::Validate { validators }
-                    └── Filter → KeyLookup → IndexScan   (or Filter → Scan)
+  └── Plan::Update { collection, assignments, hooks: { validators, triggers } }
+        └── Filter → KeyLookup → IndexScan   (or Filter → Scan)
 ```
+
+`EXPLAIN` lists the hooks on the write's line: `Update users SET age = 5 validators=[valid_age] triggers=[audit]`.
 
 **Delete (no validation — nothing being written):**
 
@@ -62,7 +99,7 @@ The delete node yields full documents (not `None`) so the after-trigger can see 
 
 **Upsert — special case:**
 
-Upsert's trigger actions are runtime-conditional: `inserting`/`inserted` for new docs, `updating`/`updated` for existing docs. Because the action depends on whether the document already exists, triggers are fired internally by the upsert node rather than as separate plan wrappers. Validators still apply as a `Node::Validate` in the source pipeline.
+Upsert's trigger actions are runtime-conditional: `inserting`/`inserted` for new docs, `updating`/`updated` for existing docs. Because the action depends on whether the document already exists, the after-triggers are fired by the upsert node too, rather than by a `Plan::Trigger` wrapper.
 
 ### Hook Resolution
 
@@ -70,8 +107,8 @@ Hooks are not discovered at execution time. The planner resolves them from the `
 
 1. `HookSnapshot` is captured at `begin()` time via `ArcSwap` (lock-free load).
 2. The planner calls `snapshot.validators_for(cf, collection)` and `snapshot.triggers_for(cf, collection)`. Each yields its `(name, native_function)` bindings — the code resolves from the live bag at exec time.
-3. If hooks exist, the planner wraps the pipeline with the appropriate nodes.
-4. If no hooks exist, no wrapper nodes are added — zero overhead for collections without hooks.
+3. The planner puts the validators and before-triggers in the write's `WriteHooks`, and wraps the plan for after-triggers.
+4. If no hooks exist, `WriteHooks` is empty and no wrapper is added.
 
 When a transaction commits after modifying hooks (`triggers().create`, `validators().create`, `validators().register`, `triggers().remove`, etc.), the `HookRegistry` is swapped with a fresh snapshot so subsequent transactions see the updated bindings.
 

@@ -20,15 +20,15 @@ Value tier:      Limit (skip/take on the result stream)
 ID tier:         Scan / IndexScan / IndexMerge  (Scan yields documents; index nodes yield IDs)
 ```
 
-For mutation plans, extra nodes wrap the pipeline:
+Mutation plans carry the collection's hooks:
 
 ```
 Plan::Trigger { action: "inserted" }        ← after-trigger (sees NEW doc)
-  └── Plan::Insert { collection }
-        └── Node::Trigger { action: "inserting" }  ← before-trigger (sees source doc)
-              └── Node::Validate { validators }     ← gate: pass or reject
-                    └── Node::Values([...docs])
+  └── Plan::Insert { collection, hooks }    ← validates the final doc, fires before-triggers, writes
+        └── Node::Values([...docs])
 ```
+
+See [Triggers & Validators](scripting.md) for the order and what each hook sees.
 
 **ID tier** — `Scan` streams documents; `IndexScan`/`IndexMerge` produce record IDs without touching document bytes, and `KeyLookup` fetches the documents for an ID stream.
 **Value tier** — everything above `KeyLookup` operates on `Option<RawBson>` values, constructing `&RawDocument` views to access individual fields lazily (via the `slate-rawbson` scanner) with no full deserialization. `Project` builds `RawDocumentBuf` output using `append()` for selective field copying — no `bson::Document` materialization in the pipeline. A `find` terminal `.iter::<T>(&txn)` deserializes each document into `T`, or `.iter_raw(&txn)` yields `RawDocumentBuf` directly with no deserialization. For distinct queries, the pipeline emits a single `RawBson::Array` — Sort and Limit handle arrays natively by sorting/slicing elements in-place.

@@ -23,6 +23,7 @@ pub enum Plan {
     /// failing on a duplicate key. Yields the inserted documents.
     Insert {
         collection: CollectionRef,
+        hooks: WriteHooks,
         source: Node,
     },
 
@@ -38,6 +39,7 @@ pub enum Plan {
     Update {
         collection: CollectionRef,
         assignments: Vec<slate_ast::Assignment>,
+        hooks: WriteHooks,
         source: Node,
     },
 
@@ -46,6 +48,7 @@ pub enum Plan {
     Replace {
         collection: CollectionRef,
         replacement: RawDocumentBuf,
+        hooks: WriteHooks,
         source: Node,
     },
 
@@ -63,15 +66,30 @@ pub enum Plan {
     /// Upsert each document yielded by `source`: insert if absent, else
     /// `Replace`/`Merge` the existing document. Fires `inserting`/`inserted`
     /// or `updating`/`updated` triggers depending on the per-document runtime
-    /// outcome (which is why triggers stay internal here). Yields the written
-    /// docs. Each `(trigger_name, native_function_name)` binding is resolved by
-    /// the executor against the live trigger bag.
+    /// outcome (which is why its after-triggers are in `hooks` too, not in a
+    /// [`Plan::Trigger`] wrapper). Yields the written docs.
     Upsert {
         collection: CollectionRef,
         mode: UpsertMode,
-        triggers: Vec<(String, String)>,
+        hooks: WriteHooks,
         source: Node,
     },
+}
+
+/// The hooks a write runs itself, once it has built the document it will store:
+/// validate that document, then fire the before-triggers, then write.
+///
+/// They belong to the write rather than to nodes in its `source` because only the
+/// write knows the final document. Each entry is a binding —
+/// `(hook_name, native_function_name)` — the executor resolves against the live
+/// bag once per statement.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WriteHooks {
+    /// Run on the final document; any rejection aborts the write.
+    pub validators: Vec<(String, String)>,
+    /// Fired with the before action. [`Plan::Upsert`] also fires these after the
+    /// write; the other writes use a [`Plan::Trigger`] wrapper for that.
+    pub triggers: Vec<(String, String)>,
 }
 
 /// How a binding-aware node ([`Node::Filter`], [`Node::Project`],
@@ -440,7 +458,7 @@ pub enum Node {
         source: Box<Node>,
     },
 
-    /// Before-mutation trigger tap: fire `triggers` with `action` on each
+    /// Before-delete trigger tap (other writes carry [`WriteHooks`]): fire `triggers` with `action` on each
     /// document as a side effect, passing the document through unchanged. Each
     /// entry is a binding — `(trigger_name, native_function_name)` — the executor
     /// resolves against the live trigger bag.
@@ -448,15 +466,6 @@ pub enum Node {
         cf: String,
         action: String,
         triggers: Vec<(String, String)>,
-        source: Box<Node>,
-    },
-
-    /// Validation gate: run `validators` on each document; error if any rejects.
-    /// Passes the document through on success. Each entry is a binding —
-    /// `(validator_name, native_function_name)` — the executor resolves against
-    /// the live validator bag, exactly as the trigger nodes resolve theirs.
-    Validate {
-        validators: Vec<(String, String)>,
         source: Box<Node>,
     },
 

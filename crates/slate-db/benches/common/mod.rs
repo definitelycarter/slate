@@ -137,7 +137,7 @@ fn accept_all(_: &ValidatorCtx<'_>) -> Result<Verdict, ValidatorError> {
 /// An engine with the collection `bench`, optionally guarded by one bound
 /// pass-through native validator (`accept_all`). `validated == true` is the
 /// `native` arm of the insert-validator bench; `false` is the `none` baseline —
-/// the same inserts with no `Node::Validate` wrapper.
+/// the same inserts with no validators to run.
 pub fn insert_validator_engine(validated: bool) -> Database<MemoryStore> {
     let mut builder = db_builder();
     if validated {

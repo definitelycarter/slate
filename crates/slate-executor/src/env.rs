@@ -84,13 +84,13 @@ pub struct ExecEnv<'a> {
     /// collection has no bindings, so any `udf.*` reference there is unbound.
     pub(crate) udf_bindings: Option<Rc<HashMap<String, String>>>,
     /// The live, database-scoped validator bag, borrowed from the transaction for
-    /// the life of the query (treated like `udf`). The `Validate` node resolves
+    /// the life of the query (treated like `udf`). The write nodes resolve
     /// each bound validator's native name against it at fire time. `None` (the
     /// default) skips validation — the write path always attaches it.
     pub(crate) validator: Option<&'a ValidatorBag>,
     /// The live, database-scoped trigger bag, borrowed from the transaction for
     /// the life of the query (treated like `validator`). The `Trigger` and
-    /// `Upsert` nodes resolve each bound trigger's native name against it once per
+    /// write nodes resolve each bound trigger's native name against it once per
     /// query, at fire time. `None` (the default) skips triggers — the write path
     /// always attaches it.
     pub(crate) trigger: Option<&'a TriggerBag>,
@@ -156,14 +156,14 @@ impl<'a> ExecEnv<'a> {
         self
     }
 
-    /// Attach the live validator bag, consulted by the `Validate` node to resolve
+    /// Attach the live validator bag, consulted by the write nodes to resolve
     /// bound validators. `None` (the default) skips validation.
     pub fn with_validator(mut self, validator: Option<&'a ValidatorBag>) -> Self {
         self.validator = validator;
         self
     }
 
-    /// Attach the live trigger bag, consulted by the `Trigger`/`Upsert` nodes to
+    /// Attach the live trigger bag, consulted by the `Trigger` and write nodes to
     /// resolve bound triggers. `None` (the default) skips triggers.
     pub fn with_trigger(mut self, trigger: Option<&'a TriggerBag>) -> Self {
         self.trigger = trigger;

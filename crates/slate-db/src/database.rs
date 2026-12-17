@@ -724,11 +724,11 @@ pub struct Transaction<'db, S: Store + 'db> {
     /// Consulted at `compile` to resolve `udf.*` references.
     udf_bag: &'db UdfBag,
     /// The database's validator bag, borrowed for the life of the transaction
-    /// (like `udf_bag`). The `Validate` node resolves each bound validator's
-    /// native name against it at fire time.
+    /// (like `udf_bag`). The write nodes resolve each bound validator's native
+    /// name against it once per statement.
     validator_bag: &'db ValidatorBag,
     /// The database's trigger bag, borrowed for the life of the transaction (like
-    /// `validator_bag`). The `Trigger`/`Upsert` nodes resolve each bound trigger's
+    /// `validator_bag`). The `Trigger` and write nodes resolve each bound trigger's
     /// native name against it at fire time.
     trigger_bag: &'db TriggerBag,
     snapshot: Option<Arc<HookSnapshot>>,
