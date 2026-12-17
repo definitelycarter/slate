@@ -89,11 +89,31 @@ setsid nohup tools/bench/run.py > target/bench.md 2> target/bench.log &
 - **Full runs** use the last release tag (`v1.2.3` or `1.2.3`). Until there is one, they use the commit in `tools/bench/baseline-commit`. They include RocksDB.
 - **Leftovers:** it removes its own worktrees, even when stopped with `kill`. After a crash or `kill -9`, look for leftovers with `git worktree list`, under `target/bench-runner/`.
 
+### Compare two commits, or run only some benchmarks
+
+`--compare OLD NEW` benchmarks two local commits (branches, tags or hashes) with the same alternating schedule and report as a PR. It fetches nothing and calls no GitHub API: it prints the report and saves it in `target/bench-runner/reports/compare-*.md`. Without `--bench`, the map picks harnesses from the files changed between the two commits, as for a PR.
+
+With `--compare` or `--full`, three options narrow the run. They are refused with `--pr` and with no mode, so a labelled PR is never marked `bench-done` from a partial run.
+
+```bash
+tools/bench/run.py --compare main my-branch                       # what the map selects
+tools/bench/run.py --compare main my-branch --bench slate-db/find # only this harness; repeat for more
+tools/bench/run.py --compare main HEAD --bench find --filter 'sort/' --quick
+tools/bench/run.py --full --bench slate-db/write                  # main against the release, one harness
+```
+
+- `--bench HARNESS`: a harness id (`slate-db/find`), or a bare bench name (`find`) when only one crate has it. Names are checked against the current checkout; a harness missing from either commit is listed under "Not compared". To run what the map gives some files, pass each id `--select` prints.
+- `--filter REGEX`: criterion's own filter, passed to every harness run. Only cases whose id matches are measured. A harness where nothing matches fails with "produced no results".
+- `--quick`: two alternating rounds (`old new new old`), 4 runs instead of 7. Noise is still measured, from two old runs instead of four, so it is less reliable.
+- The report says what was narrowed. Comparing a commit with itself (`--compare HEAD HEAD --bench find`) is an A/A run: every change is noise.
+
+The lock and the busy-machine checks apply as for PRs.
+
 After changing the script or the map, run `python3 -m unittest discover tools/bench`.
 
 ## 3. Manual before/after, for urgent cases
 
-Use this when a result can't wait for the label, such as a suspected regression in a fix that must merge now. Pick harnesses from the map.
+Use this when a result can't wait for the label, such as a suspected regression in a fix that must merge now. Pick harnesses from the map. `tools/bench/run.py --compare` (§2) does the steps below for you, with alternating runs and a noise estimate; do them by hand only when you need criterion's own output.
 
 Use criterion's `--save-baseline` to compare two commits. Share criterion's results folder between the two worktrees, but **never share a target directory**: cargo can't tell the two copies apart and may run the old binary for both.
 
