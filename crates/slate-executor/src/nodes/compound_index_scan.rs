@@ -23,13 +23,24 @@
 //! trailing range — with the same coercing, type-bracketed comparator `WHERE`
 //! uses ([`slate_eval::compare_bson`]), so the compound index can't drift from a
 //! full scan + residual filter.
+//!
+//! ## Null and undefined components
+//!
+//! Every document has an entry in every compound index (Cosmos DB parity). A
+//! null component is stored as null; a missing, array, sub-document or unkeyable
+//! component as the *undefined* marker. The recheck fails an undefined component
+//! against every comparison, and null against every comparison with a non-null
+//! literal (the planner never seeks on null). A covering scan can't rebuild an
+//! undefined component — it may be an array or a sub-document — so for such an
+//! entry it fetches the document instead of synthesizing a row.
 
 use std::cmp::Ordering;
 
 use bson::raw::CString;
 use bson::{Bson, RawBson, RawDocumentBuf};
 use slate_engine::{
-    Catalog, CompoundRange, CompoundTail, EngineError, EngineTransaction, IndexEntry,
+    Catalog, CollectionHandle, CompoundRange, CompoundTail, EngineError, EngineTransaction,
+    IndexEntry,
 };
 use slate_eval::compare_bson;
 use slate_planner::{CollectionRef, CompoundScanRange, CompoundScanTail, ScanDirection};
@@ -42,10 +53,10 @@ use crate::{ExecError, ValueIter};
 /// doc-id rides under the (always top-level) `pk_path`. Component paths are merged
 /// into one nested tree first — so `(user.id, user.name)` becomes a single
 /// `{user: {id, name}}` rather than two conflicting `user` keys — then serialized
-/// into the append-only `RawDocumentBuf`. A component absent from the entry
-/// (`component_value` → `None`, e.g. a sparse trailing field) is simply omitted,
-/// matching a missing field in the fetched document. The planner proved the query
-/// reads nothing but these components and the pk, so the row is a drop-in.
+/// into the append-only `RawDocumentBuf`. The caller fetches the document
+/// instead when a component is undefined; a null component becomes `null`. The
+/// planner proved the query reads nothing but these components and the pk, so
+/// the row is a drop-in.
 fn synthesize_row(
     entry: &IndexEntry,
     components: &[String],
@@ -66,6 +77,20 @@ fn synthesize_row(
         doc.append(pk_key, entry.doc_id()?);
     }
     Ok(RawBson::Document(doc))
+}
+
+/// Fetch the document an entry points at, for a covering scan whose entry has an
+/// undefined component (which the entry alone can't rebuild). `None` when the
+/// document is gone, matching `KeyLookup`.
+fn fetch_document<T: EngineTransaction>(
+    txn: &T,
+    handle: &CollectionHandle<T::Cf>,
+    entry: &IndexEntry,
+) -> Result<Option<RawBson>, EngineError> {
+    let id = entry.doc_id()?;
+    Ok(txn
+        .get(handle, &id.as_raw_bson_ref())?
+        .map(RawBson::Document))
 }
 
 /// An intermediate node while merging dotted component paths that share a prefix,
@@ -138,8 +163,9 @@ impl CompoundFilter {
     }
 
     /// Whether the pre-decoded components satisfy the compound predicate.
-    /// `components[idx]` is component `idx`'s stored value (`None` if absent).
-    /// A missing or non-comparable component fails the check (drops the row).
+    /// `components[idx]` is component `idx`'s stored value (`None` if absent or
+    /// undefined). A missing, undefined or non-comparable component fails the
+    /// check (drops the row).
     fn keeps(&self, components: &[Option<Bson>]) -> bool {
         // Every leading equality must match exactly.
         for (idx, want) in self.eq_prefix.iter().enumerate() {
@@ -217,6 +243,9 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     let reverse = matches!(direction, ScanDirection::Reverse);
 
     let mut iter = txn.scan_compound_index(&handle, &field, engine_range, reverse)?;
+    // A covering scan also fetches the document for an entry with an undefined
+    // component, so it keeps the handle.
+    let fetch_handle = covering.as_ref().map(|_| handle);
     let mut count = 0usize;
     let mut done = false;
 
@@ -245,6 +274,8 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
                 Vec::with_capacity(post_filter.component_count());
             for idx in 0..post_filter.component_count() {
                 match entry.component_value(idx) {
+                    // An undefined component fails every comparison.
+                    Ok(Some(RawBson::Undefined)) => components.push(None),
                     // A value the high-level model can't represent becomes `None`,
                     // which fails the recheck and drops the row — the same
                     // not-comparable handling `index_scan` uses (`_ => continue`),
@@ -270,21 +301,33 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
                 done = true;
                 return None;
             }
-            count += 1;
 
-            // Covering: emit the synthesized `{components…, pk}` row; otherwise the
-            // bare doc-id for the paired `KeyLookup` to fetch.
-            let yielded = match (covering.as_deref(), pk_path.as_deref()) {
-                (Some(components), Some(pk)) => synthesize_row(&entry, components, pk),
-                _ => entry.doc_id(),
+            // Covering: emit the synthesized `{components…, pk}` row, or the
+            // fetched document when a component is undefined; otherwise the bare
+            // doc-id for the paired `KeyLookup` to fetch.
+            let yielded = match (covering.as_deref(), pk_path.as_deref(), &fetch_handle) {
+                (Some(components), Some(pk), Some(handle)) => {
+                    if (0..components.len()).any(|idx| entry.component_is_undefined(idx)) {
+                        fetch_document(txn, handle, &entry)
+                    } else {
+                        synthesize_row(&entry, components, pk).map(Some)
+                    }
+                }
+                _ => entry.doc_id().map(Some),
             };
-            return match yielded {
-                Ok(row) => Some(Ok(Some(row))),
+            let row = match yielded {
+                Ok(Some(row)) => row,
+                // A dangling entry (its document is gone) yields nothing, as
+                // `KeyLookup` drops it.
+                Ok(None) => continue,
                 Err(e) => {
                     done = true;
-                    Some(Err(ExecError::Engine(e)))
+                    return Some(Err(ExecError::Engine(e)));
                 }
             };
+
+            count += 1;
+            return Some(Ok(Some(row)));
         }
         done = true;
         None
@@ -305,6 +348,19 @@ mod tests {
     /// holding documents that exercise the leading-string over-read (`active` vs
     /// `active2`) and the trailing range.
     fn seeded_orders() -> KvEngine<MemoryStore> {
+        orders_with(&[
+            rawdoc! { "_id": "a", "status": "active", "created_at": 10 },
+            rawdoc! { "_id": "b", "status": "active", "created_at": 20 },
+            rawdoc! { "_id": "c", "status": "active", "created_at": 30 },
+            // "active2" shares the "active" byte prefix — the seek over-reads
+            // it, the recheck must drop it.
+            rawdoc! { "_id": "d", "status": "active2", "created_at": 15 },
+            rawdoc! { "_id": "e", "status": "archived", "created_at": 25 },
+        ])
+    }
+
+    /// `orders` with the `["status", "created_at"]` index, holding `docs`.
+    fn orders_with(docs: &[RawDocumentBuf]) -> KvEngine<MemoryStore> {
         let engine = KvEngine::new(MemoryStore::new());
         {
             let txn = engine.begin(false).unwrap();
@@ -321,16 +377,8 @@ mod tests {
         {
             let txn = engine.begin(false).unwrap();
             let handle = txn.collection(DEFAULT_CF, "orders").unwrap();
-            for doc in [
-                rawdoc! { "_id": "a", "status": "active", "created_at": 10 },
-                rawdoc! { "_id": "b", "status": "active", "created_at": 20 },
-                rawdoc! { "_id": "c", "status": "active", "created_at": 30 },
-                // "active2" shares the "active" byte prefix — the seek over-reads
-                // it, the recheck must drop it.
-                rawdoc! { "_id": "d", "status": "active2", "created_at": 15 },
-                rawdoc! { "_id": "e", "status": "archived", "created_at": 25 },
-            ] {
-                txn.put(&handle, &doc).unwrap();
+            for doc in docs {
+                txn.put(&handle, doc).unwrap();
             }
             txn.commit().unwrap();
         }
@@ -349,7 +397,10 @@ mod tests {
     }
 
     fn scan_ids(range: CompoundScanRange) -> Vec<RawBson> {
-        let engine = seeded_orders();
+        scan_ids_in(&seeded_orders(), range)
+    }
+
+    fn scan_ids_in(engine: &KvEngine<MemoryStore>, range: CompoundScanRange) -> Vec<RawBson> {
         let txn = engine.begin(true).unwrap();
         let identity =
             slate_engine::join_index_fields(&["status".to_string(), "created_at".to_string()]);
@@ -416,7 +467,13 @@ mod tests {
     /// Collect the synthesized documents a covering compound scan emits for
     /// `range`, covering the two components `["status", "created_at"]`.
     fn scan_covering(range: CompoundScanRange) -> Vec<RawDocumentBuf> {
-        let engine = seeded_orders();
+        scan_covering_in(&seeded_orders(), range)
+    }
+
+    fn scan_covering_in(
+        engine: &KvEngine<MemoryStore>,
+        range: CompoundScanRange,
+    ) -> Vec<RawDocumentBuf> {
         let txn = engine.begin(true).unwrap();
         let components = vec!["status".to_string(), "created_at".to_string()];
         let identity = slate_engine::join_index_fields(&components);
@@ -480,6 +537,143 @@ mod tests {
             .map(|d| d.get_str("_id").unwrap().to_string())
             .collect();
         assert_eq!(ids, vec!["b", "c"]);
+    }
+
+    // ── Null and undefined components ────────────────────────────────────────
+
+    /// Documents whose `created_at` is missing, null, an array or a
+    /// sub-document, next to ones with a number, plus one with no `status`.
+    fn orders_with_gaps() -> KvEngine<MemoryStore> {
+        orders_with(&[
+            rawdoc! { "_id": "num", "status": "active", "created_at": 10 },
+            rawdoc! { "_id": "missing", "status": "active", "note": "m" },
+            rawdoc! { "_id": "null", "status": "active", "created_at": RawBson::Null },
+            rawdoc! { "_id": "array", "status": "active", "created_at": [10] },
+            rawdoc! { "_id": "subdoc", "status": "active", "created_at": { "t": 10 } },
+            rawdoc! { "_id": "no_status", "created_at": 10 },
+        ])
+    }
+
+    fn active() -> Vec<bson::Bson> {
+        vec![bson::Bson::String("active".into())]
+    }
+
+    #[test]
+    fn prefix_scan_keeps_documents_missing_a_later_component() {
+        let mut ids = scan_ids_in(
+            &orders_with_gaps(),
+            CompoundScanRange {
+                eq_prefix: active(),
+                tail: CompoundScanTail::Unbounded,
+            },
+        );
+        ids.sort_by_key(|v| format!("{v:?}"));
+        assert_eq!(
+            ids,
+            vec![
+                id("array"),
+                id("missing"),
+                id("null"),
+                id("num"),
+                id("subdoc")
+            ]
+        );
+    }
+
+    #[test]
+    fn null_and_undefined_fail_every_comparison() {
+        let engine = orders_with_gaps();
+        let n = |v: i32| bson::Bson::Int32(v);
+        for tail in [
+            CompoundScanTail::Eq(n(10)),
+            CompoundScanTail::Range {
+                lower: Some((n(0), true)),
+                upper: None,
+            },
+            CompoundScanTail::Range {
+                lower: None,
+                upper: Some((n(100), true)),
+            },
+            CompoundScanTail::Range {
+                lower: Some((n(0), false)),
+                upper: Some((n(100), false)),
+            },
+        ] {
+            let ids = scan_ids_in(
+                &engine,
+                CompoundScanRange {
+                    eq_prefix: active(),
+                    tail,
+                },
+            );
+            assert_eq!(ids, vec![id("num")]);
+        }
+        // A string range on the same component matches none of them either.
+        let ids = scan_ids_in(
+            &engine,
+            CompoundScanRange {
+                eq_prefix: active(),
+                tail: CompoundScanTail::Range {
+                    lower: None,
+                    upper: Some((bson::Bson::String("zzz".into()), true)),
+                },
+            },
+        );
+        assert!(ids.is_empty(), "{ids:?}");
+        // An undefined leading component fails a leading range too.
+        let ids = scan_ids_in(
+            &engine,
+            CompoundScanRange {
+                eq_prefix: Vec::new(),
+                tail: CompoundScanTail::Range {
+                    lower: Some((bson::Bson::String(String::new()), true)),
+                    upper: None,
+                },
+            },
+        );
+        assert_eq!(ids.len(), 5, "every doc with a status: {ids:?}");
+        assert!(!ids.contains(&id("no_status")));
+    }
+
+    #[test]
+    fn covering_fetches_documents_with_an_undefined_component() {
+        let mut docs = scan_covering_in(
+            &orders_with_gaps(),
+            CompoundScanRange {
+                eq_prefix: active(),
+                tail: CompoundScanTail::Unbounded,
+            },
+        );
+        docs.sort_by_key(|d| d.get_str("_id").unwrap().to_string());
+        let by_id = |want: &str| {
+            docs.iter()
+                .find(|d| d.get_str("_id").unwrap() == want)
+                .unwrap_or_else(|| panic!("no row {want}: {docs:?}"))
+        };
+        // Synthesized from the entry: a number and a null.
+        assert_eq!(
+            by_id("num"),
+            &rawdoc! { "status": "active", "created_at": 10, "_id": "num" }
+        );
+        assert_eq!(
+            by_id("null"),
+            &rawdoc! { "status": "active", "created_at": RawBson::Null, "_id": "null" }
+        );
+        // Fetched: the entry can't rebuild a missing, array or sub-document
+        // component, so the row is the stored document (`note` included).
+        assert_eq!(
+            by_id("missing"),
+            &rawdoc! { "_id": "missing", "status": "active", "note": "m" }
+        );
+        assert_eq!(
+            by_id("array"),
+            &rawdoc! { "_id": "array", "status": "active", "created_at": [10] }
+        );
+        assert_eq!(
+            by_id("subdoc"),
+            &rawdoc! { "_id": "subdoc", "status": "active", "created_at": { "t": 10 } }
+        );
+        assert_eq!(docs.len(), 5);
     }
 
     #[test]

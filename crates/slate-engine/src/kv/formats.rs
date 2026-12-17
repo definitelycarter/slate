@@ -46,7 +46,11 @@ use super::transaction::KvTransaction;
 ///   single-field, non-multikey index path is an array (which the scalar index
 ///   holds no entry for). Additive; the v1 → v2 step derives them from the
 ///   records (see [`super::migrate`]).
-pub(crate) const INDEX_ENCODING_VERSION: u8 = 2;
+/// - `3` — compound index entries are no longer sparse: every document gets
+///   one, with a null component indexed as null and a missing / array /
+///   sub-document one as an *undefined* marker (Cosmos DB parity). The v2 → v3
+///   step rebuilds each compound index's entries from the records.
+pub(crate) const INDEX_ENCODING_VERSION: u8 = 3;
 
 /// Current catalog format version. Bumped whenever the catalog layout
 /// (`CollectionMeta`, the index-config value) changes in a way an older binary

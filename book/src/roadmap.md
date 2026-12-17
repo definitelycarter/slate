@@ -128,8 +128,10 @@ uninstrumented:
   keys, leftmost-prefix rule, compound-unique. Programmatic-only:
   `indexes().create(paths, …)` (unique via `IndexOptions::unique()`; no SQL
   `CREATE INDEX` grammar). Identity = component field names joined by `\x01`; the key concatenates
-  per-component sortable values with a trailing `u32` length suffix per string
-  component, so single-field is the byte-identical N=1 case. The planner seeks the
+  per-component sortable values (component boundaries live in the metadata), so
+  single-field is the byte-identical N=1 case. Every document gets one entry, with
+  null and *undefined* markers for null and missing / array / sub-document
+  components (Cosmos DB parity, index-encoding v3). The planner seeks the
   leftmost equality prefix as a conservative superset; the executor rechecks the
   leading equalities + trailing range exactly. Scalar components only — multikey
   (`[]`) components are rejected at creation. Remaining: multikey compound
@@ -335,7 +337,9 @@ Targeted hardening tests, on the memory and redb stores:
   match an unindexed scan for negative and signed-zero numbers, one value at
   three numeric widths, integers past 2^53, NaN, empty strings, NUL and `\x01`
   bytes, unicode and strings past 64 KiB, on single-field and compound indexes
-  (the value in each component). Awkward `_id`s (NUL, `\x01`, empty, unicode,
+  (the value in each component), including compound components that are
+  missing, null, an array or a sub-document, through updates and backfill.
+  Awkward `_id`s (NUL, `\x01`, empty, unicode,
   ints, ObjectIds, past 64 KiB) round-trip through find, indexed update and
   delete.
 - **Error paths** — *covered* (`slate-db/tests/error_paths.rs`). Malformed SQL,
@@ -348,9 +352,6 @@ Targeted hardening tests, on the memory and redb stores:
 Known bugs these found, each pinned by an `#[ignore]`d test until a design
 decision lands:
 
-- A compound index has no entry for a document missing a component (or holding
-  null, an array or a sub-document there), yet the planner serves queries that
-  leave a component unconstrained from it, so those documents drop out.
 - `$inc` on a non-numeric field, and `$push`/`$lpush` onto a non-array, delete
   the field: the `INC`/`RPUSH`/`LPUSH` helpers return `undefined` on a type
   mismatch (documented SQL behavior).

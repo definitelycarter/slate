@@ -597,6 +597,11 @@ fn best_compound_scan(
 ///
 /// Conjuncts already `consumed` by an earlier (higher-priority) source are
 /// skipped, so two index sources never claim the same predicate.
+///
+/// Leaving later components unconstrained is safe because every document has an
+/// entry in a compound index, with a null or *undefined* marker where a
+/// component is null, missing, an array or a sub-document; the executor's
+/// recheck fails those markers against every comparison it applies.
 fn compound_index_scan(
     conjuncts: &[Expression],
     consumed: &[usize],
@@ -909,7 +914,8 @@ fn as_atom(expr: &Expression, alias: &str) -> Option<(String, BinOp, Bson)> {
     // comparison against a null / non-scalar literal can never be answered from it —
     // e.g. `x = null` would scan an index that by construction holds no nulls,
     // returning the wrong rows (the complement). Not sargable → falls back to a
-    // Filter, which evaluates it correctly.
+    // Filter, which evaluates it correctly. A compound index does hold null
+    // components, but serving `= null` from it is out of scope: it stays a Filter.
     is_indexable_scalar(&lit).then_some((path, op, lit))
 }
 

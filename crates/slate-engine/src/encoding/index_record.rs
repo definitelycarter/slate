@@ -163,11 +163,13 @@ impl IndexRecord {
     /// Returns one `IndexRecord` per indexed field value. Each record contains
     /// the encoded index key and metadata (including TTL if present).
     ///
-    /// A compound index identity (one containing the field separator) produces a
-    /// single combined entry per document, sparse: if *any* component field is
-    /// absent (or holds a non-scalar / multikey value), no entry is written —
-    /// matching the leftmost-prefix model, which can only seek a fully-specified
-    /// prefix. Single-field indexes keep their multikey (`[]`) fan-out.
+    /// A compound index identity (one containing the field separator) produces
+    /// exactly one combined entry per document, never none (Cosmos DB parity): a
+    /// null component is indexed as null, and a missing, array, sub-document or
+    /// otherwise unkeyable component as the *undefined* marker (see
+    /// [`compound_entry_values`]). A leftmost-prefix scan that leaves a later
+    /// component unconstrained must still find the document. Single-field
+    /// indexes stay sparse and keep their multikey (`[]`) fan-out.
     pub fn from_document(
         collection: &str,
         indexes: &[String],
@@ -216,11 +218,10 @@ impl IndexRecord {
         let mut entries = Vec::new();
         for field in indexes {
             if field.as_bytes().contains(&key::FIELD_SEP) {
-                if let Some(values) = compound_index_values(field, doc) {
-                    entries.push(IndexRecord::encode_compound(
-                        collection, field, doc_id, &values, ttl_millis,
-                    ));
-                }
+                let values = compound_entry_values(field, doc);
+                entries.push(IndexRecord::encode_compound(
+                    collection, field, doc_id, &values, ttl_millis,
+                ));
                 continue;
             }
             if !tracks_array_values(field) {
@@ -359,13 +360,79 @@ pub(crate) fn last_component_end(metadata: &[u8], n: usize) -> Option<usize> {
     Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)
 }
 
-/// Extract the per-component index values for a compound index, in field order.
+/// Key bytes of an *undefined* compound component: one that is missing, an
+/// array, a sub-document, or a scalar the index can't key (NaN, Decimal128,
+/// binary, …). Its metadata type byte is [`ElementType::Undefined`].
+///
+/// Index keys carry no type tag, so no byte string is outside every type's key
+/// range. `00 00` (and [`NULL_KEY`]) sort below every numeric key — the lowest,
+/// `-inf`, is `00 0F FF …` — below every datetime and ObjectId short of
+/// year −292 million or an all-zero id. It can interleave with `false` and with
+/// strings that start with `\0`, whose bytes are followed directly by the next
+/// component or the doc id. The executor's recheck, not the key order, is what
+/// keeps these entries out of every comparison's results.
+pub(crate) const UNDEFINED_KEY: [u8; 2] = [0x00, 0x00];
+
+/// Key bytes of a *null* compound component; metadata type byte
+/// [`ElementType::Null`]. Sorts just above [`UNDEFINED_KEY`], as in Cosmos DB.
+pub(crate) const NULL_KEY: [u8; 2] = [0x00, 0x01];
+
+/// The index value of an undefined compound component.
+fn undefined_component<'a>() -> BsonValue<'a> {
+    BsonValue {
+        tag: ElementType::Undefined,
+        bytes: std::borrow::Cow::Borrowed(&UNDEFINED_KEY),
+    }
+}
+
+/// The index value of a null compound component.
+fn null_component<'a>() -> BsonValue<'a> {
+    BsonValue {
+        tag: ElementType::Null,
+        bytes: std::borrow::Cow::Borrowed(&NULL_KEY),
+    }
+}
+
+/// The per-component values of a document's compound index entry, in field
+/// order. Every document gets one (Cosmos DB parity):
+///
+/// - a keyable scalar is its index value, numerics re-keyed onto the unified f64
+///   key exactly as the single-field write path does;
+/// - null is [`NULL_KEY`];
+/// - anything else — missing, an array, a sub-document, NaN or another type the
+///   index can't key — is the single [`UNDEFINED_KEY`] marker. Arrays get no
+///   per-element entries.
+fn compound_entry_values<'d>(field: &str, doc: &'d RawDocument) -> Vec<BsonValue<'d>> {
+    key::split_index_fields(field)
+        .iter()
+        .map(|component| compound_component(doc, component))
+        .collect()
+}
+
+/// One component of [`compound_entry_values`].
+fn compound_component<'d>(doc: &'d RawDocument, path: &str) -> BsonValue<'d> {
+    let Some(raw_field) = RawField::get_path(doc.as_bytes(), path) else {
+        return undefined_component();
+    };
+    if raw_field.is_null() {
+        return null_component();
+    }
+    raw_field
+        .value()
+        .and_then(BsonValue::from_raw_bson_ref)
+        .and_then(BsonValue::into_index_value)
+        .unwrap_or_else(undefined_component)
+}
+
+/// Extract the per-component values for a *unique* compound index, in field
+/// order.
 ///
 /// Returns `None` (no entry) if any component is absent or resolves to a
-/// non-scalar / multikey value — the sparse, fully-specified-prefix rule. Each
+/// non-scalar / multikey value — unique compound keys stay sparse (whether a
+/// missing value should count as null there is a separate decision). Each
 /// component is re-keyed onto the unified numeric f64 key, matching the
 /// single-field write path.
-fn compound_index_values(field: &str, doc: &RawDocument) -> Option<Vec<BsonValue<'static>>> {
+fn compound_unique_values(field: &str, doc: &RawDocument) -> Option<Vec<BsonValue<'static>>> {
     let mut values = Vec::new();
     for component in key::split_index_fields(field) {
         // A compound component must be a single scalar — a multikey path would
@@ -440,7 +507,7 @@ pub fn unique_entries_from_document(
             // Compound unique index: concatenate each component's `[type][value]`
             // block into one `u` key, enforcing uniqueness of the *combination*.
             // Sparse: a missing/multikey component yields no entry.
-            if let Some(values) = compound_index_values(path, doc) {
+            if let Some(values) = compound_unique_values(path, doc) {
                 let mut keyed_value = Vec::new();
                 for val in &values {
                     keyed_value.push(val.tag as u8);
@@ -939,15 +1006,118 @@ mod tests {
         assert_eq!(parsed.doc_id().unwrap(), doc_id);
     }
 
-    #[test]
-    fn compound_missing_component_yields_no_entry() {
-        // No `created_at` → the sparse rule produces no compound entry.
-        let doc = bson::rawdoc! { "_id": "d1", "status": "active" };
+    /// The per-component `(type byte, key bytes)` of a document's single
+    /// compound entry on `fields`.
+    fn compound_components(doc: &RawDocument, fields: &[&str]) -> Vec<(u8, Vec<u8>)> {
         let doc_id = str_id("d1");
-        let indexes = vec![compound_identity(&["status", "created_at"])];
+        let indexes = vec![compound_identity(fields)];
+        let entries = IndexRecord::from_document("k", &indexes, doc, &doc_id, None);
+        assert_eq!(entries.len(), 1, "exactly one compound entry: {doc:?}");
+        let entry = &entries[0];
+        let n = fields.len();
+        let meta = entry.metadata();
+        let mut start = 0usize;
+        let mut out = Vec::new();
+        for k in 0..n {
+            let at = n + 4 * k;
+            let end = u32::from_le_bytes(meta[at..at + 4].try_into().unwrap()) as usize;
+            out.push((meta[k], entry.value_bytes()[start..end].to_vec()));
+            start = end;
+        }
+        // The doc id still decodes after the markers.
+        assert_eq!(entry.doc_id().unwrap(), doc_id);
+        out
+    }
 
-        let entries = IndexRecord::from_document("orders", &indexes, &doc, &doc_id, None);
-        assert!(entries.is_empty());
+    #[test]
+    fn compound_missing_null_and_nonscalar_components_get_markers() {
+        let undefined = (ElementType::Undefined as u8, UNDEFINED_KEY.to_vec());
+        let null = (ElementType::Null as u8, NULL_KEY.to_vec());
+        let cases: Vec<(bson::RawDocumentBuf, (u8, Vec<u8>))> = vec![
+            (bson::rawdoc! { "_id": "d1", "v": 1 }, undefined.clone()),
+            (
+                bson::rawdoc! { "_id": "d1", "v": 1, "g": bson::RawBson::Null },
+                null,
+            ),
+            (
+                bson::rawdoc! { "_id": "d1", "v": 1, "g": [5] },
+                undefined.clone(),
+            ),
+            (
+                bson::rawdoc! { "_id": "d1", "v": 1, "g": [] },
+                undefined.clone(),
+            ),
+            (
+                bson::rawdoc! { "_id": "d1", "v": 1, "g": { "x": 1 } },
+                undefined.clone(),
+            ),
+            (
+                bson::rawdoc! { "_id": "d1", "v": 1, "g": f64::NAN },
+                undefined,
+            ),
+        ];
+        let one = BsonValue::from_bson(&bson::Bson::Int32(1))
+            .unwrap()
+            .into_index_value()
+            .unwrap();
+        let one = (ElementType::Int32 as u8, one.bytes.to_vec());
+        for (doc, marker) in cases {
+            // The marker sits in whichever position the component has.
+            assert_eq!(
+                compound_components(&doc, &["v", "g"]),
+                vec![one.clone(), marker.clone()],
+                "{doc:?}"
+            );
+            assert_eq!(
+                compound_components(&doc, &["g", "v"]),
+                vec![marker, one.clone()],
+                "{doc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compound_entry_for_document_missing_every_component() {
+        let doc = bson::rawdoc! { "_id": "d1" };
+        let undefined = (ElementType::Undefined as u8, UNDEFINED_KEY.to_vec());
+        assert_eq!(
+            compound_components(&doc, &["a", "b.c"]),
+            vec![undefined.clone(), undefined]
+        );
+    }
+
+    #[test]
+    fn markers_sort_below_every_numeric_key() {
+        let lowest = super::super::numeric_key::encode_index_f64(f64::NEG_INFINITY).unwrap();
+        // Whatever follows a marker (another component, or a doc id), it stays
+        // below the lowest number.
+        for marker in [UNDEFINED_KEY, NULL_KEY] {
+            let mut followed = marker.to_vec();
+            followed.extend_from_slice(&[0xFF; 8]);
+            assert!(followed.as_slice() < lowest.as_slice());
+        }
+        assert!(UNDEFINED_KEY < NULL_KEY);
+    }
+
+    #[test]
+    fn unique_compound_stays_sparse() {
+        // Unique compound keys keep the sparse rule: a missing or null component
+        // writes no `u` entry.
+        let doc_id = str_id("d1");
+        let identity = compound_identity(&["org_id", "email"]);
+        for doc in [
+            bson::rawdoc! { "_id": "d1", "org_id": "acme" },
+            bson::rawdoc! { "_id": "d1", "org_id": "acme", "email": bson::RawBson::Null },
+            bson::rawdoc! { "_id": "d1", "org_id": "acme", "email": ["x"] },
+        ] {
+            let entries = unique_entries_from_document(
+                "members",
+                std::slice::from_ref(&identity),
+                &doc,
+                &doc_id,
+            );
+            assert!(entries.is_empty(), "{doc:?}");
+        }
     }
 
     #[test]
@@ -1059,11 +1229,10 @@ mod tests {
         let mut entries = Vec::new();
         for field in indexes {
             if field.as_bytes().contains(&key::FIELD_SEP) {
-                if let Some(values) = compound_index_values(field, doc) {
-                    entries.push(IndexRecord::encode_compound(
-                        collection, field, doc_id, &values, ttl_millis,
-                    ));
-                }
+                let values = compound_entry_values(field, doc);
+                entries.push(IndexRecord::encode_compound(
+                    collection, field, doc_id, &values, ttl_millis,
+                ));
                 continue;
             }
             for val in bson_value::extract_all(doc, field) {

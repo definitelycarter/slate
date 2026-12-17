@@ -15,12 +15,18 @@
 //! additive — a v1 store's `i` entries are already correct — so the v1 → v2 step
 //! only derives the markers from the records; a v0 store gets the full reindex,
 //! which builds them too.
+//!
+//! Version 3 gives every document an entry in every compound index (null as
+//! null, missing / array / sub-document as an undefined marker), where v2 wrote
+//! none for a document missing a component. A v1 or v2 store rebuilds just its
+//! compound entries from the records; single-field entries are unchanged.
 
 use std::borrow::Cow;
 
 use slate_store::{Store, Transaction};
 
 use crate::encoding::index_record::array_markers_from_document;
+use crate::encoding::key::FIELD_SEP;
 use crate::encoding::{IndexRecord, Key, KeyPrefix, Record};
 use crate::error::EngineError;
 use crate::traits::{Engine, EngineTransaction};
@@ -73,7 +79,8 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
     /// Bring every collection (across all CFs) up to the current index
     /// encoding and stamp the version. Assumes the caller has already checked the
     /// version is behind: a v0 store is fully reindexed (string-boundary fix plus
-    /// array markers); a v1 store only gains its array markers.
+    /// array markers); a v1 store gains its array markers; a v1 or v2 store has
+    /// its compound index entries rebuilt.
     pub(crate) fn run_index_encoding_migration(&self) -> Result<(), EngineError> {
         let from = self.index_encoding_version()?;
         let sys = self.sys_cf()?;
@@ -92,8 +99,13 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         for (cf, name) in &collections {
             if from == 0 {
                 self.reindex_collection_indexes(cf, name)?;
-            } else {
+                continue;
+            }
+            if from < 2 {
                 self.rebuild_array_markers(cf, name)?;
+            }
+            if from < 3 {
+                self.rebuild_compound_index_entries(cf, name)?;
             }
         }
 
@@ -189,6 +201,52 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             for marker in array_markers_from_document(name, &paths, doc, &doc_id) {
                 self.txn.put(&cf_handle, &marker, &[])?;
             }
+        }
+        Ok(())
+    }
+
+    /// Drop and rebuild a collection's compound index entries from its records,
+    /// leaving single-field `i` entries, array markers and `u` entries alone. The
+    /// v2 → v3 migration step: v2 wrote no compound entry for a document missing
+    /// a component, v3 writes one for every document.
+    pub(crate) fn rebuild_compound_index_entries(
+        &self,
+        cf: &str,
+        name: &str,
+    ) -> Result<(), EngineError> {
+        let compound: Vec<String> = self
+            .load_indexes(cf, name)?
+            .into_iter()
+            .map(|spec| spec.path)
+            .filter(|path| path.as_bytes().contains(&FIELD_SEP))
+            .collect();
+        if compound.is_empty() {
+            return Ok(());
+        }
+        let cf_handle = self.txn.cf(cf)?;
+        for path in &compound {
+            let pre = KeyPrefix::IndexField(Cow::Borrowed(name), Cow::Borrowed(path)).encode();
+            self.delete_prefix(&cf_handle, &pre)?;
+        }
+
+        let rec_prefix = KeyPrefix::Record(Cow::Borrowed(name)).encode();
+        let records: Vec<(Vec<u8>, Vec<u8>)> = self
+            .txn
+            .scan_prefix(&cf_handle, &rec_prefix)?
+            .collect::<Result<_, _>>()?;
+        for (key_bytes, value_bytes) in records {
+            let Some(Key::Record(_, doc_id)) = Key::decode(&key_bytes) else {
+                continue;
+            };
+            let record = Record::from_bytes(value_bytes)?;
+            let ttl = record.ttl_millis();
+            let doc = record.doc()?;
+            let entries = IndexRecord::from_document(name, &compound, doc, &doc_id, ttl);
+            let refs: Vec<(&[u8], &[u8])> = entries
+                .iter()
+                .map(|e| (e.key_bytes(), e.metadata()))
+                .collect();
+            self.txn.put_batch(&cf_handle, &refs)?;
         }
         Ok(())
     }
@@ -409,6 +467,96 @@ mod tests {
             assert_eq!(got, 2);
             tx.rollback().unwrap();
         }
+    }
+
+    /// A v2 store wrote no compound entry for a document missing a component (or
+    /// holding null, an array or a sub-document there). Opening it rebuilds the
+    /// compound entries so every document has one, and then verifies clean.
+    #[test]
+    fn migrate_v2_rebuilds_sparse_compound_entries() {
+        use crate::traits::{CompoundRange, CompoundTail};
+
+        let engine = KvEngine::new(MemoryStore::new());
+        engine.migrate_index_encoding().unwrap();
+        let fields = ["v".to_string(), "g".to_string()];
+        let identity = crate::encoding::key::join_index_fields(&fields);
+        let docs = [
+            bson::rawdoc! { "_id": "full", "v": 1, "g": 5 },
+            bson::rawdoc! { "_id": "no_g", "v": 1 },
+            bson::rawdoc! { "_id": "null_g", "v": 1, "g": bson::RawBson::Null },
+            bson::rawdoc! { "_id": "array_g", "v": 1, "g": [5] },
+            bson::rawdoc! { "_id": "doc_g", "v": 1, "g": { "x": 1 } },
+            bson::rawdoc! { "_id": "no_v", "g": 5 },
+        ];
+        {
+            let tx = engine.begin(false).unwrap();
+            tx.create_collection(DEFAULT_CF, "c", &CreateCollectionOptions::default())
+                .unwrap();
+            tx.create_compound_index(DEFAULT_CF, "c", &fields).unwrap();
+            tx.create_index(DEFAULT_CF, "c", "g").unwrap();
+            let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+            for doc in &docs {
+                tx.put(&handle, doc).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // Simulate a v2 store: drop every compound entry with a null or
+        // undefined component, and stamp version 2.
+        {
+            let tx = engine.begin(false).unwrap();
+            let cf = tx.txn.cf(DEFAULT_CF).unwrap();
+            let prefix =
+                KeyPrefix::IndexField(Cow::Borrowed("c"), Cow::Borrowed(&identity)).encode();
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = tx
+                .txn
+                .scan_prefix(&cf, &prefix)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(entries.len(), docs.len());
+            for (key, meta) in entries {
+                let marker = meta[..2]
+                    .iter()
+                    .any(|&t| t == ElementType::Null as u8 || t == ElementType::Undefined as u8);
+                if marker {
+                    tx.txn.delete(&cf, &key).unwrap();
+                }
+            }
+            let sys = tx.sys_cf().unwrap();
+            tx.txn
+                .put(&sys, Format::IndexEncoding.sys_key(), &[2])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let v_is_one = |engine: &KvEngine<MemoryStore>| {
+            let tx = engine.begin(true).unwrap();
+            let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+            let one = [bson::Bson::Int32(1)];
+            let range = CompoundRange {
+                eq_prefix: &one,
+                tail: CompoundTail::Unbounded,
+            };
+            let n = tx
+                .scan_compound_index(&handle, &identity, range, false)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .len();
+            tx.rollback().unwrap();
+            n
+        };
+        assert_eq!(v_is_one(&engine), 1, "only the full document before");
+        assert!(!engine.verify(DEFAULT_CF, "c").unwrap().ok());
+
+        engine.migrate_index_encoding().unwrap();
+
+        {
+            let tx = engine.begin(true).unwrap();
+            assert_eq!(tx.index_encoding_version().unwrap(), INDEX_ENCODING_VERSION);
+            tx.rollback().unwrap();
+        }
+        assert_eq!(v_is_one(&engine), 5, "every document with v = 1 after");
+        assert!(engine.verify(DEFAULT_CF, "c").unwrap().ok());
     }
 
     /// A v1 store (written before array markers existed) gains its markers on

@@ -698,16 +698,12 @@ fn over_long_id_is_rejected_or_intact_redb() {
 
 // ── Compound indexes and documents missing a component ───────────
 
-/// A compound index holds no entry for a document whose component is missing,
-/// null, an array or a sub-document, yet the planner serves a query that leaves
-/// a component unconstrained from it (leftmost prefix, or a range on the
-/// leading field). Such documents silently drop out of the result.
-///
-/// Ignored: the fix is a design decision (stop serving those queries from a
-/// compound index, or index missing components, which changes the on-disk
-/// format). See the PR that added this test.
+/// The planner serves a query that leaves a component unconstrained from a
+/// compound index (leftmost prefix, or a range on the leading field), so the
+/// index must hold an entry for a document whose component is missing, null, an
+/// array or a sub-document. Before issue #18 it held none, and such documents
+/// silently dropped out of the result.
 #[test]
-#[ignore = "known bug: compound index drops documents missing a component"]
 fn compound_index_keeps_docs_missing_a_component() {
     let docs = vec![
         doc! { "_id": "no_g", "v": 1 },
@@ -736,6 +732,192 @@ fn compound_index_keeps_docs_missing_a_component() {
             let (got, want) = (select_sql(&db, q), select_sql(&baseline, q));
             if got != want {
                 failures.push(format!("{setup:?} {q}: indexed {got:?}, scan {want:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The states a compound component takes in [`gap_docs`]: missing, null, an
+/// array (holding a value other states also use), an empty array, a
+/// sub-document, and plain numbers and a string.
+fn gap_states() -> Vec<Option<Bson>> {
+    vec![
+        None,
+        Some(Bson::Null),
+        Some(Bson::Array(vec![Bson::Int32(5)])),
+        Some(Bson::Array(Vec::new())),
+        Some(Bson::Document(doc! { "x": 1 })),
+        Some(Bson::Int32(1)),
+        Some(Bson::Int32(5)),
+        Some(Bson::Double(-1.5)),
+        Some(Bson::String("a".into())),
+    ]
+}
+
+/// Every pair of [`gap_states`] for `v` and `g`, one document each.
+fn gap_docs() -> Vec<Document> {
+    let states = gap_states();
+    let mut out = Vec::new();
+    for (i, v) in states.iter().enumerate() {
+        for (j, g) in states.iter().enumerate() {
+            let mut d = doc! { "_id": format!("v{i}g{j}") };
+            if let Some(v) = v {
+                d.insert("v", v.clone());
+            }
+            if let Some(g) = g {
+                d.insert("g", g.clone());
+            }
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// SQL and Mongo filters over a compound index's leading component, each in
+/// both component positions: equalities, ranges whose bounds sit next to where
+/// null and undefined entries sort, and a constrained second component.
+fn gap_queries() -> (Vec<String>, Vec<Document>) {
+    let mut sqls = Vec::new();
+    let mut finds = Vec::new();
+    let sql = |w: String| format!("SELECT VALUE c._id FROM c WHERE {w}");
+    for (f, o) in [("v", "g"), ("g", "v")] {
+        for w in [
+            format!("c.{f} = 1"),
+            format!("c.{f} = 5"),
+            format!("c.{f} = 'a'"),
+            format!("c.{f} > 1"),
+            format!("c.{f} >= -Infinity"),
+            format!("c.{f} < 5"),
+            format!("c.{f} <= -1.5"),
+            format!("c.{f} < 0"),
+            format!("c.{f} >= 0 AND c.{f} <= 10"),
+            format!("c.{f} >= ''"),
+            format!("c.{f} < 'b'"),
+            format!("c.{f} > 'a'"),
+            format!("c.{f} = 1 AND c.{o} = 5"),
+            format!("c.{f} = 5 AND c.{o} > 0"),
+            format!("c.{f} = 5 AND c.{o} < 10"),
+            format!("c.{f} = 1 AND c.{o} <= -1.5"),
+            format!("c.{f} = 'a' AND c.{o} >= 'a'"),
+            format!("c.{f} = 1 AND c.{o} < 'z'"),
+        ] {
+            sqls.push(sql(w));
+        }
+        // A Mongo equality also matches an array holding the value, which no
+        // compound entry records: it must still find `[5]`.
+        finds.push(doc! { f: 5 });
+        finds.push(doc! { f: 5, o: 5 });
+        finds.push(doc! { f: 1, o: 5 });
+        finds.push(doc! { f: { "$gt": 0 } });
+        finds.push(doc! { f: { "$lt": 5 } });
+        finds.push(doc! { f: 1, o: { "$gte": 1 } });
+    }
+    (sqls, finds)
+}
+
+/// The differences between `db` and `baseline` over [`gap_queries`].
+fn gap_mismatches<S: Store, B: Store>(db: &Database<S>, baseline: &Database<B>) -> Vec<String> {
+    let (sqls, finds) = gap_queries();
+    let mut out = Vec::new();
+    for q in &sqls {
+        let (got, want) = (select_sql(db, q), select_sql(baseline, q));
+        if got != want {
+            out.push(format!("{q}\n  indexed: {got:?}\n  scan:    {want:?}"));
+        }
+    }
+    for f in &finds {
+        let (got, want) = (select(db, f), select(baseline, f));
+        if got != want {
+            out.push(format!("{f:?}\n  indexed: {got:?}\n  scan:    {want:?}"));
+        }
+    }
+    out
+}
+
+/// Every document has an entry in every compound index, so a query served from
+/// it returns what a scan does, whichever component is missing, null, an array
+/// or a sub-document, in either position, whether the index was built before
+/// the insert (write path) or after it (backfill).
+#[test]
+fn compound_index_with_missing_null_and_nonscalar_components_matches_scan() {
+    let baseline = seed(MemoryStore::new(), Setup::None, true, gap_docs());
+    let mut failures = Vec::new();
+    for setup in [Setup::VThenG, Setup::GThenV] {
+        for index_first in [true, false] {
+            let db = seed(MemoryStore::new(), setup, index_first, gap_docs());
+            // The compound index must serve a leading-component query, or the
+            // comparison is vacuous.
+            let lead = if setup == Setup::VThenG { "v" } else { "g" };
+            let txn = db.begin(true).unwrap();
+            let plan = db
+                .collection("t")
+                .query(&format!("SELECT VALUE c._id FROM c WHERE c.{lead} > 1"))
+                .explain(&txn)
+                .unwrap();
+            txn.rollback().unwrap();
+            assert!(plan.contains("CompoundIndexScan"), "{setup:?}:\n{plan}");
+            let report = db.verify(slate_db::DEFAULT_CF, "t").unwrap();
+            assert!(
+                report.ok(),
+                "{setup:?} index_first={index_first}: {report:?}"
+            );
+            for m in gap_mismatches(&db, &baseline) {
+                failures.push(format!("{setup:?} index_first={index_first}: {m}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Index maintenance keeps the compound entry right as an update moves a
+/// component between present, missing, null, an array and a sub-document, and
+/// back to present.
+#[test]
+fn compound_index_follows_updates_through_missing_and_null() {
+    let updates: Vec<Document> = vec![
+        doc! { "$unset": { "g": "" } },
+        doc! { "$set": { "g": Bson::Null } },
+        doc! { "$set": { "g": [5] } },
+        doc! { "$set": { "g": { "x": 1 } } },
+        doc! { "$set": { "g": 5 } },
+        doc! { "$unset": { "v": "" } },
+        doc! { "$set": { "v": Bson::Null } },
+        doc! { "$set": { "v": [1] } },
+        doc! { "$set": { "v": 1 } },
+        doc! { "$unset": { "v": "", "g": "" } },
+        doc! { "$set": { "v": 5, "g": 1 } },
+    ];
+    let start = || {
+        vec![
+            doc! { "_id": "x", "v": 1, "g": 5 },
+            doc! { "_id": "y", "v": 1, "g": 1 },
+            doc! { "_id": "z", "v": 5, "g": 5 },
+        ]
+    };
+    let apply = |db: &Database<MemoryStore>, update: &Document| {
+        let txn = db.begin(false).unwrap();
+        db.collection("t")
+            .find(doc! { "_id": "x" })
+            .update(update.clone())
+            .execute(&txn)
+            .unwrap();
+        txn.commit().unwrap();
+    };
+    let baseline = seed(MemoryStore::new(), Setup::None, true, start());
+    let indexed: Vec<(Setup, Database<MemoryStore>)> = [Setup::VThenG, Setup::GThenV]
+        .into_iter()
+        .map(|s| (s, seed(MemoryStore::new(), s, true, start())))
+        .collect();
+    let mut failures = Vec::new();
+    for update in &updates {
+        apply(&baseline, update);
+        for (setup, db) in &indexed {
+            apply(db, update);
+            let report = db.verify(slate_db::DEFAULT_CF, "t").unwrap();
+            assert!(report.ok(), "{setup:?} after {update:?}: {report:?}");
+            for m in gap_mismatches(db, &baseline) {
+                failures.push(format!("{setup:?} after {update:?}: {m}"));
             }
         }
     }
