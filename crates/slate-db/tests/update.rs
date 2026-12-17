@@ -272,3 +272,23 @@ fn upsert_many_updates_indexes() {
         .unwrap();
     assert_eq!(inactive.len(), 1);
 }
+
+#[test]
+fn invalid_update_error_names_the_update() {
+    // Issue #31: an invalid update document used to be reported as a
+    // "find filter" error, pointing at the wrong argument.
+    let (db, _dir) = temp_db();
+    create_collection(&db, COLLECTION);
+
+    let txn = db.begin(false).unwrap();
+    let err = db
+        .collection(COLLECTION)
+        .find(rawdoc! {})
+        .update(doc! { "$frob": { "a": 1 } })
+        .execute(&txn)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid query: unsupported update: unknown update operator: $frob"
+    );
+}

@@ -16,7 +16,7 @@ use slate_ast::{
     SelectClause, SortDirection, UnaryOp,
 };
 
-use crate::error::{Result, TranslateError};
+use crate::error::{Input, Result, TranslateError};
 use crate::{FindOptions, SortDirection as FindSort};
 
 /// The alias a find request binds its documents to.
@@ -74,9 +74,10 @@ pub fn translate_filter(doc: &RawDocument) -> Result<Option<Expression>> {
             "$and" => extend(&mut conjuncts, translate_logical(value, BinOp::And)?),
             "$or" => extend(&mut conjuncts, translate_logical(value, BinOp::Or)?),
             k if k.starts_with('$') => {
-                return Err(TranslateError::Unsupported(format!(
-                    "top-level operator {k}"
-                )));
+                return Err(TranslateError::Unsupported(
+                    Input::Filter,
+                    format!("top-level operator {k}"),
+                ));
             }
             field => conjuncts.push(translate_field(field, value)?),
         }
@@ -155,6 +156,7 @@ impl PathTree {
 fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>> {
     let RawBsonRef::Array(arr) = value else {
         return Err(TranslateError::Malformed(
+            Input::Filter,
             "$and/$or expects an array".into(),
         ));
     };
@@ -165,6 +167,7 @@ fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>>
         any = true;
         let RawBsonRef::Document(sub) = elem.map_err(malformed)? else {
             return Err(TranslateError::Malformed(
+                Input::Filter,
                 "$and/$or operands must be documents".into(),
             ));
         };
@@ -175,6 +178,7 @@ fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>>
     }
     if !any {
         return Err(TranslateError::Malformed(
+            Input::Filter,
             "$and/$or expects a non-empty array".into(),
         ));
     }
@@ -270,15 +274,20 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
                 None => Expression::Literal(Literal::Bool(true)),
             },
             other => {
-                return Err(TranslateError::Unsupported(format!(
-                    "operator {other} on field '{field}'"
-                )));
+                return Err(TranslateError::Unsupported(
+                    Input::Filter,
+                    format!("operator {other} on field '{field}'"),
+                ));
             }
         };
         conds.push(cond);
     }
-    fold(conds, BinOp::And)
-        .ok_or_else(|| TranslateError::Malformed(format!("empty operator document for '{field}'")))
+    fold(conds, BinOp::And).ok_or_else(|| {
+        TranslateError::Malformed(
+            Input::Filter,
+            format!("empty operator document for '{field}'"),
+        )
+    })
 }
 
 /// `$in: [a, b, …]` → `eq(a) OR eq(b) OR …`, each branch the same
@@ -294,18 +303,20 @@ fn translate_in(field: &str, value: RawBsonRef) -> Result<Expression> {
 /// The disjunction behind `$in`/`$nin`, or `None` for an empty list.
 fn in_disjunction(field: &str, value: RawBsonRef) -> Result<Option<Expression>> {
     let RawBsonRef::Array(arr) = value else {
-        return Err(TranslateError::Malformed(format!(
-            "$in/$nin on field '{field}' expects an array"
-        )));
+        return Err(TranslateError::Malformed(
+            Input::Filter,
+            format!("$in/$nin on field '{field}' expects an array"),
+        ));
     };
     let mut branches = Vec::new();
     for elem in arr.into_iter() {
         let elem = elem.map_err(malformed)?;
         // Mongo matches a regex inside `$in` as a pattern; that isn't translated.
         if matches!(elem, RawBsonRef::RegularExpression(_)) {
-            return Err(TranslateError::Unsupported(format!(
-                "regex inside $in/$nin on field '{field}'"
-            )));
+            return Err(TranslateError::Unsupported(
+                Input::Filter,
+                format!("regex inside $in/$nin on field '{field}'"),
+            ));
         }
         branches.push(eq_or_contains(field, elem)?);
     }
@@ -343,12 +354,18 @@ fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>>
         match op.as_str() {
             "$regex" => match value {
                 RawBsonRef::String(s) => pattern = Some(s.to_string()),
-                _ => return Err(TranslateError::Malformed("$regex expects a string".into())),
+                _ => {
+                    return Err(TranslateError::Malformed(
+                        Input::Filter,
+                        "$regex expects a string".into(),
+                    ));
+                }
             },
             "$options" => match value {
                 RawBsonRef::String(s) => options = Some(s.to_string()),
                 _ => {
                     return Err(TranslateError::Malformed(
+                        Input::Filter,
                         "$options expects a string".into(),
                     ));
                 }
@@ -361,6 +378,7 @@ fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>>
     };
     if has_other {
         return Err(TranslateError::Unsupported(
+            Input::Filter,
             "$regex combined with other operators".into(),
         ));
     }
@@ -372,9 +390,10 @@ fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>>
     // `REGEXMATCH` yields undefined (no match) for a pattern it can't compile,
     // which would make a bad pattern silently match nothing.
     if let Err(e) = regex::Regex::new(&full) {
-        return Err(TranslateError::Malformed(format!(
-            "invalid $regex on field '{field}': {e}"
-        )));
+        return Err(TranslateError::Malformed(
+            Input::Filter,
+            format!("invalid $regex on field '{field}': {e}"),
+        ));
     }
     Ok(Some(Expression::Function {
         name: "REGEXMATCH".into(),
@@ -386,6 +405,7 @@ fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>>
 fn translate_exists(field: &str, value: RawBsonRef) -> Result<Expression> {
     let RawBsonRef::Boolean(b) = value else {
         return Err(TranslateError::Malformed(
+            Input::Filter,
             "$exists expects a boolean".into(),
         ));
     };
@@ -414,19 +434,20 @@ fn translate_exists(field: &str, value: RawBsonRef) -> Result<Expression> {
 pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
     let mut out = Vec::new();
     for entry in update.iter() {
-        let (key, value) = entry.map_err(malformed)?;
+        let (key, value) = entry.map_err(malformed_update)?;
         match key.as_str() {
             "$set" => set_op(value, &mut out)?,
             "$unset" => unset_op(value, &mut out)?,
             "$inc" => inc_op(value, &mut out)?,
-            "$push" => array_op("rpush", value, &mut out)?,
-            "$lpush" => array_op("lpush", value, &mut out)?,
+            "$push" => array_op("$push", "rpush", value, &mut out)?,
+            "$lpush" => array_op("$lpush", "lpush", value, &mut out)?,
             "$pop" => pop_op(value, &mut out)?,
             "$rename" => rename_op(value, &mut out)?,
             k if k.starts_with('$') => {
-                return Err(TranslateError::Unsupported(format!(
-                    "unknown update operator: {k}"
-                )));
+                return Err(TranslateError::Unsupported(
+                    Input::Update,
+                    format!("unknown update operator: {k}"),
+                ));
             }
             // A bare field is an implicit `$set`.
             field => out.push(Assignment {
@@ -436,7 +457,10 @@ pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
         }
     }
     if out.is_empty() {
-        return Err(TranslateError::Malformed("empty update document".into()));
+        return Err(TranslateError::Malformed(
+            Input::Update,
+            "empty update document".into(),
+        ));
     }
     Ok(out)
 }
@@ -453,8 +477,9 @@ fn undefined() -> Expression {
 /// Any scalar/document/array operand as an `Expression::Value` (unlike a filter
 /// `literal`, an update value may be a whole document or array).
 fn value_expr(value: RawBsonRef) -> Result<Expression> {
-    let b = bson::Bson::try_from(value)
-        .map_err(|e| TranslateError::Malformed(format!("could not read update value: {e}")))?;
+    let b = bson::Bson::try_from(value).map_err(|e| {
+        TranslateError::Malformed(Input::Update, format!("could not read update value: {e}"))
+    })?;
     Ok(Expression::Value(b))
 }
 
@@ -462,15 +487,16 @@ fn value_expr(value: RawBsonRef) -> Result<Expression> {
 fn op_subdoc<'a>(value: RawBsonRef<'a>, op: &str) -> Result<&'a RawDocument> {
     match value {
         RawBsonRef::Document(d) => Ok(d),
-        _ => Err(TranslateError::Malformed(format!(
-            "{op} value must be a document"
-        ))),
+        _ => Err(TranslateError::Malformed(
+            Input::Update,
+            format!("{op} value must be a document"),
+        )),
     }
 }
 
 fn set_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$set")?.iter() {
-        let (field, v) = entry.map_err(malformed)?;
+        let (field, v) = entry.map_err(malformed_update)?;
         out.push(Assignment {
             path: split_path(field.as_str()),
             value: value_expr(v)?,
@@ -481,7 +507,7 @@ fn set_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
 
 fn unset_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$unset")?.iter() {
-        let (field, _) = entry.map_err(malformed)?;
+        let (field, _) = entry.map_err(malformed_update)?;
         out.push(Assignment {
             path: split_path(field.as_str()),
             value: undefined(),
@@ -492,17 +518,17 @@ fn unset_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
 
 fn inc_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$inc")?.iter() {
-        let (field, v) = entry.map_err(malformed)?;
+        let (field, v) = entry.map_err(malformed_update)?;
         // `INC` yields undefined for a non-numeric amount, and assigning
         // undefined removes the field.
         if !matches!(
             v,
             RawBsonRef::Int32(_) | RawBsonRef::Int64(_) | RawBsonRef::Double(_)
         ) {
-            return Err(TranslateError::Malformed(format!(
-                "$inc on field '{}' expects a number",
-                field.as_str()
-            )));
+            return Err(TranslateError::Malformed(
+                Input::Update,
+                format!("$inc on field '{}' expects a number", field.as_str()),
+            ));
         }
         // Type-preserving increment (Mongo `$inc`), not Cosmos `+` widening.
         out.push(Assignment {
@@ -516,9 +542,9 @@ fn inc_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     Ok(())
 }
 
-fn array_op(func: &str, value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
-    for entry in op_subdoc(value, func)?.iter() {
-        let (field, v) = entry.map_err(malformed)?;
+fn array_op(op: &str, func: &str, value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
+    for entry in op_subdoc(value, op)?.iter() {
+        let (field, v) = entry.map_err(malformed_update)?;
         out.push(Assignment {
             path: split_path(field.as_str()),
             value: Expression::Function {
@@ -532,7 +558,7 @@ fn array_op(func: &str, value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<
 
 fn pop_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$pop")?.iter() {
-        let (field, v) = entry.map_err(malformed)?;
+        let (field, v) = entry.map_err(malformed_update)?;
         // `POP` removes the last element: Mongo's `1`. Its `-1` removes the
         // first, which `POP` can't do, so refuse it rather than pop the wrong end.
         let n = match v {
@@ -544,16 +570,19 @@ fn pop_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
         match n {
             Some(1.0) => {}
             Some(-1.0) => {
-                return Err(TranslateError::Unsupported(format!(
-                    "$pop -1 (remove the first element) on field '{}'",
-                    field.as_str()
-                )));
+                return Err(TranslateError::Unsupported(
+                    Input::Update,
+                    format!(
+                        "$pop -1 (remove the first element) on field '{}'",
+                        field.as_str()
+                    ),
+                ));
             }
             _ => {
-                return Err(TranslateError::Malformed(format!(
-                    "$pop on field '{}' expects 1",
-                    field.as_str()
-                )));
+                return Err(TranslateError::Malformed(
+                    Input::Update,
+                    format!("$pop on field '{}' expects 1", field.as_str()),
+                ));
             }
         }
         out.push(Assignment {
@@ -569,9 +598,10 @@ fn pop_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
 
 fn rename_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$rename")?.iter() {
-        let (from, to) = entry.map_err(malformed)?;
+        let (from, to) = entry.map_err(malformed_update)?;
         let RawBsonRef::String(to) = to else {
             return Err(TranslateError::Malformed(
+                Input::Update,
                 "$rename target must be a string".into(),
             ));
         };
@@ -606,13 +636,14 @@ fn path(field: &str) -> Expression {
 /// rejected — they aren't a scalar a predicate can compare against.
 fn literal(value: RawBsonRef) -> Result<Expression> {
     if matches!(value, RawBsonRef::Document(_) | RawBsonRef::Array(_)) {
-        return Err(TranslateError::Unsupported(format!(
-            "non-scalar literal of type {:?}",
-            value.element_type()
-        )));
+        return Err(TranslateError::Unsupported(
+            Input::Filter,
+            format!("non-scalar literal of type {:?}", value.element_type()),
+        ));
     }
-    let b = bson::Bson::try_from(value)
-        .map_err(|e| TranslateError::Malformed(format!("could not read filter value: {e}")))?;
+    let b = bson::Bson::try_from(value).map_err(|e| {
+        TranslateError::Malformed(Input::Filter, format!("could not read filter value: {e}"))
+    })?;
     Ok(Expression::Value(b))
 }
 
@@ -638,7 +669,11 @@ fn extend(conjuncts: &mut Vec<Expression>, group: Option<Expression>) {
 }
 
 fn malformed(e: bson::error::Error) -> TranslateError {
-    TranslateError::Malformed(format!("could not read filter: {e}"))
+    TranslateError::Malformed(Input::Filter, format!("could not read filter: {e}"))
+}
+
+fn malformed_update(e: bson::error::Error) -> TranslateError {
+    TranslateError::Malformed(Input::Update, format!("could not read update: {e}"))
 }
 
 #[cfg(test)]
@@ -762,7 +797,10 @@ mod tests {
     #[test]
     fn unsupported_operator_errors() {
         let err = tf(doc! { "age": { "$size": 2 } }).unwrap_err();
-        assert!(matches!(err, TranslateError::Unsupported(_)), "{err:?}");
+        assert!(
+            matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+            "{err:?}"
+        );
     }
 
     fn mongo_eq(field: &str, v: Expression) -> Expression {
@@ -862,7 +900,7 @@ mod tests {
             };
             let err = tf(doc! { "tags.[]": { op: value } }).unwrap_err();
             assert!(
-                matches!(err, TranslateError::Unsupported(_)),
+                matches!(err, TranslateError::Unsupported(Input::Filter, _)),
                 "{op}: {err:?}"
             );
         }
@@ -872,16 +910,25 @@ mod tests {
     fn malformed_in_operands() {
         for op in ["$in", "$nin"] {
             let err = tf(doc! { "f": { op: 1 } }).unwrap_err();
-            assert!(matches!(err, TranslateError::Malformed(_)), "{op}: {err:?}");
+            assert!(
+                matches!(err, TranslateError::Malformed(Input::Filter, _)),
+                "{op}: {err:?}"
+            );
         }
         let err = tf(doc! { "f": { "$in": [{ "a": 1 }] } }).unwrap_err();
-        assert!(matches!(err, TranslateError::Unsupported(_)), "{err:?}");
+        assert!(
+            matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+            "{err:?}"
+        );
         let re = bson::Regex {
             pattern: "^a".to_string().try_into().unwrap(),
             options: "".to_string().try_into().unwrap(),
         };
         let err = tf(doc! { "f": { "$in": [re] } }).unwrap_err();
-        assert!(matches!(err, TranslateError::Unsupported(_)), "{err:?}");
+        assert!(
+            matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -903,13 +950,19 @@ mod tests {
     fn document_operand_is_unsupported() {
         // A document as a comparison operand isn't a scalar to compare against.
         let err = tf(doc! { "f": { "$gt": { "nested": 1 } } }).unwrap_err();
-        assert!(matches!(err, TranslateError::Unsupported(_)), "{err:?}");
+        assert!(
+            matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+            "{err:?}"
+        );
     }
 
     #[test]
     fn malformed_logical_errors() {
         let err = tf(doc! { "$or": "not-an-array" }).unwrap_err();
-        assert!(matches!(err, TranslateError::Malformed(_)), "{err:?}");
+        assert!(
+            matches!(err, TranslateError::Malformed(Input::Filter, _)),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -948,5 +1001,79 @@ mod tests {
             SelectClause::Value(Expression::Identifier("c".into()))
         );
         assert_eq!(q.filter, None);
+    }
+
+    fn ua(d: Document) -> Result<Vec<Assignment>> {
+        let raw = RawDocumentBuf::try_from(&d).unwrap();
+        update_to_assignments(&raw)
+    }
+
+    #[test]
+    fn update_errors_name_the_update() {
+        // Issue #31: update errors used to read "… find filter: …".
+        let cases = [
+            (
+                doc! { "$frob": { "a": 1 } },
+                "unsupported update: unknown update operator: $frob",
+            ),
+            (doc! {}, "malformed update: empty update document"),
+            (
+                doc! { "$set": 1 },
+                "malformed update: $set value must be a document",
+            ),
+            (
+                doc! { "$rename": { "a": 1 } },
+                "malformed update: $rename target must be a string",
+            ),
+            (
+                doc! { "$inc": { "n": "x" } },
+                "malformed update: $inc on field 'n' expects a number",
+            ),
+            (
+                doc! { "$pop": { "xs": -1 } },
+                "unsupported update: $pop -1 (remove the first element) on field 'xs'",
+            ),
+            (
+                doc! { "$pop": { "xs": 2 } },
+                "malformed update: $pop on field 'xs' expects 1",
+            ),
+        ];
+        for (update, want) in cases {
+            let err = ua(update.clone()).unwrap_err();
+            assert_eq!(err.to_string(), want, "{update:?}");
+        }
+    }
+
+    #[test]
+    fn push_errors_name_the_mongo_operator() {
+        // Not the internal `rpush`/`lpush` function names.
+        let err = ua(doc! { "$push": 1 }).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "malformed update: $push value must be a document"
+        );
+        let err = ua(doc! { "$lpush": 1 }).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "malformed update: $lpush value must be a document"
+        );
+    }
+
+    #[test]
+    fn filter_errors_name_the_find_filter() {
+        let err = tf(doc! { "age": { "$size": 2 } }).unwrap_err();
+        assert!(
+            matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().starts_with("unsupported find filter: "),
+            "{err}"
+        );
+        let err = tf(doc! { "$or": 1 }).unwrap_err();
+        assert!(
+            err.to_string().starts_with("malformed find filter: "),
+            "{err}"
+        );
     }
 }
