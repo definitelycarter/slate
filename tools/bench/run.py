@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Benchmark open PRs labelled `needs-bench`, or main against the last release.
+"""Benchmark open PRs labelled `needs-bench`, or compare two commits locally.
 
     tools/bench/run.py               benchmark every labelled PR and post results
     tools/bench/run.py --pr 4        only PR 4 (it still needs the label)
     tools/bench/run.py --dry-run     measure and print, but post nothing
     tools/bench/run.py --full        main against the last release tag; posts nothing
+    tools/bench/run.py --compare OLD NEW
+                                     two local commits; posts nothing, fetches nothing
     tools/bench/run.py --select      read file paths on stdin, print what they need
 
-Needs git, cargo, an authenticated `gh`, and Python 3.13. Map: map.toml.
+With --compare or --full, narrow the run:
+
+    --bench slate-db/find            only this harness (repeat for more; `find` works
+                                     when the name is unique)
+    --filter REGEX                   only cases whose name matches (criterion's filter)
+    --quick                          two rounds instead of three and a half
+
+Needs git, cargo and Python 3.13, and an authenticated `gh` for PRs. Map: map.toml.
 
 Exit codes: 0 done or nothing to do, 1 something failed, 75 machine busy (try
 again later).
@@ -39,6 +48,9 @@ THRESHOLD = 0.10
 # One trailing old run on top of three alternating rounds, so the old build is
 # measured at the start, middle and end of the session.
 SCHEDULE = ("old", "new", "new", "old", "old", "new", "old")
+# For a quick look: two alternating rounds, so each side still runs twice and
+# the noise is still measured.
+QUICK_SCHEDULE = ("old", "new", "new", "old")
 # Shorter than criterion's 3 s + 5 s: seven runs say more than one long one.
 CRITERION_ARGS = ["--bench", "--noplot", "--warm-up-time", "1", "--measurement-time", "3"]
 BUILD_TOOLS = {"cargo", "rustc"}
@@ -175,6 +187,45 @@ def select(rules, files):
     return chosen
 
 
+def resolve(names, known):
+    """Harness ids for `--bench` names: `crate/bench`, or a bench name if unique."""
+    ids = set()
+    for name in names:
+        if name in known:
+            ids.add(name)
+            continue
+        matches = sorted(h for h in known if h.split("/", 1)[1] == name)
+        if len(matches) == 1:
+            ids.update(matches)
+        elif matches:
+            raise BenchError(f"`{name}` is ambiguous: {', '.join(matches)}")
+        else:
+            raise BenchError(f"no benchmark `{name}`; known: {', '.join(sorted(known))}")
+    return ids
+
+
+@dataclasses.dataclass(frozen=True)
+class Limits:
+    """What `--bench`, `--filter` and `--quick` narrowed. The default narrows nothing."""
+
+    benches: frozenset = frozenset()
+    filter: str | None = None
+    schedule: tuple = SCHEDULE
+
+    def criterion_args(self):
+        return [*CRITERION_ARGS, self.filter] if self.filter else CRITERION_ARGS
+
+    def describe(self):
+        parts = []
+        if self.benches:
+            parts.append(f"only {', '.join(sorted(self.benches))}")
+        if self.filter:
+            parts.append(f"only cases matching `{self.filter}`")
+        if self.schedule != SCHEDULE:
+            parts.append(f"a quick schedule of {len(self.schedule)} runs")
+        return "; ".join(parts)
+
+
 # ── The machine ─────────────────────────────────────────────
 
 
@@ -196,7 +247,7 @@ def locked(path):
         yield
 
 
-def run_quietly(args, cwd, env):
+def run_quietly(args, cwd, env, name=None):
     """Run a benchmark binary, or return False if a build started alongside it."""
     with tempfile.TemporaryFile("w+") as output:
         process = subprocess.Popen(args, cwd=cwd, env=env, stdout=output, stderr=output)
@@ -216,11 +267,12 @@ def run_quietly(args, cwd, env):
                 process.wait()
         if code != 0:
             output.seek(0)
-            raise BenchError(f"`{Path(args[-len(CRITERION_ARGS) - 1]).name}` exited with {code}:\n{output.read()[-3000:]}")
+            name = name or Path(args[0]).name
+            raise BenchError(f"`{name}` exited with {code}:\n{output.read()[-3000:]}")
     return True
 
 
-def measure(binary, cwd, results, env):
+def measure(binary, cwd, results, env, criterion_args=CRITERION_ARGS):
     """One run of one harness: {case: median ns}. Waits out other builds."""
     pin = ["taskset", "-c", str(os.cpu_count() - 1)] if shutil.which("taskset") else []
     deadline = time.monotonic() + IDLE_WAIT_SECS
@@ -230,7 +282,8 @@ def measure(binary, cwd, results, env):
                 raise Busy(f"other builds kept running for {IDLE_WAIT_SECS // 60} minutes")
             time.sleep(10)
         shutil.rmtree(results, ignore_errors=True)
-        if run_quietly([*pin, binary, *CRITERION_ARGS], cwd, env | {"CRITERION_HOME": str(results)}):
+        command = [*pin, binary, *criterion_args]
+        if run_quietly(command, cwd, env | {"CRITERION_HOME": str(results)}, Path(binary).name):
             break
         log("  another build started; discarding this run and waiting")
     cases = {}
@@ -238,7 +291,8 @@ def measure(binary, cwd, results, env):
         case = json.loads(file.read_text())["full_id"]
         cases[case] = json.loads((file.parent / "estimates.json").read_text())["median"]["point_estimate"]
     if not cases:
-        raise BenchError(f"{Path(binary).name} produced no results")
+        hint = "; does the filter match any case?" if criterion_args != CRITERION_ARGS else ""
+        raise BenchError(f"{Path(binary).name} produced no results{hint}")
     return cases
 
 
@@ -345,7 +399,7 @@ class Repo:
             if not any(path.exists() for path in created):
                 shutil.rmtree(scratch, ignore_errors=True)
 
-    def benchmark(self, old, new, choose):
+    def benchmark(self, old, new, choose, limits=Limits()):
         """Compare two commits. `choose` picks ids from the new tree's harnesses."""
         started = time.monotonic()
         with self.worktrees(old=old, new=new) as scratch:
@@ -368,13 +422,15 @@ class Repo:
             results = []
             for harness in shared:
                 runs = []
-                for i, side in enumerate(SCHEDULE, 1):
-                    log(f"{harness}: run {i}/{len(SCHEDULE)} ({side})")
-                    runs.append((side, measure(*binaries[side][harness], scratch / "results", env)))
+                schedule = limits.schedule
+                for i, side in enumerate(schedule, 1):
+                    log(f"{harness}: run {i}/{len(schedule)} ({side})")
+                    binary, package = binaries[side][harness]
+                    runs.append((side, measure(binary, package, scratch / "results", env, limits.criterion_args())))
                 found, unmatched = compare(harness, runs)
                 results += found
                 skipped += unmatched
-        return Outcome(old, new, results, skipped, time.monotonic() - started)
+        return Outcome(old, new, results, skipped, time.monotonic() - started, limits)
 
 
 # ── Reporting ───────────────────────────────────────────────
@@ -387,6 +443,7 @@ class Outcome:
     results: list
     skipped: list
     seconds: float
+    limits: Limits = Limits()
 
 
 def duration(ns):
@@ -407,6 +464,7 @@ def table(results):
 
 def report(outcome, old_name):
     slower = sorted((r for r in outcome.results if r.slower), key=lambda r: -r.change)
+    schedule = outcome.limits.schedule
     if not outcome.results:
         head = "**No benchmarks to compare.**"
     elif slower:
@@ -417,6 +475,8 @@ def report(outcome, old_name):
         "### Benchmark results",
         f"{head} Tested {outcome.new} against {old_name} {outcome.old} in {outcome.seconds / 60:.0f} minutes.",
     ]
+    if narrowed := outcome.limits.describe():
+        parts.append(f"Limited to {narrowed}.")
     if slower:
         parts.append(table(slower))
     if outcome.results:
@@ -432,7 +492,7 @@ def report(outcome, old_name):
         parts.append("Not compared: " + "; ".join(outcome.skipped))
     if outcome.results:
         parts.append(
-            f"Times are the median of {SCHEDULE.count('old')} old and {SCHEDULE.count('new')} new runs. "
+            f"Times are the median of {schedule.count('old')} old and {schedule.count('new')} new runs. "
             f"Noise is the widest gap between runs of the old build. "
             f"A slowdown is flagged only above both {THRESHOLD:.0%} and its noise."
         )
@@ -582,15 +642,42 @@ def full_baseline(repo, main):
     return "saved commit", repo.git("rev-parse", "--verify", f"{saved}^{{commit}}")
 
 
-def bench_full(repo):
+def bench_full(repo, limits=Limits()):
     main = repo.git("rev-parse", "origin/main")
     name, base = full_baseline(repo, main)
     if base == main:
         log(f"main is the {name}; nothing to compare")
         return 0
     log(f"full run: main {main} against {name} {base}")
-    body = report(repo.benchmark(base, main, set), name)
+    choose = (lambda _known: set(limits.benches)) if limits.benches else set
+    body = report(repo.benchmark(base, main, choose, limits), name)
     repo.save(f"full-{time.strftime('%Y%m%d-%H%M%S')}.md", body)
+    print(body, flush=True)
+    return 0
+
+
+def bench_compare(repo, rules, old, new, limits=Limits()):
+    """Two local commits, in the same schedule as a PR. No fetch, no GitHub.
+
+    Without `--bench`, the map picks harnesses from the files changed between
+    them, as it would for a PR.
+    """
+    old_commit = repo.git("rev-parse", "--verify", f"{old}^{{commit}}")
+    new_commit = repo.git("rev-parse", "--verify", f"{new}^{{commit}}")
+    log(f"comparing {new} ({new_commit}) against {old} ({old_commit})")
+    if limits.benches:
+        wanted = set(limits.benches)
+        outcome = repo.benchmark(old_commit, new_commit, lambda _known: wanted, limits)
+    else:
+        files = repo.git("-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", old_commit, new_commit)
+        needed = select(rules, files.splitlines())
+        if needed:
+            outcome = repo.benchmark(old_commit, new_commit, lambda known: set(known) if needed == "all" else needed, limits)
+        else:
+            nothing = "the map selects no benchmarks for these files; name them with --bench"
+            outcome = Outcome(old_commit, new_commit, [], [nothing], 0, limits)
+    body = report(outcome, f"`{old}`")
+    repo.save(f"compare-{old_commit[:12]}-{new_commit[:12]}-{time.strftime('%Y%m%d-%H%M%S')}.md", body)
     print(body, flush=True)
     return 0
 
@@ -608,8 +695,22 @@ def main(argv=None):
     mode.add_argument("--full", action="store_true", help="compare main with the last release")
     mode.add_argument("--select", action="store_true", help="print the benchmarks for files on stdin")
     mode.add_argument("--pr", type=int, help="only this labelled PR")
+    mode.add_argument("--compare", nargs=2, metavar=("OLD", "NEW"), help="compare two local commits; posts nothing")
     parser.add_argument("--dry-run", action="store_true", help="post nothing")
+    narrow = parser.add_argument_group("narrowing", "only with --compare or --full")
+    narrow.add_argument(
+        "--bench",
+        action="append",
+        default=[],
+        metavar="HARNESS",
+        help="only this harness, as crate/bench or a unique bench name; repeat for more",
+    )
+    narrow.add_argument("--filter", metavar="REGEX", help="only cases matching this; passed to criterion")
+    narrow.add_argument("--quick", action="store_true", help=f"{len(QUICK_SCHEDULE)} runs instead of {len(SCHEDULE)}")
     args = parser.parse_args(argv)
+    # A narrowed PR report would still swap the label, as if fully measured.
+    if (args.bench or args.filter or args.quick) and not (args.compare or args.full):
+        parser.error("--bench, --filter and --quick need --compare or --full")
 
     root = HERE.parent.parent
     try:
@@ -621,11 +722,18 @@ def main(argv=None):
         with locked(repo.lock):
             if build_running():
                 raise Busy("cargo or rustc is already running")
-            rules = load_rules()
-            check_map(rules, harnesses(root))
+            rules, known = load_rules(), harnesses(root)
+            check_map(rules, known)
+            limits = Limits(
+                frozenset(resolve(args.bench, known)),
+                args.filter,
+                QUICK_SCHEDULE if args.quick else SCHEDULE,
+            )
+            if args.compare:
+                return bench_compare(repo, rules, *args.compare, limits)
             repo.fetch("--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
             if args.full:
-                return bench_full(repo)
+                return bench_full(repo, limits)
             return bench_prs(repo, GitHub(root, args.dry_run), rules, args.pr)
     except Busy as busy:
         log(f"stopped: {busy}")
