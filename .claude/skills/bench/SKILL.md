@@ -48,28 +48,57 @@ Naming a harness without its features is an error, but a bare `cargo bench` **si
 - Unrecognised code, `Cargo.lock`, any `Cargo.toml`, and toolchain changes run everything.
 - RocksDB harnesses run only for RocksDB changes or a full run.
 
-When opening a PR, list its files and look each one up:
+When opening a PR, look up its files:
 
 ```bash
-git diff --no-renames --name-only origin/main...HEAD
+git diff --no-renames --name-only origin/main...HEAD | tools/bench/run.py --select
 ```
 
-If any file maps to a harness, add the label:
+Unless that prints `nothing`, add the label:
 
 ```bash
 gh pr edit <number> --add-label needs-bench
 ```
 
-Add it too if the map says nothing but you expect a performance effect. `bench-done` means the commit named in the results was benchmarked. If the map selects a benchmark for later commits, swap the label back to `needs-bench`.
+If you expect an effect that the map misses, fix the map in the same PR. `bench-done` means the commit named in the results was benchmarked. If the map selects a benchmark for later commits, swap the label back to `needs-bench`.
+
+### Run the labelled PRs on demand
+
+`tools/bench/run.py` does this without Claude. It needs `gh` to be logged in.
+
+```bash
+tools/bench/run.py --dry-run   # measure and print, but post nothing
+tools/bench/run.py             # benchmark every labelled PR and post results
+tools/bench/run.py --pr 4      # only PR 4, which still needs the label
+tools/bench/run.py --full      # main against the last release; posts nothing
+```
+
+It can take hours, so run it detached. It uses the map from the checkout it runs in, so update `main` first:
+
+```bash
+setsid nohup tools/bench/run.py > target/bench.md 2> target/bench.log &
+```
+
+- **Measuring:** each PR's merge base with main is compared with the PR's latest commit, in alternating order for three rounds, plus one more run of the old build. Noise is the widest gap between runs of the old build. A slowdown is flagged only if it is over 10% and over the noise.
+- **Busy machine:** it exits with code 75 if another run holds the lock, or if cargo or rustc is running. If a build starts later, it discards the run that was disturbed and waits up to an hour.
+- **Results:** it saves each report in `target/bench-runner/reports/`, then comments on the PR and swaps `needs-bench` for `bench-done`. If the PR gained commits meanwhile, it keeps `needs-bench`.
+- **Benchmark failures:** it keeps `needs-bench`, comments once per commit, and exits with code 1.
+- **GitHub failures:** it retries for about 15 minutes, then exits with code 1 without commenting. The next run posts the saved report instead of measuring again, if the PR's commit and merge base are unchanged.
+- **After a dry run,** a normal run posts the saved report too. Delete the report to measure again. Once a report is posted, adding `needs-bench` again always measures again.
+- **Forks** are skipped, because their code would run on this machine.
+- **Full runs** use the last release tag (`v1.2.3` or `1.2.3`). Until there is one, they use the commit in `tools/bench/baseline-commit`. They include RocksDB.
+- **Leftovers:** it removes its own worktrees, even when stopped with `kill`. After a crash or `kill -9`, look for leftovers with `git worktree list`, under `target/bench-runner/`.
+
+After changing the script or the map, run `python3 -m unittest discover tools/bench`.
 
 ## 3. Manual before/after, for urgent cases
 
 Use this when a result can't wait for the label, such as a suspected regression in a fix that must merge now. Pick harnesses from the map.
 
-Use criterion's `--save-baseline` to compare two commits. Both runs must share one target directory, because that's where criterion stores the baseline.
+Use criterion's `--save-baseline` to compare two commits. Share criterion's results folder between the two worktrees, but **never share a target directory**: cargo can't tell the two copies apart and may run the old binary for both.
 
 ```bash
-export CARGO_TARGET_DIR=$PWD/target
+export CRITERION_HOME=$PWD/target/criterion
 
 # In a worktree at the merge base with main
 cargo bench -p <crate> --bench <name> -- --save-baseline before
@@ -153,7 +182,7 @@ cargo bench --workspace --bench '*' \
   --features slate-db/bench-internals,slate-executor/bench-internals,slate-store/redb,slate-store/rocksdb
 ```
 
-This is very slow, and it compiles RocksDB. Don't put it in a pre-commit hook.
+This is very slow, and it compiles RocksDB. Don't put it in a pre-commit hook. To compare main with the last release instead, use `tools/bench/run.py --full` (§2).
 
 ## 8. Failure modes to avoid
 
