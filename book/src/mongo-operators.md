@@ -60,6 +60,42 @@ Numbers compare as `f64`, for equality too, so integers beyond 2^53 can match th
 neighbours. The same filters select what an update or delete changes: see
 [Large integers](./querying.md#large-integers).
 
+### `$in`, `$nin`
+
+```slate-find
+products
+{ "category": { "$in": ["Electronics", "Stationery"] } }
+```
+`$in` matches when the field equals **any** listed value, with the same
+`= OR ARRAY_CONTAINS` semantics as `$eq` for each one — so an array field matches
+when any of its elements is in the list, and a `null` in the list also matches a
+missing field. It's an `OR` of those equalities, the same shape SQL
+`c.category IN (…)` desugars to, so on an indexed field the planner unions one
+index lookup per value (an `IndexMerge`) instead of scanning. An empty list
+matches nothing.
+
+`$nin` is the exact complement: it matches every document `$in` doesn't —
+including documents where the field is **missing**, and excluding an array field
+that contains any listed value. An empty `$nin` list matches everything. A `$nin`
+(like `$ne`) can't be served from an index, so it filters a scan.
+
+Each list entry must be a scalar; a document, array or regex inside the list is a
+translation error. `$in` works on an explicit `.[]` path (one `MultikeyEq` per
+value); `$nin` doesn't.
+
+### `$ne`
+
+```slate-find
+products
+{ "category": { "$ne": "Furniture" } }
+```
+The complement of `$eq`: it also matches documents where the field is **missing**,
+and an array field matches only if **no** element equals the value. So
+`{ "field": { "$ne": null } }` means "present and not null". This is where `$ne`
+differs from SQL `!=`, which never matches a missing field; over a field every
+document has as a scalar, the two agree. (Not available on explicit `.[]` array
+paths.)
+
 ### `$exists`
 
 ```slate-find
@@ -107,15 +143,14 @@ products
 { "tags.[]": "office" }
 ```
 matches any document whose `tags` array contains `"office"`. On an explicit `.[]`
-path only equality is supported — range and `$exists` are not.
+path only equality (`$eq`, `$in`) is supported — range, `$exists`, `$ne` and
+`$nin` are not.
 
 ### Unsupported operators
 
-Only the operators above are implemented. Others — including `$in`, `$nin`,
-`$ne`, `$not`, `$nor`, `$elemMatch`, `$type`, `$size`, `$mod` — currently return a
-translation error rather than silently mismatching. (`$in` over an indexed field is
-expressible in SQL today as an `IN (…)` list, which the planner turns into an
-`IndexMerge`; a Mongo `$in` is on the roadmap.)
+Only the operators above are implemented. Others — including `$not`, `$nor`,
+`$elemMatch`, `$all`, `$type`, `$size`, `$mod` — currently return a translation
+error rather than silently mismatching.
 
 ## Update operators
 

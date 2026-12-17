@@ -11,13 +11,25 @@ front-end (`slate-sql`) lower to one shared AST (`slate-ast`), planned by
 `slate-eval` (over the fast `slate-rawbson` field scanner). Two query surfaces, one
 planner/executor/evaluator, so they can't drift. The legacy in-crate v1 engine has
 been **removed** — this is the only engine; a Mongo filter using an untranslated
-operator (`$in`, `$ne`) is a hard error, not a silent fallback.
+operator (`$not`, `$nor`, `$elemMatch`, …) is a hard error, not a silent fallback.
+`$in`, `$nin` and `$ne` are translated (see
+[Mongo operators](./mongo-operators.md#in-nin)); an indexed `$in` plans as an
+`IndexMerge` of index lookups, like SQL `IN`.
 
 **Testing the engine.** Correctness is covered by per-crate unit tests plus the
 external Cosmos parity harness (`tools/cosmos-parity`), which diffs against the real
 emulator. Planned successor: a hermetic golden-replay suite (capture Cosmos results
 offline, commit them, replay in-process) so the oracle runs under `cargo test`
 without Docker.
+
+**Known gap — indexed equality on an array-valued field.** A Mongo equality
+(`{f: v}`, `$eq`, each `$in` value) is planned as a consumed `IndexScan Eq` when
+`f` has a scalar index, on the premise that the field is never an array. But a
+scalar index has no entry for a document whose `f` *is* an array, so such a
+document is silently missed with the index and found without it (the SQL
+`c.f = v OR ARRAY_CONTAINS(c.f, v)` idiom behaves the same). To do: either keep
+array-valued fields out of that plan (e.g. union in a `.[]` index or fall back
+to a scan) or index array elements under the scalar index too.
 
 ## Database Hardening — proposed
 

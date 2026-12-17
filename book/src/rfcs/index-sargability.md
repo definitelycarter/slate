@@ -259,7 +259,9 @@ never reach the planner (`crates/slate-query/src/translate.rs`).
 | `$and`, `$or` | `Binary{And/Or}` (`:72-73`) | structural |
 | `$exists` | `IS_DEFINED(x)` / `NOT …` (`translate_exists:302`) | no — sparse |
 | `$regex` + `$options` | `REGEXMATCH(x, "(?<opts>)<pat>")` (`translate_regex:261`) | **B** iff anchored literal prefix and no `i` option |
-| `$in`, `$nin`, `$ne`, `$not`, `$nor`, `$elemMatch`, `$all`, `$size`, `$type`, `$mod` | — | **unsupported** (`TranslateError::Unsupported`, `:248`) — out of scope until translated. (SQL `IN`/`BETWEEN` are supported and sargable; Mongo `$in` is roadmap.) |
+| `$in` | `OR` of `eq_or_contains` per value (`translate_in`); `false` when empty | yes — `IndexMerge(Or)` of `Scan Eq` when every value is indexable (not with a `null`) |
+| `$nin`, `$ne` | `IIF(<$in / $eq match>, false, true)` (`not_matching`) — so a missing field matches | no |
+| `$not`, `$nor`, `$elemMatch`, `$all`, `$size`, `$type`, `$mod` | — | **unsupported** (`TranslateError::Unsupported`) — out of scope until translated. |
 
 ### Subqueries and `JOIN … IN`
 
