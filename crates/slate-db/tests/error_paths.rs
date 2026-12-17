@@ -481,6 +481,8 @@ fn type_mismatches() -> Vec<(Document, &'static str, &'static str, &'static str)
         // `$pop` on a non-array.
         (doc! { "$pop": { "s": 1 } }, "$pop", "s", "string"),
         (doc! { "$pop": { "z": 1 } }, "$pop", "z", "null"),
+        (doc! { "$pop": { "s.x": 1 } }, "$pop", "s", "string"),
+        (doc! { "$pop": { "z.x": 1 } }, "$pop", "z", "null"),
         // A dotted path through a non-document (#30).
         (doc! { "$set": { "s.x": 1 } }, "$set", "s", "string"),
         (doc! { "$set": { "z.x": 1 } }, "$set", "z", "null"),
@@ -562,6 +564,7 @@ fn check_missing_field_updates<S: Store + Send + Sync + 'static>(
         // No change: `$pop` on missing, `$rename` from missing (the target
         // stays), `$unset` through a scalar or a missing field.
         (doc! { "$pop": { "missing": 1 } }, "missing", None),
+        (doc! { "$pop": { "missing.x": 1 } }, "missing", None),
         (
             doc! { "$rename": { "missing": "s" } },
             "s",

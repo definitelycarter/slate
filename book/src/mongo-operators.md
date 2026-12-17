@@ -224,8 +224,9 @@ null) is a type mismatch.
 ```
 Removes the last element of the array — desugars to [`POP(c.field)`](./functions.md#poparr).
 The value must be `1`; MongoDB's `-1` (remove the first element) is not supported
-and is rejected. Popping a missing field changes nothing; a stored value that
-isn't an array (including null) is a type mismatch.
+and is rejected. Popping a missing field (or a path through one) changes nothing;
+a stored value that isn't an array (including null), or a dotted path through a
+scalar or null (`"a.b"` where `a` is a string), is a type mismatch.
 
 ### `$rename`
 
@@ -251,7 +252,7 @@ these as `TypeMismatch`, `BadValue` or `PathNotViable`; Slate has one variant.
 | `$push` / `$lpush` / `$pop` | not an array (null included) | type mismatch |
 | any operator but `$unset`, on `"a.b"` | `a` a scalar or null | type mismatch |
 | any operator, on `"tags.0"` or `"tags.x"` | `tags` an array | type mismatch (until array-element paths land) |
-| `$unset` on `"a.b"` | `a` a scalar | no change |
+| `$unset` on `"a.b"` | `a` a scalar | no change (but `$pop` there is a type mismatch, as above) |
 | `$inc` / `$push` / `$lpush` / `$set` | missing | creates the field (and parents) |
 | `$pop` / `$unset` | missing | no change |
 | `$rename` from a missing field | — | no change |
@@ -264,6 +265,10 @@ every field as it was — including the ones the other operators would have set.
 before that one keep their changes in the open transaction, and the documents
 after it are not attempted — as in MongoDB. Roll the transaction back to undo
 the earlier ones, or commit to keep them.
+
+**Known difference:** `$inc` on a stored Decimal128 value is rejected as a type
+mismatch; MongoDB supports it (`1.5` → `2.5`). Slate's `INC` handles int, long
+and double only.
 
 The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still
 return `undefined` for an argument of the wrong type, like every other function;

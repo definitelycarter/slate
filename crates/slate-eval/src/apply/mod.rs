@@ -23,9 +23,9 @@
 //! apart from a removal: an undefined result from one of those operators over a
 //! present value is an [`ApplyError::TypeMismatch`]. So is a dotted path through
 //! anything but a document or a missing field (a scalar, null, or an array —
-//! array-element paths aren't supported yet), except that `$unset` through a
-//! scalar is a no-op, as in MongoDB. `$rename` from a missing field changes
-//! nothing. The error fails the whole document before anything is written.
+//! array-element paths aren't supported yet), except that `$unset` (but not
+//! `$pop`) through a scalar is a no-op, as in MongoDB. `$rename` from a missing
+//! field changes nothing. The error fails the whole document before anything is written.
 
 mod inplace;
 
@@ -125,7 +125,10 @@ fn rebuild(
                         bson_type_name(found.element_type()),
                     ));
                 }
-                remove_path(&mut doc, path, 0)
+                // `$pop` through a scalar or null is an error in MongoDB
+                // (PathNotViable); `$unset` through one is a no-op.
+                let through_scalars = assignment.op == UpdateOp::Pop;
+                remove_path(&mut doc, path, 0, through_scalars)
             }
         };
         if let Err(Blocked { depth, found }) = blocked {
@@ -177,9 +180,15 @@ fn set_path(doc: &mut Document, path: &[String], depth: usize, value: Bson) -> R
 }
 
 /// Remove the leaf of the dotted `path` (from segment `depth` on). A missing
-/// segment, or one through a scalar, is a no-op (as in MongoDB); one through an
-/// array is [`Blocked`] until paths into arrays are supported.
-fn remove_path(doc: &mut Document, path: &[String], depth: usize) -> Result<(), Blocked> {
+/// segment is a no-op; one through an array is [`Blocked`] until paths into
+/// arrays are supported. One through a scalar or null is a no-op (`$unset`, as
+/// in MongoDB) unless `block_scalars` is set (`$pop`, which MongoDB rejects).
+fn remove_path(
+    doc: &mut Document,
+    path: &[String],
+    depth: usize,
+    block_scalars: bool,
+) -> Result<(), Blocked> {
     match &path[depth.min(path.len())..] {
         [] => Ok(()),
         [key] => {
@@ -187,10 +196,14 @@ fn remove_path(doc: &mut Document, path: &[String], depth: usize) -> Result<(), 
             Ok(())
         }
         [key, ..] => match doc.get_mut(key) {
-            Some(Bson::Document(child)) => remove_path(child, path, depth + 1),
-            Some(Bson::Array(_)) => Err(Blocked {
+            Some(Bson::Document(child)) => remove_path(child, path, depth + 1, block_scalars),
+            Some(other @ Bson::Array(_)) => Err(Blocked {
                 depth,
-                found: bson_type_name(bson::spec::ElementType::Array),
+                found: bson_type_name(other.element_type()),
+            }),
+            Some(other) if block_scalars => Err(Blocked {
+                depth,
+                found: bson_type_name(other.element_type()),
             }),
             _ => Ok(()),
         },
@@ -578,6 +591,17 @@ mod tests {
     }
 
     #[test]
+    fn inc_on_a_decimal128_errors() {
+        // A known difference: MongoDB increments a Decimal128, `INC` can't.
+        let d: bson::Decimal128 = "1.5".parse().unwrap();
+        on_both(
+            rawdoc! { "_id": "1", "d": d },
+            &[inc("d", Bson::Int32(1))],
+            type_mismatch(UpdateOp::Inc, "d", "d", "decimal"),
+        );
+    }
+
+    #[test]
     fn inc_on_missing_creates_the_field() {
         on_both(
             rawdoc! { "_id": "1" },
@@ -735,9 +759,17 @@ mod tests {
             via_rebuild(&old, &[inc("a.b", Bson::Int32(1))]),
             type_mismatch(UpdateOp::Inc, "a.b", "a.b", "string"),
         );
-        // `$pop` through a scalar finds nothing to pop: no change, as for a
-        // missing field.
-        assert_eq!(via_rebuild(&scalars(), &[pop("s.x")]), Ok(None));
+        // `$pop` through a scalar or null errors too (MongoDB: PathNotViable),
+        // unlike `$unset`; through a missing field it changes nothing.
+        assert_eq!(
+            via_rebuild(&scalars(), &[pop("s.x")]),
+            type_mismatch(UpdateOp::Pop, "s.x", "s", "string"),
+        );
+        assert_eq!(
+            via_rebuild(&scalars(), &[pop("z.x")]),
+            type_mismatch(UpdateOp::Pop, "z.x", "z", "null"),
+        );
+        assert_eq!(via_rebuild(&scalars(), &[pop("missing.x")]), Ok(None));
     }
 
     #[test]
