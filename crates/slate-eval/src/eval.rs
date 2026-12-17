@@ -344,10 +344,30 @@ pub fn compare_bson(a: &Bson, b: &Bson) -> Option<Ordering> {
 
 /// Total order over two defined BSON values: the numeric/lexicographic rule
 /// where they're comparable, else a stable cross-domain type ranking. Shared by
-/// [`order_values`] (`ORDER BY`) and the `MIN`/`MAX` aggregates so all three
-/// agree on ordering.
+/// [`order_values`] (`ORDER BY`, `GROUP BY` key equality) and the `MIN`/`MAX`
+/// aggregates so all of them agree on ordering.
+///
+/// Numbers follow MongoDB: `NaN` equals `NaN` and sorts below every other
+/// number, `-Infinity` included. This is ordering only — `WHERE` comparisons go
+/// through [`compare_values`], where `NaN` stays incomparable (`NaN = NaN` and
+/// `NaN < 1` are both false). Without the `NaN` rule, `partial_cmp` returns
+/// `None` and the type-rank fallback would call `NaN` equal to every number,
+/// which is not an order at all.
 pub fn order_bson(a: &Bson, b: &Bson) -> Ordering {
-    compare_values(a, b).unwrap_or_else(|| type_rank(a).cmp(&type_rank(b)))
+    let ord = match (scalar_of_bson(a), scalar_of_bson(b)) {
+        (Some(Scalar::Num(x)), Some(Scalar::Num(y))) => Some(order_f64(num_f64(&x), num_f64(&y))),
+        (Some(x), Some(y)) => compare_scalar(&x, &y),
+        _ => None,
+    };
+    ord.unwrap_or_else(|| type_rank(a).cmp(&type_rank(b)))
+}
+
+/// Total order over `f64` for sorting: the usual numeric order (so `-0.0` ties
+/// `0.0`), with every `NaN` equal to every other `NaN` and below all non-`NaN`
+/// values.
+fn order_f64(x: f64, y: f64) -> Ordering {
+    x.partial_cmp(&y)
+        .unwrap_or_else(|| y.is_nan().cmp(&x.is_nan()))
 }
 
 /// Total order over values, for `ORDER BY`. Undefined sorts first; values from
@@ -601,5 +621,130 @@ mod tests {
             eval_with(&parse_expr("-c.n"), "c", &doc),
             Value::defined(-5_i64)
         );
+    }
+
+    // ── order_bson: a total order, NaN lowest among numbers (#67) ──
+
+    /// A mixed set covering every number shape that can tie or misorder:
+    /// two NaN bit patterns (incl. a negative NaN), a decimal NaN, signed
+    /// zeros at three widths, both infinities, the same value as Int32 /
+    /// Int64 / Double / Decimal128, i64 extremes, and one value from each
+    /// other scalar domain plus the non-scalar ones.
+    fn mixed_values() -> Vec<Bson> {
+        let dec = |s: &str| Bson::Decimal128(s.parse().unwrap());
+        vec![
+            Bson::Double(f64::NAN),
+            Bson::Double(-f64::NAN),
+            Bson::Double(f64::from_bits(0x7ff8_0000_0000_0001)),
+            dec("NaN"),
+            Bson::Double(f64::NEG_INFINITY),
+            Bson::Double(-1e300),
+            Bson::Int64(i64::MIN),
+            Bson::Int32(-1),
+            Bson::Double(-0.0),
+            Bson::Double(0.0),
+            Bson::Int32(0),
+            Bson::Int64(0),
+            Bson::Int32(1),
+            Bson::Int64(1),
+            Bson::Double(1.0),
+            dec("1.0"),
+            Bson::Double(1.5),
+            Bson::Int64(i64::MAX),
+            Bson::Double(f64::INFINITY),
+            dec("Infinity"),
+            Bson::Null,
+            Bson::Boolean(false),
+            Bson::Boolean(true),
+            Bson::String(String::new()),
+            Bson::String("a".into()),
+            Bson::DateTime(bson::DateTime::from_millis(0)),
+            Bson::DateTime(bson::DateTime::from_millis(1)),
+            Bson::Array(vec![]),
+            Bson::Document(Document::new()),
+        ]
+    }
+
+    #[test]
+    fn order_bson_is_a_total_order_over_mixed_values() {
+        let vals = mixed_values();
+        for a in &vals {
+            // Reflexive.
+            assert_eq!(order_bson(a, a), Ordering::Equal, "{a:?}");
+            for b in &vals {
+                // Antisymmetric: swapping the operands reverses the result.
+                assert_eq!(order_bson(a, b), order_bson(b, a).reverse(), "{a:?} {b:?}");
+                for c in &vals {
+                    // Transitive, for both `<=` and `==`.
+                    let (ab, bc, ac) = (order_bson(a, b), order_bson(b, c), order_bson(a, c));
+                    if ab != Ordering::Greater && bc != Ordering::Greater {
+                        assert_ne!(ac, Ordering::Greater, "{a:?} <= {b:?} <= {c:?}");
+                    }
+                    if ab == Ordering::Equal && bc == Ordering::Equal {
+                        assert_eq!(ac, Ordering::Equal, "{a:?} == {b:?} == {c:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn order_bson_puts_nan_below_every_other_number() {
+        let nan = Bson::Double(f64::NAN);
+        assert_eq!(order_bson(&nan, &Bson::Double(-f64::NAN)), Ordering::Equal);
+        assert_eq!(
+            order_bson(&nan, &Bson::Decimal128("NaN".parse().unwrap())),
+            Ordering::Equal
+        );
+        for v in [
+            Bson::Double(f64::NEG_INFINITY),
+            Bson::Int64(i64::MIN),
+            Bson::Int32(0),
+            Bson::Double(f64::INFINITY),
+        ] {
+            assert_eq!(order_bson(&nan, &v), Ordering::Less, "{v:?}");
+            assert_eq!(order_bson(&v, &nan), Ordering::Greater, "{v:?}");
+        }
+        // Still a number: above null and booleans, below strings.
+        assert_eq!(order_bson(&nan, &Bson::Null), Ordering::Greater);
+        assert_eq!(order_bson(&nan, &Bson::Boolean(true)), Ordering::Greater);
+        assert_eq!(
+            order_bson(&nan, &Bson::String(String::new())),
+            Ordering::Less
+        );
+        // Sorting a shuffled mix gives NaNs first, then -inf.
+        let mut vals = [
+            Bson::Int32(5),
+            Bson::Double(f64::NAN),
+            Bson::Double(f64::NEG_INFINITY),
+            Bson::Int64(1),
+            Bson::Double(f64::NAN),
+        ];
+        vals.sort_by(order_bson);
+        let shown: Vec<String> = vals.iter().map(|v| format!("{v}")).collect();
+        assert_eq!(shown, ["NaN", "NaN", "-inf", "1", "5"]);
+    }
+
+    /// `WHERE` comparisons keep NaN incomparable: the ordering rule above must
+    /// not leak into `compare_values` or the binary operators.
+    #[test]
+    fn where_comparisons_with_nan_are_unchanged() {
+        let nan = Bson::Double(f64::NAN);
+        assert_eq!(compare_values(&nan, &nan), None);
+        assert_eq!(compare_values(&nan, &Bson::Int32(1)), None);
+        assert_eq!(compare_bson(&nan, &Bson::Double(f64::NEG_INFINITY)), None);
+        let doc = bson!({ "n": f64::NAN, "one": 1 });
+        for (src, want) in [
+            ("c.n = c.n", Value::defined(false)),
+            ("c.n != c.n", Value::defined(true)),
+            ("c.n = c.one", Value::defined(false)),
+            ("c.n != c.one", Value::defined(true)),
+            ("c.n < c.one", Value::Undefined),
+            ("c.n <= c.one", Value::Undefined),
+            ("c.n > c.one", Value::Undefined),
+            ("c.n >= c.n", Value::Undefined),
+        ] {
+            assert_eq!(eval_with(&parse_expr(src), "c", &doc), want, "{src}");
+        }
     }
 }
