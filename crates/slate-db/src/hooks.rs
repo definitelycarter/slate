@@ -174,6 +174,13 @@ impl HookSnapshot {
     }
 }
 
+/// Lets the executor validate a trigger's write against its target collection.
+impl slate_executor::ValidatorBindings for HookSnapshot {
+    fn validators_for(&self, cf: &str, collection: &str) -> &[(String, String)] {
+        HookSnapshot::validators_for(self, cf, collection)
+    }
+}
+
 // ── HookRegistry ────────────────────────────────────────────
 
 /// Lock-free, swappable registry of hook definitions.

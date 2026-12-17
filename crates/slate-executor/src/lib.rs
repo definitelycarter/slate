@@ -47,7 +47,7 @@ use slate_planner::{Node, Plan, PlanStats};
 use analyze::Counting;
 pub use budget::Deadline;
 use budget::Ticker;
-pub use env::ExecEnv;
+pub use env::{ExecEnv, ValidatorBindings};
 pub use error::ExecError;
 use nodes::hooks::WriteGate;
 pub use watch::{CapturedEvent, ChangeEvent, Compiled, CompiledWatch, WatchSink};
@@ -201,7 +201,15 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 plan,
             } => {
                 let inner = self.execute(*plan)?;
-                nodes::trigger::execute(self.txn, self.env.trigger, cf, action, triggers, inner)
+                nodes::trigger::execute(
+                    self.txn,
+                    self.env.trigger,
+                    nodes::trigger::TargetValidators::from_env(&self.env),
+                    cf,
+                    action,
+                    triggers,
+                    inner,
+                )
             }
 
             Plan::Upsert {
@@ -442,7 +450,15 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 source,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::trigger::execute(self.txn, self.env.trigger, cf, action, triggers, source)?
+                nodes::trigger::execute(
+                    self.txn,
+                    self.env.trigger,
+                    nodes::trigger::TargetValidators::from_env(&self.env),
+                    cf,
+                    action,
+                    triggers,
+                    source,
+                )?
             }
 
             // The single outer row fed in by an enclosing `Subquery`.

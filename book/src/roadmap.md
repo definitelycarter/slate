@@ -216,7 +216,9 @@ uninstrumented:
   `Trigger`). **Validators** are `dyn Validator` (`Pure`, a write-path gate
   returning a `Verdict`); **triggers** are `dyn Trigger` (`ReadWrite`, a
   column-family-confined `get`/`put`/`delete` context) — a dangling validator or
-  trigger aborts all writes to its collection, fail-safe. With triggers native,
+  trigger aborts all writes to its collection, fail-safe. A trigger's
+  `put`/`merge` runs the target collection's validators (a refusal fails the
+  user write); trigger writes fire no triggers. With triggers native,
   `slate-vm` (the Lua/JS VM) is deleted: the core links no scripting runtime, so
   the whole stack compiles to `wasm32`. UDFs run in compiled positions
   (`SELECT`/`WHERE`); `ORDER BY`/`UNWIND`/`GROUP BY` (which interpret) are a

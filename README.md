@@ -186,8 +186,10 @@ txn.commit()?;
 ```
 
 Validators check the final document of every insert, update, replace, upsert and
-merge, so an already invalid document can still be repaired. Writes made by
-triggers are not validated yet. A failed multi-document write keeps its earlier
+merge, so an already invalid document can still be repaired. A trigger's
+`ctx.put` and `ctx.merge` are validated against the target collection too; a
+rejection fails the user write that fired the trigger. Trigger writes do not fire
+further triggers. A failed multi-document write keeps its earlier
 documents in the transaction, so roll back unless you want them. See
 [Triggers & Validators](book/src/scripting.md).
 

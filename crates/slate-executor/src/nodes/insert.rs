@@ -18,7 +18,7 @@ use crate::{ExecError, ValueIter};
 pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     txn: &'a T,
     handle: CollectionHandle<T::Cf>,
-    gate: WriteGate,
+    gate: WriteGate<'a>,
     source: ValueIter<'a>,
     watch: Option<Rc<WatchSink>>,
 ) -> Result<ValueIter<'a>, ExecError> {
