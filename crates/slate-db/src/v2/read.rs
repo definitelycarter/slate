@@ -146,7 +146,7 @@ pub(crate) fn find_plan<F: Serialize, S: Store>(
             cf: cf.to_string(),
             collection: collection.to_string(),
         },
-        meta: txn.collection_meta(cf, collection)?,
+        meta: txn.collection_meta(cf, collection, &query)?,
         validators: Vec::new(),
         triggers: Vec::new(),
         udfs: txn.udf_bindings_map(cf, collection),

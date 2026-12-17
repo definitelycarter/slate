@@ -24,7 +24,7 @@
 //! `Filter` keeps the result precise) — see [`Residual`].
 
 use bson::{Bson, RawBson};
-use slate_ast::{BinOp, Expression, Literal};
+use slate_ast::{BinOp, Expression, FromSource, Literal, Query};
 
 use crate::plan::{
     CollectionRef, CompoundScanRange, CompoundScanTail, IndexIntersectPart, IndexScanRange,
@@ -67,13 +67,18 @@ pub struct CollectionMeta {
     pub vector_indexes: Vec<VectorIndexMeta>,
     /// Primary-key field path (e.g. `"_id"`).
     pub pk_path: String,
-    /// Single-field (non-`.[]`) indexed paths for which some document currently
-    /// holds an **array** (the engine's array markers). A scalar index has no
-    /// entry for such a document, so for these fields the index alone can't
-    /// answer the Mongo implicit equality `f = v OR ARRAY_CONTAINS(f, v)`. Empty
-    /// for a collection whose indexed fields are all scalar — the common case,
-    /// which keeps the consumed index equality.
-    pub array_valued: Vec<String>,
+    /// Single-field (non-`.[]`) indexed paths **confirmed** to hold no array in
+    /// any document (the engine has no array marker for them). A scalar index
+    /// has no entry for an array-valued document, so only for these fields may
+    /// the index alone answer the Mongo implicit equality
+    /// `f = v OR ARRAY_CONTAINS(f, v)` (see [`mongo_eq_fields`]).
+    ///
+    /// Fail-safe: a field missing here is treated as *possibly* array-valued, so
+    /// forgetting to confirm one costs a slower plan, never a wrong result. The
+    /// primary key is never an array and needs no entry. Callers confirm only
+    /// the fields [`mongo_eq_fields`] names, so a query without such an equality
+    /// does no array check at all.
+    pub scalar_only: Vec<String>,
 }
 
 /// What an index can do for one predicate — the declarative decision the
@@ -327,9 +332,10 @@ fn sargable(
 /// A scalar index holds no entry for a document whose `f` is an array, so it
 /// finds only the scalar half. Whether that is enough depends on the data:
 ///
-/// - No document's `f` is an array (`f` not in [`CollectionMeta::array_valued`])
-///   → the scalar `Eq` alone, **consumed**: every candidate already has `f = v`,
-///   so the idiom is true over them and needs no recheck.
+/// - No document's `f` is an array (`f` is the pk or in
+///   [`CollectionMeta::scalar_only`]) → the scalar `Eq` alone, **consumed**:
+///   every candidate already has `f = v`, so the idiom is true over them and
+///   needs no recheck.
 /// - Some `f` is an array and `f.[]` is indexed → the union of the scalar `Eq`
 ///   and the `f.[]` element lookup, **retained** (the element scan coerces
 ///   numbers like `ARRAY_CONTAINS` does but the recheck keeps it exact).
@@ -343,7 +349,7 @@ fn mongo_eq_access(
     if !meta.indexes.contains(&field) {
         return None;
     }
-    if !meta.array_valued.contains(&field) {
+    if field == meta.pk_path || meta.scalar_only.contains(&field) {
         return Some((
             IndexAccess::Scan {
                 field,
@@ -369,6 +375,101 @@ fn mongo_eq_access(
         merge(LogicalOp::Or, vec![scalar, element]),
         Residual::Retained,
     ))
+}
+
+/// The fields whose array-freedom planning `query` can depend on: each field of
+/// a Mongo implicit equality (`f = v OR ARRAY_CONTAINS(f, v)`) in the top-level
+/// `WHERE` that has a single-field index (other than the primary key, which is
+/// never an array). A caller confirms just these — one array-marker check each —
+/// and records the array-free ones in [`CollectionMeta::scalar_only`]; a query
+/// without such an equality (a pk lookup, a range, a sort, plain SQL `=`) names
+/// none and costs nothing. Pure and in-memory.
+///
+/// The walk covers every `AND`/`OR` level of the filter — a superset of what
+/// [`plan_source`] hands to [`mongo_eq_access`] (conjuncts, then `OR` branches),
+/// so no field the plan asks about is ever left unconfirmed. (`DOCUMENTID(c)`,
+/// desugared to the pk before planning, needs no confirmation either.) A
+/// subquery's own `WHERE` is never planned against an index, so it isn't walked.
+pub fn mongo_eq_fields(query: &Query, meta: &CollectionMeta) -> Vec<String> {
+    let mut fields = Vec::new();
+    let (Some(from), Some(filter)) = (&query.from, &query.filter) else {
+        return fields;
+    };
+    let FromSource::ImplicitContainer { alias } = &from.source else {
+        return fields;
+    };
+    collect_mongo_eq_fields(filter, alias, meta, &mut fields);
+    fields
+}
+
+fn collect_mongo_eq_fields(
+    expr: &Expression,
+    alias: &str,
+    meta: &CollectionMeta,
+    fields: &mut Vec<String>,
+) {
+    // Cheap, allocation-free gate before the full (allocating) idiom match:
+    // the `ARRAY_CONTAINS` operand must be the path of a non-pk single-field
+    // index. This keeps a pk lookup (`{_id: v}`, the hottest find) and an
+    // unindexed field free of any work beyond a pointer walk. A rejected
+    // candidate still recurses below — harmless, as an idiom's two halves are
+    // neither `AND` nor `OR`.
+    if let Some(operand) = array_contains_operand(expr)
+        && !is_path(operand, alias, &meta.pk_path)
+        && meta
+            .indexes
+            .iter()
+            .any(|index| is_path(operand, alias, index))
+        && let Some((field, _)) = as_mongo_eq(expr, alias)
+    {
+        if !fields.contains(&field) {
+            fields.push(field);
+        }
+        return;
+    }
+    if let Expression::Binary {
+        op: BinOp::And | BinOp::Or,
+        lhs,
+        rhs,
+    } = expr
+    {
+        collect_mongo_eq_fields(lhs, alias, meta, fields);
+        collect_mongo_eq_fields(rhs, alias, meta, fields);
+    }
+}
+
+/// The first argument of `X OR ARRAY_CONTAINS(<operand>, _)` — the shape every
+/// Mongo implicit equality has — or `None` for any other expression.
+fn array_contains_operand(expr: &Expression) -> Option<&Expression> {
+    let Expression::Binary {
+        op: BinOp::Or, rhs, ..
+    } = expr
+    else {
+        return None;
+    };
+    match rhs.as_ref() {
+        Expression::Function { name, args }
+            if args.len() == 2 && name.eq_ignore_ascii_case("ARRAY_CONTAINS") =>
+        {
+            args.first()
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` is the member path `alias.<path>` — what [`path_of`] would
+/// render as `path` — checked without allocating.
+fn is_path(expr: &Expression, alias: &str, path: &str) -> bool {
+    let Expression::Member { base, field } = expr else {
+        return false;
+    };
+    match path.strip_suffix(field.as_str()) {
+        Some("") => matches!(base.as_ref(), Expression::Identifier(a) if a == alias),
+        Some(parent) => parent
+            .strip_suffix('.')
+            .is_some_and(|parent| is_path(base, alias, parent)),
+        None => false,
+    }
 }
 
 /// Lower an [`IndexAccess`] into the id-yielding plan node `KeyLookup` consumes.
@@ -1071,7 +1172,7 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
-            array_valued: Vec::new(),
+            scalar_only: Vec::new(),
         }
     }
 
@@ -1090,7 +1191,7 @@ mod tests {
             compound_indexes,
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
-            array_valued: Vec::new(),
+            scalar_only: Vec::new(),
         }
     }
 
@@ -1575,5 +1676,68 @@ mod tests {
             panic!("expected compound");
         };
         assert_eq!(field, "status\u{1}created_at");
+    }
+
+    #[test]
+    fn is_path_agrees_with_path_of() {
+        for (sql, paths) in [
+            (
+                "SELECT * FROM c WHERE c.a = 1",
+                vec!["a", "b", "a.a", "", "c.a"],
+            ),
+            (
+                "SELECT * FROM c WHERE c.a.b = 1",
+                vec!["a.b", "b", "a", "x.b", "a.b.c"],
+            ),
+            (
+                r#"SELECT * FROM c WHERE c["x.y"].z = 1"#,
+                vec!["x.y.z", "y.z", "z"],
+            ),
+            ("SELECT * FROM d WHERE d.a = 1", vec!["a"]),
+        ] {
+            let Expression::Binary { lhs, .. } = parse_where(sql) else {
+                panic!("expected a comparison");
+            };
+            let rendered = path_of(&lhs, "c");
+            for path in paths {
+                assert_eq!(
+                    is_path(&lhs, "c", path),
+                    rendered.as_deref() == Some(path),
+                    "{sql} vs {path:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mongo_eq_fields_skips_pk_and_unindexed_and_finds_nested() {
+        let fields = |sql: &str, indexes: &[&str]| {
+            mongo_eq_fields(&slate_sql::parse(sql).unwrap(), &meta(indexes))
+        };
+        let idiom =
+            |path: &str, v: &str| format!("c.{path} = {v} OR ARRAY_CONTAINS(c.{path}, {v})");
+        let sql = |pred: String| format!("SELECT * FROM c WHERE {pred}");
+        // pk: never an array, never checked — even when indexed.
+        assert!(fields(&sql(idiom("_id", "1")), &["_id", "a"]).is_empty());
+        assert!(fields(&sql(idiom("b", "1")), &["a"]).is_empty());
+        assert_eq!(fields(&sql(idiom("a.b", "1")), &["a.b"]), vec!["a.b"]);
+        // Nested in AND/OR, deduplicated, in first-seen order.
+        let nested = format!(
+            "({}) AND (c.z > 1 OR ({}) OR ({}))",
+            idiom("b", "1"),
+            idiom("a", "2"),
+            idiom("b", "3")
+        );
+        assert_eq!(fields(&sql(nested), &["a", "b"]), vec!["b", "a"]);
+        // A subquery's container isn't the indexed collection.
+        assert!(
+            fields(
+                &format!("SELECT * FROM t IN c.items WHERE {}", idiom("a", "1")),
+                &["a"]
+            )
+            .is_empty()
+        );
+        // No WHERE, no fields.
+        assert!(fields("SELECT * FROM c", &["a"]).is_empty());
     }
 }

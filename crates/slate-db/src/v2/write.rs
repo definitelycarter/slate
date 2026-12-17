@@ -64,7 +64,12 @@ pub(crate) fn update_plan<F: Serialize, U: Serialize, S: Store>(
     let update_raw = bson::serialize_to_raw_document_buf(update)?;
     let assignments = slate_query::update_to_assignments(&update_raw)?;
     let query = super::exec::write_query(&filter_raw, one.then_some(1))?;
-    let ctx = super::exec::write_context(txn, cf, collection, txn.collection_meta(cf, collection)?);
+    let ctx = super::exec::write_context(
+        txn,
+        cf,
+        collection,
+        txn.collection_meta(cf, collection, &query)?,
+    );
     Ok(slate_planner::plan(
         slate_planner::Statement::Update { query, assignments },
         &ctx,
@@ -81,7 +86,12 @@ pub(crate) fn delete_plan<F: Serialize, S: Store>(
 ) -> Result<slate_planner::Plan, DbError> {
     let filter_raw = bson::serialize_to_raw_document_buf(filter)?;
     let query = super::exec::write_query(&filter_raw, one.then_some(1))?;
-    let ctx = super::exec::write_context(txn, cf, collection, txn.collection_meta(cf, collection)?);
+    let ctx = super::exec::write_context(
+        txn,
+        cf,
+        collection,
+        txn.collection_meta(cf, collection, &query)?,
+    );
     Ok(slate_planner::plan(
         slate_planner::Statement::Delete { query },
         &ctx,
@@ -100,7 +110,12 @@ pub(crate) fn replace_plan<F: Serialize, R: Serialize, S: Store>(
     let replacement = bson::serialize_to_raw_document_buf(replacement)?;
     // Replace targets a single document, mirroring v1's `replace_one`.
     let query = super::exec::write_query(&filter_raw, Some(1))?;
-    let ctx = super::exec::write_context(txn, cf, collection, txn.collection_meta(cf, collection)?);
+    let ctx = super::exec::write_context(
+        txn,
+        cf,
+        collection,
+        txn.collection_meta(cf, collection, &query)?,
+    );
     Ok(slate_planner::plan(
         slate_planner::Statement::Replace { query, replacement },
         &ctx,

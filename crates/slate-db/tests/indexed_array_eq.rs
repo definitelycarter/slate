@@ -472,3 +472,158 @@ fn survives_reopen_backup_and_export_import() {
     assert_eq!(ids_from(&imported, rawdoc! { "f": "v" }), want);
     assert!(is_full_scan(&explain_find(&imported, rawdoc! { "f": "v" })));
 }
+
+// ── Queries with no Mongo equality on an indexed field ──────────
+
+/// Indexes `f` and `g`, with an array in `f`.
+fn seed_fg() -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("t").execute(&txn).unwrap();
+    let coll = db.collection("t");
+    for f in ["f", "g"] {
+        coll.indexes()
+            .create(f, IndexOptions::default())
+            .execute(&txn)
+            .unwrap();
+    }
+    coll.insert_many(vec![
+        doc! { "_id": "a", "f": "v", "g": 1 },
+        doc! { "_id": "b", "f": ["v", "w"], "g": 2 },
+        doc! { "_id": "c", "f": Bson::Null, "g": 3 },
+    ])
+    .execute(&txn)
+    .unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+/// The planner meta's index list for `seed_fg`, for `mongo_eq_fields`.
+fn fg_meta() -> slate_planner::CollectionMeta {
+    slate_planner::CollectionMeta {
+        indexes: vec!["f".into(), "g".into()],
+        pk_path: "_id".into(),
+        ..Default::default()
+    }
+}
+
+/// An `_id` lookup, ranges, sorts and plain SQL name no field to check for
+/// arrays — so planning them does no array-marker seek — and plan exactly as
+/// before the array-marker fix, even though `f` holds an array. (The expected
+/// plans were recorded on `main` before the fix.)
+#[test]
+fn queries_without_mongo_eq_check_nothing_and_plan_as_before() {
+    let db = seed_fg();
+    let txn = db.begin(true).unwrap();
+    let coll = db.collection("t");
+    let meta = fg_meta();
+
+    let finds: [(RawDocumentBuf, &str); 5] = [
+        (
+            rawdoc! { "_id": "a" },
+            "Project c\n  KeyLookup default_cf.t\n    Values (1 rows)",
+        ),
+        (
+            rawdoc! { "_id": { "$in": ["a", "b"] } },
+            "Project c\n  Filter ((c._id = \"a\") OR ARRAY_CONTAINS(c._id, \"a\")) OR ((c._id = \"b\") OR ARRAY_CONTAINS(c._id, \"b\"))\n    Scan default_cf.t",
+        ),
+        (
+            rawdoc! { "g": { "$gt": 1 } },
+            "Project c\n  KeyLookup default_cf.t\n    IndexScan default_cf.t.g > 1 forward",
+        ),
+        (
+            rawdoc! { "f": { "$gte": "a", "$lt": "z" } },
+            "Project c\n  KeyLookup default_cf.t\n    IndexScan default_cf.t.f >= \"a\", < \"z\" forward",
+        ),
+        (rawdoc! {}, "Project c\n  Scan default_cf.t"),
+    ];
+    for (filter, want) in finds {
+        let query = slate_query::find_to_query(&filter, &slate_db::FindOptions::default()).unwrap();
+        assert!(
+            slate_planner::mongo_eq_fields(&query, &meta).is_empty(),
+            "{filter:?} should check no field"
+        );
+        assert_eq!(
+            coll.find(&filter).explain(&txn).unwrap().trim_end(),
+            want,
+            "{filter:?}"
+        );
+    }
+
+    assert_eq!(
+        coll.find(rawdoc! { "g": { "$gt": 0 } })
+            .sort("g", slate_db::SortDirection::Asc)
+            .explain(&txn)
+            .unwrap()
+            .trim_end(),
+        "Project c\n  Sort c.g ASC\n    KeyLookup default_cf.t\n      IndexScan default_cf.t.g > 0 forward"
+    );
+    assert_eq!(
+        coll.find(rawdoc! { "_id": "a" })
+            .delete()
+            .explain(&txn)
+            .unwrap()
+            .trim_end(),
+        "Delete default_cf.t\n  Project c\n    KeyLookup default_cf.t\n      Values (1 rows)"
+    );
+
+    let sqls = [
+        (
+            r#"SELECT VALUE c._id FROM c WHERE c._id = "a""#,
+            "Project c._id\n  KeyLookup default_cf.t\n    Values (1 rows)",
+        ),
+        (
+            "SELECT VALUE c._id FROM c WHERE c.g > 1",
+            "Project c._id\n  IndexScan default_cf.t.g > 1 forward covering",
+        ),
+        (
+            r#"SELECT VALUE c._id FROM c WHERE c.f = "v""#,
+            "Project c._id\n  IndexScan default_cf.t.f = \"v\" forward covering",
+        ),
+        (
+            "SELECT VALUE c._id FROM c ORDER BY c.g",
+            "Project c._id\n  Sort c.g ASC\n    Scan default_cf.t",
+        ),
+    ];
+    for (sql, want) in sqls {
+        let query = slate_sql::parse(sql).unwrap();
+        assert!(
+            slate_planner::mongo_eq_fields(&query, &meta).is_empty(),
+            "{sql} should check no field"
+        );
+        assert_eq!(
+            coll.query(sql).explain(&txn).unwrap().trim_end(),
+            want,
+            "{sql}"
+        );
+    }
+    txn.rollback().unwrap();
+}
+
+/// A Mongo equality names exactly its indexed fields — not the pk, not an
+/// unindexed field — once each, through `$and`/`$or`/`$in`.
+#[test]
+fn mongo_eq_fields_names_only_indexed_equalities() {
+    let meta = fg_meta();
+    let fields = |filter: RawDocumentBuf| {
+        let query = slate_query::find_to_query(&filter, &slate_db::FindOptions::default()).unwrap();
+        slate_planner::mongo_eq_fields(&query, &meta)
+    };
+    assert_eq!(fields(rawdoc! { "f": "v" }), vec!["f"]);
+    assert_eq!(
+        fields(rawdoc! { "f": "v", "g": 2, "_id": "a", "h": 1 }),
+        vec!["f", "g"]
+    );
+    assert_eq!(
+        fields(rawdoc! { "$or": [{ "g": 1 }, { "f": { "$in": ["v", "w"] } }] }),
+        vec!["g", "f"]
+    );
+    assert_eq!(
+        fields(rawdoc! { "g": { "$gt": 1 }, "f": { "$eq": "v" } }),
+        vec!["f"]
+    );
+    assert!(fields(rawdoc! { "h": "v" }).is_empty());
+    let sql =
+        slate_sql::parse(r#"SELECT * FROM c WHERE c.f = "v" OR ARRAY_CONTAINS(c.f, "v")"#).unwrap();
+    assert_eq!(slate_planner::mongo_eq_fields(&sql, &meta), vec!["f"]);
+}

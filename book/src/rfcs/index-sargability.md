@@ -48,8 +48,11 @@ Sargable today (`crates/slate-planner/src/sargable.rs`), all confirmed by
   desugared before the planner).
 - Mongo `{x: lit}` → the `x = lit OR ARRAY_CONTAINS(x, lit)` idiom (`as_mongo_eq`),
   planned by `mongo_eq_access` according to whether any document's `x` is an
-  array (`CollectionMeta::array_valued`, from the engine's array markers — see
-  fact 3 below):
+  array. Only fields the query's Mongo equalities name (`mongo_eq_fields`, an
+  in-memory walk of the `WHERE`; never the pk) are checked against the engine's
+  array markers — see fact 3 below — and the array-free ones are listed in
+  `CollectionMeta::scalar_only`. That list is fail-safe: an unlisted field is
+  treated as possibly array-valued.
   - never an array → an `Eq` on the scalar index, **consumed** (every candidate
     has `x = lit`, so the idiom is true over them, and nothing is missed);
   - sometimes an array, `x.[]` indexed → `IndexMerge(Or)` of the scalar `Eq` and

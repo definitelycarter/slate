@@ -856,17 +856,18 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
-            array_valued: Vec::new(),
+            scalar_only: Vec::new(),
         }
     }
 
+    /// `age` indexed, and confirmed to hold no array value (`scalar_only`).
     fn age_indexed() -> CollectionMeta {
         CollectionMeta {
             indexes: vec!["age".into()],
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
-            array_valued: Vec::new(),
+            scalar_only: vec!["age".into()],
         }
     }
 
@@ -1074,7 +1075,7 @@ mod tests {
             compound_indexes: Vec::new(),
             vector_indexes: Vec::new(),
             pk_path: "_id".into(),
-            array_valued: Vec::new(),
+            scalar_only: Vec::new(),
         }
     }
 
@@ -1509,7 +1510,7 @@ mod tests {
     #[test]
     fn mongo_eq_on_indexed_field_uses_index_and_consumes_recheck() {
         // `{age: 41}` on a scalar-indexed field whose values are all scalar
-        // (`array_valued` empty) → index Eq, with the idiom *consumed* (no
+        // (`age` in `scalar_only`) → index Eq, with the idiom *consumed* (no
         // residual Filter): the index returns only docs whose `age` already
         // equals 41, so the `OR ARRAY_CONTAINS` recheck is always true over the
         // candidates, and with no array-valued `age` it misses nothing.
@@ -1548,11 +1549,11 @@ mod tests {
         assert!(matches!(*source, Node::Scan { .. }));
     }
 
-    /// `age_indexed()` where some document's `age` is an array, optionally with
-    /// the `age.[]` element index too.
+    /// `age_indexed()` where `age` is not confirmed array-free (some document's
+    /// `age` is an array), optionally with the `age.[]` element index too.
     fn age_array_valued(element_index: bool) -> CollectionMeta {
         let mut meta = age_indexed();
-        meta.array_valued = vec!["age".into()];
+        meta.scalar_only.clear();
         if element_index {
             meta.indexes.push("age.[]".into());
         }
@@ -1652,7 +1653,7 @@ mod tests {
                 dtype: crate::plan::VectorDataType::Float32,
             }],
             pk_path: "_id".into(),
-            array_valued: Vec::new(),
+            scalar_only: Vec::new(),
         }
     }
 

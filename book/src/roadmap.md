@@ -31,7 +31,9 @@ filters. Now the engine keeps an **array marker** (`a\0{collection}\0{field}\0{d
 for each document whose single-field index path holds an array, maintained by the
 same index diff as the `i` entries (so it disappears when the field stops being an
 array, and is rebuilt by import, repair and the v1 → v2 index-encoding migration).
-Planning a query reads, per single-field index, whether any marker exists:
+Planning a query checks for markers only on the fields its Mongo equalities
+name (`mongo_eq_fields`) — never the pk — so an `_id` lookup, a range, a sort or
+plain SQL does no extra seek. For each such field:
 
 - no arrays → the consumed `IndexScan Eq`, unchanged;
 - arrays and an `f.[]` index → `IndexMerge(Or)` of the scalar `Eq` and the element
@@ -39,9 +41,12 @@ Planning a query reads, per single-field index, whether any marker exists:
 - arrays and no `f.[]` index → a filtered scan.
 
 Plain SQL `=`, ranges and `IN` never match an array, so they keep using the
-sparse index. Cost: one prefix seek per single-field index when a
-find/update/delete/replace is planned, and one field lookup per index on each
-write. Follow-up (not done): the marker keyspace could itself be a candidate
+sparse index. Cost: one prefix seek per indexed field a Mongo equality names,
+when its find/update/delete/replace is planned, and one field lookup per index
+on each write.
+The planner meta is fail-safe: it lists fields *confirmed* array-free
+(`scalar_only`), so a field nobody checked just loses the consumed plan.
+Follow-up (not done): the marker keyspace could itself be a candidate
 source — union the scalar `Eq` with the array-valued documents — instead of a
 full scan when there's no `f.[]` index.
 
