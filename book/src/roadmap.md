@@ -42,8 +42,8 @@ plain SQL does no extra seek. For each such field:
 
 Plain SQL `=`, ranges and `IN` never match an array, so they keep using the
 sparse index. Cost: one prefix seek per indexed field a Mongo equality names,
-when its find/update/delete/replace is planned, and one field lookup per index
-on each write.
+when its find/update/delete/replace is planned; writes find array values in the
+same walk that builds the index entries, so they read each indexed field once.
 The planner meta is fail-safe: it lists fields *confirmed* array-free
 (`scalar_only`), so a field nobody checked just loses the consumed plan.
 Follow-up (not done): the marker keyspace could itself be a candidate

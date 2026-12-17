@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::encoding::bson_value::BsonValue;
-use crate::encoding::index_record::{array_markers_from_document, unique_entries_from_document};
+use crate::encoding::index_record::unique_entries_from_document;
 use crate::encoding::{IndexRecord, Record};
 use crate::error::EngineError;
 
@@ -107,7 +107,8 @@ impl<'a> IndexDiff<'a> {
             Some(record) => {
                 let new_doc = record.doc()?;
                 let new_ttl = record.ttl_millis();
-                let entries = IndexRecord::from_document(
+                // Index entries and array markers in one walk of the paths.
+                let (entries, markers) = IndexRecord::from_document_with_markers(
                     collection,
                     &self.property_paths,
                     new_doc,
@@ -124,12 +125,6 @@ impl<'a> IndexDiff<'a> {
                         self.doc_id,
                     )
                 };
-                let markers = array_markers_from_document(
-                    collection,
-                    &self.property_paths,
-                    new_doc,
-                    self.doc_id,
-                );
                 (entries, unique, markers)
             }
             None => (Vec::new(), Vec::new(), Vec::new()),
@@ -141,7 +136,7 @@ impl<'a> IndexDiff<'a> {
                 let old_rec = Record::from_bytes(data.to_vec())?;
                 let old_ttl = old_rec.ttl_millis();
                 let old_doc = old_rec.doc()?;
-                let entries = IndexRecord::from_document(
+                let (entries, markers) = IndexRecord::from_document_with_markers(
                     collection,
                     &self.property_paths,
                     old_doc,
@@ -158,12 +153,6 @@ impl<'a> IndexDiff<'a> {
                         self.doc_id,
                     )
                 };
-                let markers = array_markers_from_document(
-                    collection,
-                    &self.property_paths,
-                    old_doc,
-                    self.doc_id,
-                );
                 (entries, unique, markers)
             }
             None => (Vec::new(), Vec::new(), Vec::new()),
@@ -228,18 +217,22 @@ impl<'a> IndexDiff<'a> {
         // document, so — like an `i` entry — it needs no collision check. The
         // common scalar-only write produces none on either side.
         // Cancel the markers present on both sides; what is left of the new
-        // set is written and what is left of the old set is deleted.
-        let mut new_markers = new_markers;
-        let mut old_markers = old_markers;
-        old_markers.retain(|old| match new_markers.iter().position(|new| new == old) {
-            Some(pos) => {
-                new_markers.swap_remove(pos);
-                false
-            }
-            None => true,
-        });
-        puts.extend(new_markers.into_iter().map(|marker| (marker, Vec::new())));
-        deletes.extend(old_markers);
+        // set is written and what is left of the old set is deleted. Skipped
+        // outright in the common case — no array on either side — where both
+        // lists are empty (and, being empty `Vec`s, never allocated).
+        if !(new_markers.is_empty() && old_markers.is_empty()) {
+            let mut new_markers = new_markers;
+            let mut old_markers = old_markers;
+            old_markers.retain(|old| match new_markers.iter().position(|new| new == old) {
+                Some(pos) => {
+                    new_markers.swap_remove(pos);
+                    false
+                }
+                None => true,
+            });
+            puts.extend(new_markers.into_iter().map(|marker| (marker, Vec::new())));
+            deletes.extend(old_markers);
+        }
 
         Ok(IndexChanges {
             puts,
