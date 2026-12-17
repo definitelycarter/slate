@@ -118,9 +118,9 @@ fn resolve_index_scan(
             // so the unbounded-lower case can *move* `field_prefix` into the lower
             // bound rather than clone it.
             let hi = match upper {
+                // A single-field value is followed by the doc id.
                 Some((v, _incl)) => {
-                    let key = value_key(encode_index_value(v, field)?.bytes.as_ref());
-                    upper_after(&key)
+                    range_upper(&field_prefix, &encode_index_value(v, field)?, true)
                 }
                 None => upper_after(&field_prefix),
             };
@@ -209,12 +209,10 @@ fn resolve_compound_scan(
             // Upper first so the unbounded-lower case can move `prefix`.
             let hi = match upper {
                 Some((v, _incl)) => {
-                    // Clone justified: when both bounds are present the lower-bound
-                    // branch below still needs `prefix`, so the upper key is built
-                    // from a copy. Bounded both-sided ranges are the rare case.
-                    let mut key = prefix.clone();
-                    key.extend_from_slice(encode_index_value(v, field)?.bytes.as_ref());
-                    upper_after(&key)
+                    // The ranged component is followed by the doc id only when it
+                    // is the last one; otherwise the next component's bytes follow.
+                    let last = range.eq_prefix.len() + 1 == type_byte_count;
+                    range_upper(&prefix, &encode_index_value(v, field)?, last)
                 }
                 None => upper_after(&prefix),
             };
@@ -249,6 +247,61 @@ fn encode_index_value(value: &bson::Bson, field: &str) -> Result<BsonValue<'stat
             field: field.to_string(),
             value_type: unscannable_bson_type(value),
         })
+}
+
+/// The highest type tag a doc id can carry (`BsonValue::from_raw_bson_ref`
+/// accepts ObjectId, String, Int32, Int64, Double, DateTime and Boolean). An
+/// index key puts the doc id's tag byte straight after the last component's
+/// value bytes.
+const MAX_DOC_ID_TAG: u8 = ElementType::Int64 as u8;
+
+/// Exclusive upper bound for a range scan whose upper value `upper` sits right
+/// after `prefix` (the field prefix plus any equality components). `last` says
+/// whether `upper`'s component is the index's last, so that the doc id follows
+/// it, rather than another component's bytes.
+///
+/// Fixed-width values just stop past `prefix ++ upper`. A string is stored as
+/// its raw bytes with no terminator, so a stored string `s` that is a proper
+/// prefix of `upper` (and so sorts below it) is followed by whatever comes
+/// next, which can sort past `prefix ++ upper`: `"a"` then a string id's tag
+/// `0x02` is `a\x02…`, above the `< "a\0"` bound. The bound must cover every
+/// such entry:
+/// - last component: what follows is a doc-id tag, at most
+///   [`MAX_DOC_ID_TAG`]. Cut `upper` at its first byte that a tag can exceed
+///   and stop just past the tag range there. Ordinary text (no bytes that low)
+///   keeps the tight bound.
+/// - otherwise: the next component can start with any byte, so only the end of
+///   `prefix` is safe.
+///
+/// The executor rechecks every candidate, so a wider range costs work only.
+fn range_upper(prefix: &[u8], upper: &BsonValue<'_>, last: bool) -> Bound<Vec<u8>> {
+    let after = |key: &[u8]| match increment_key(key) {
+        Some(end) => Bound::Excluded(end),
+        None => Bound::Unbounded,
+    };
+    let bytes: &[u8] = &upper.bytes;
+    if upper.tag != ElementType::String {
+        let mut key = Vec::with_capacity(prefix.len() + bytes.len());
+        key.extend_from_slice(prefix);
+        key.extend_from_slice(bytes);
+        return after(&key);
+    }
+    if !last {
+        return after(prefix);
+    }
+    let mut key = Vec::with_capacity(prefix.len() + bytes.len() + 1);
+    key.extend_from_slice(prefix);
+    match bytes.iter().position(|&b| b <= MAX_DOC_ID_TAG) {
+        Some(cut) => {
+            key.extend_from_slice(&bytes[..cut]);
+            key.push(MAX_DOC_ID_TAG + 1);
+            Bound::Excluded(key)
+        }
+        None => {
+            key.extend_from_slice(bytes);
+            after(&key)
+        }
+    }
 }
 
 /// Whether `tag` is one of the numeric types unified onto the f64 index key.
