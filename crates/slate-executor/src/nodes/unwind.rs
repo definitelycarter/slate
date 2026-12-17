@@ -2,13 +2,15 @@
 //!
 //! For each row, evaluates `array` against the current environment and emits
 //! one row per element, extending the environment with `{alias: element}`. A
-//! non-array or undefined `array` yields no rows (inner-join semantics).
+//! non-array or undefined `array` yields no rows (inner-join semantics). The
+//! array expression is compiled once per execution (see `raweval::compile`), so
+//! it resolves `udf.*` calls exactly as `WHERE` does.
 
 use bson::raw::{BindRawBsonRef, CStr, CString, RawBsonRef, RawDocumentBuf};
 use bson::{Bson, RawBson};
 use slate_ast::Expression;
 use slate_eval::EvalError;
-use slate_eval::raweval::{self, RawValue};
+use slate_eval::raweval::{self, Compiled, RawValue};
 
 use super::env::{bindings_of, row_env};
 use crate::{ExecEnv, ExecError, ValueIter};
@@ -33,9 +35,13 @@ pub(crate) fn execute<'a>(
             return Box::new(std::iter::once(Err(err)));
         }
     };
+    // Compile the array expression once. The node reads environment rows (each
+    // row's top-level fields are the bindings, see `row_env`), so there is no
+    // sole alias: identifiers resolve by name, as in the interpreter.
+    let program = raweval::compile(&array, None, env.udf_ctx());
     Box::new(source.flat_map(move |item| {
         let rows: Box<dyn Iterator<Item = Result<Option<RawBson>, ExecError>>> = match item {
-            Ok(Some(row)) => match expand(&row, &alias_key, &array, &env) {
+            Ok(Some(row)) => match expand(&row, &alias_key, &program, &env) {
                 Ok(rows) => Box::new(rows.into_iter().map(|r| Ok(Some(r)))),
                 Err(e) => Box::new(std::iter::once(Err(e))),
             },
@@ -51,7 +57,7 @@ pub(crate) fn execute<'a>(
 fn expand(
     row: &RawBson,
     alias_key: &CStr,
-    array: &Expression,
+    array: &Compiled,
     env: &ExecEnv,
 ) -> Result<Vec<RawBson>, ExecError> {
     let bindings = bindings_of(row)?;
@@ -68,7 +74,7 @@ fn expand(
     // Each output row is `{<existing bindings>, alias: <element>}`, built by
     // appending raw refs — no whole-document decode. A non-array / undefined
     // `array` yields no rows (inner-join semantics).
-    match raweval::eval(array, &renv)? {
+    match raweval::eval_compiled(array, &renv)? {
         RawValue::Ref(RawBsonRef::Array(a)) => {
             for elem in a {
                 let elem = elem.map_err(|e| EvalError {

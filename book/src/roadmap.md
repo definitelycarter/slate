@@ -257,9 +257,13 @@ uninstrumented:
   `put`/`merge` runs the target collection's validators (a refusal fails the
   user write); trigger writes fire no triggers. With triggers native,
   `slate-vm` (the Lua/JS VM) is deleted: the core links no scripting runtime, so
-  the whole stack compiles to `wasm32`. UDFs run in compiled positions
-  (`SELECT`/`WHERE`); `ORDER BY`/`UNWIND`/`GROUP BY` (which interpret) are a
-  follow-up.
+  the whole stack compiles to `wasm32`. UDFs run in every query position:
+  `SELECT`, `WHERE`, and (since #46) `ORDER BY` keys, `GROUP BY` keys, aggregate
+  arguments and the `JOIN … IN` (unwind) source, which now compile their
+  expressions once per query like `WHERE` instead of interpreting them per row.
+  Errors match `WHERE` in every position: an unbound name is a plan error, a
+  bound-but-unregistered one errors when a row is evaluated. Whether to make the
+  unregistered case a plan error everywhere is a separate, open decision.
 
 ## Public API
 
