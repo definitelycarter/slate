@@ -12,7 +12,7 @@ mod query;
 mod sort;
 mod translate;
 
-pub use error::TranslateError;
+pub use error::{Input, TranslateError};
 pub use query::{DistinctOptions, FindOptions};
 pub use sort::{Sort, SortDirection};
 pub use translate::{ALIAS, find_to_query, translate_filter, update_to_assignments};
