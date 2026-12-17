@@ -672,6 +672,13 @@ fn extract_subqueries(
                 .map(|a| extract_subqueries(a, container, meta, out, outer, next))
                 .collect(),
         },
+        Expression::Udf { name, args } => Expression::Udf {
+            name,
+            args: args
+                .into_iter()
+                .map(|a| extract_subqueries(a, container, meta, out, outer, next))
+                .collect(),
+        },
         Expression::Object(fields) => Expression::Object(
             fields
                 .into_iter()
@@ -718,6 +725,15 @@ fn rewrite_projection(
             Expression::Identifier(slot)
         }
         Expression::Function { name, args } => Expression::Function {
+            name,
+            args: args
+                .into_iter()
+                .map(|a| rewrite_projection(a, group_keys, out))
+                .collect(),
+        },
+        // A UDF is never an aggregate, but its arguments may hold one or a group
+        // key (`udf.f(COUNT(1))`, `udf.f(c.k)` under `GROUP BY c.k`).
+        Expression::Udf { name, args } => Expression::Udf {
             name,
             args: args
                 .into_iter()
@@ -775,6 +791,10 @@ fn desugar_pk(expr: Expression, pk_path: &str) -> Expression {
             member_chain_expr(arg, pk_path)
         }
         Expression::Function { name, args } => Expression::Function {
+            name,
+            args: args.into_iter().map(|a| desugar_pk(a, pk_path)).collect(),
+        },
+        Expression::Udf { name, args } => Expression::Udf {
             name,
             args: args.into_iter().map(|a| desugar_pk(a, pk_path)).collect(),
         },
