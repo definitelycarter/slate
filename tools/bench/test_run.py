@@ -61,10 +61,14 @@ class Selection(unittest.TestCase):
             self.assertEqual(self.select("README.md", file), "all", file)
 
     def test_first_matching_rule_wins(self):
-        self.assertEqual(self.select("crates/slate-eval/src/apply/mod.rs"), {"slate-eval/apply"})
+        # The narrow apply rule, not the broad evaluator rule below it.
+        self.assertEqual(
+            self.select("crates/slate-eval/src/apply/mod.rs"),
+            {"slate-eval/apply", "slate-db/write"},
+        )
 
     def test_files_are_combined(self):
-        both = self.select("crates/slate-eval/src/apply/mod.rs", "crates/slate-trigger/src/lib.rs")
+        both = self.select("crates/slate-eval/benches/apply.rs", "crates/slate-trigger/src/lib.rs")
         self.assertEqual(both, {"slate-eval/apply", "slate-db/write"})
 
     def test_rocksdb_only_for_rocksdb_changes(self):

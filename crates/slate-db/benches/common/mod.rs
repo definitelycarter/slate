@@ -9,7 +9,7 @@ use slate_db::DatabaseBuilder;
 use slate_db::bench::Database;
 use slate_db::v2::{IndexOptions, TriggerFunction, UdfFunction, ValidatorFunction};
 use slate_db::{TriggerCtx, TriggerError, UdfError, ValidatorCtx, ValidatorError, Value, Verdict};
-use slate_store::MemoryStore;
+use slate_store::{MemoryStore, RedbStore, Store};
 
 // ── Constants ───────────────────────────────────────────────
 
@@ -407,4 +407,100 @@ pub fn realistic_seeded_engine(n: usize) -> Database<MemoryStore> {
     }
     txn.commit().unwrap();
     engine
+}
+
+// ── Write-path fixtures (update / replace / upsert / merge / delete) ─
+
+/// Open `builder` over `store`, create the collection `bench` with indexes on
+/// `status` and `contacts_count`, optionally bind the pass-through validator
+/// and/or trigger, and commit `n` realistic documents (`rec-0` … `rec-{n-1}`).
+///
+/// The write bench runs each mutation in a transaction it never commits, so one
+/// seeded database serves every iteration. Bind a hook only if `builder`
+/// registered it (see [`hooked_builder`]).
+pub fn seeded_write_engine<S: Store + Send + Sync + 'static>(
+    builder: DatabaseBuilder,
+    store: S,
+    n: usize,
+    validated: bool,
+    triggered: bool,
+) -> Database<S> {
+    let engine = builder.open(store).unwrap();
+    let txn = engine.begin(false).unwrap();
+    engine.collections().create("bench").execute(&txn).unwrap();
+    let coll = engine.collection("bench");
+    for field in ["status", "contacts_count"] {
+        coll.indexes()
+            .create(field, IndexOptions::default())
+            .execute(&txn)
+            .unwrap();
+    }
+    if validated {
+        coll.validators()
+            .create("accept_all", ValidatorFunction::from_name("accept_all"))
+            .execute(&txn)
+            .unwrap();
+    }
+    if triggered {
+        coll.triggers()
+            .create("noop", TriggerFunction::from_name("noop"))
+            .execute(&txn)
+            .unwrap();
+    }
+    for chunk in generate_realistic_batch(n).chunks(1000) {
+        coll.insert_many(chunk.to_vec()).execute(&txn).unwrap();
+    }
+    txn.commit().unwrap();
+    engine
+}
+
+/// A builder registering the pass-through validator and/or trigger that
+/// [`seeded_write_engine`] binds.
+pub fn hooked_builder(validated: bool, triggered: bool) -> DatabaseBuilder {
+    let mut builder = db_builder();
+    if validated {
+        builder = builder.with_validator("accept_all", accept_all);
+    }
+    if triggered {
+        builder = builder.with_trigger("noop", noop_trigger);
+    }
+    builder
+}
+
+/// A seeded memory-backed write engine with no hooks.
+pub fn memory_write_engine(n: usize) -> Database<MemoryStore> {
+    seeded_write_engine(db_builder(), MemoryStore::new(), n, false, false)
+}
+
+/// A seeded redb-backed write engine with no hooks. Keep the returned
+/// [`TempDir`](tempfile::TempDir) alive as long as the database.
+pub fn redb_write_engine(n: usize) -> (Database<RedbStore>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RedbStore::open(&dir.path().join("bench.redb")).unwrap();
+    (
+        seeded_write_engine(db_builder(), store, n, false, false),
+        dir,
+    )
+}
+
+/// `{"_id": "rec-{i}"}` for each seeded document: the per-statement filters of
+/// the `*_one` benches, built once outside the timed region.
+pub fn id_filters(n: usize) -> Vec<bson::Document> {
+    (0..n)
+        .map(|i| bson::doc! { "_id": format!("rec-{i}") })
+        .collect()
+}
+
+/// Realistic documents for `rec-{start}` … `rec-{start+n-1}`, each with
+/// `status` set to `"archived"` so a write over a seeded document always
+/// changes it (and moves its `status` index entry).
+pub fn archived_batch(start: usize, n: usize) -> Vec<bson::Document> {
+    let mut rng = StdRng::seed_from_u64(43);
+    (start..start + n)
+        .map(|i| {
+            let mut doc = generate_realistic_doc(&mut rng, i);
+            doc.insert("status", "archived");
+            doc
+        })
+        .collect()
 }
