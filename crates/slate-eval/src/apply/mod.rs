@@ -23,8 +23,8 @@
 //! apart from a removal: an undefined result from one of those operators over a
 //! present value is an [`ApplyError::TypeMismatch`]. So is a dotted path through
 //! anything but a document or a missing field (a scalar, null, or an array —
-//! array-element paths aren't supported yet), except that `$unset` (but not
-//! `$pop`) through a scalar is a no-op, as in MongoDB. `$rename` from a missing
+//! array-element paths aren't supported yet), except that `$unset` through a
+//! scalar is a no-op, as in MongoDB. `$rename` from a missing
 //! field changes nothing. The error fails the whole document before anything is written.
 
 mod inplace;
@@ -125,9 +125,11 @@ fn rebuild(
                         bson_type_name(found.element_type()),
                     ));
                 }
-                // `$pop` through a scalar or null is an error in MongoDB
-                // (PathNotViable); `$unset` through one is a no-op.
-                let through_scalars = assignment.op == UpdateOp::Pop;
+                // `$pop`, and `$rename` from, a path through a scalar or null
+                // is an error in MongoDB (PathNotViable); `$unset` through
+                // one is a no-op.
+                let through_scalars =
+                    matches!(assignment.op, UpdateOp::Pop | UpdateOp::RenameSource);
                 remove_path(&mut doc, path, 0, through_scalars)
             }
         };
@@ -182,7 +184,8 @@ fn set_path(doc: &mut Document, path: &[String], depth: usize, value: Bson) -> R
 /// Remove the leaf of the dotted `path` (from segment `depth` on). A missing
 /// segment is a no-op; one through an array is [`Blocked`] until paths into
 /// arrays are supported. One through a scalar or null is a no-op (`$unset`, as
-/// in MongoDB) unless `block_scalars` is set (`$pop`, which MongoDB rejects).
+/// in MongoDB) unless `block_scalars` is set (`$pop` and a `$rename` source,
+/// which MongoDB rejects).
 fn remove_path(
     doc: &mut Document,
     path: &[String],
@@ -770,6 +773,18 @@ mod tests {
             type_mismatch(UpdateOp::Pop, "z.x", "z", "null"),
         );
         assert_eq!(via_rebuild(&scalars(), &[pop("missing.x")]), Ok(None));
+        // `$rename` from a path through a scalar or null errors (MongoDB:
+        // PathNotViable) and keeps the target; from a missing parent it
+        // changes nothing.
+        for (from, parent, found) in [("s.x", "s", "string"), ("z.x", "z", "null")] {
+            for to in ["y", "n"] {
+                assert_eq!(
+                    via_rebuild(&scalars(), &rename(from, to)),
+                    type_mismatch(UpdateOp::RenameSource, from, parent, found),
+                );
+            }
+        }
+        assert_eq!(via_rebuild(&scalars(), &rename("missing.x", "n")), Ok(None));
     }
 
     #[test]
