@@ -240,8 +240,9 @@ uninstrumented:
   triggers done; `slate-vm` removed.* Native Rust hooks behind one model — a
   database-scoped code bag (`register` / `with_udf` / `with_validator` /
   `with_trigger`) plus per-collection durable bindings (`functions().create` /
-  `validators().create` / `triggers().create`), resolved once per query (UDFs when the
-  query is compiled; validators and triggers) and run under `catch_unwind`. The binding
+  `validators().create` / `triggers().create`), resolved once per query (UDFs when each
+  node compiles its expressions — per outer row inside a correlated subquery;
+  validators and triggers) and run under `catch_unwind`. The binding
   maps a name to a native function; the bag supplies the code.
   `dangling_bindings()` reports unresolved symbols (tagged `Udf` / `Validator` /
   `Trigger`). **Validators** are `dyn Validator` (`Pure`, a write-path gate
@@ -254,10 +255,12 @@ uninstrumented:
   the whole stack compiles to `wasm32`. UDFs run in every query position:
   `SELECT`, `WHERE`, and (since #46) `ORDER BY` keys, `GROUP BY` keys, aggregate
   arguments and the `JOIN … IN` (unwind) source, which now compile their
-  expressions once per query like `WHERE` instead of interpreting them per row.
-  Errors match `WHERE` in every position: an unbound name is a plan error, a
-  bound-but-unregistered one errors when a row is evaluated. Whether to make the
-  unregistered case a plan error everywhere is a separate, open decision.
+  expressions once per node execution like `WHERE` instead of interpreting them
+  per row. Errors match `WHERE` in every position: an unbound name is a plan
+  error, a bound-but-unregistered one errors when the call is evaluated. Whether
+  to make the unregistered case a plan error everywhere is a separate, open
+  decision. **Follow-up:** watch filters compile without the collection's
+  bindings, so a `udf.*` call in one never resolves (the watch never fires).
 
 ## Public API
 

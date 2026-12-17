@@ -204,8 +204,8 @@ db.collection("orders")
 **Resolution & errors.** The binding resolves at **plan build** — a `udf.name`
 with no binding is a plan error before any row runs, and `EXPLAIN` catches it.
 The bag resolves at **execution** — a binding whose target was never registered
-fails the query when it first evaluates a row (so a query that reads no rows
-succeeds). A UDF is assumed **pure** (the engine may call it
+fails the query when it first evaluates the call (so a query that reads no rows,
+or never reaches the call because of short-circuiting, succeeds). A UDF is assumed **pure** (the engine may call it
 any number of times) and runs behind a `catch_unwind` boundary, so a panicking
 UDF fails the query, not the process.
 
@@ -215,9 +215,15 @@ target isn't registered — to check at startup rather than at query time.
 
 > **Where UDFs run.** Everywhere a query evaluates an expression: `SELECT`,
 > `WHERE`, `ORDER BY` keys, `GROUP BY` keys, aggregate arguments (`SUM(udf.f(c.x))`)
-> and the `JOIN … IN` source. Each position compiles its expressions once per
-> query, so the binding and the bag are resolved once, not per row, and the
-> errors above are the same in every position.
+> and the `JOIN … IN` / `FROM x IN` source. Each node compiles its expressions
+> once per execution, so the binding and the bag are resolved once, not per row
+> (inside a correlated subquery the subplan runs, and compiles, once per outer
+> row), and the errors above are the same in every position.
+>
+> **Watch filters are the exception.** A watch's filter is compiled without the
+> collection's bindings, so a `udf.*` call in it never resolves: the filter
+> errors on every change, and a watch treats an evaluation error as a non-match,
+> so it never fires.
 
 ## Index Configuration
 
