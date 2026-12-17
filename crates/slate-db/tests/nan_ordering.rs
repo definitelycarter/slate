@@ -79,12 +79,28 @@ fn open(setup: Setup, docs: Vec<Document>) -> Database<MemoryStore> {
     db
 }
 
+/// Which query surface a plan came from.
+#[derive(Clone, Copy, PartialEq)]
+enum Surface {
+    Sql,
+    Find,
+}
+
 /// Assert the plan reads through the index `setup` provides, or none.
-fn plan_check(setup: Setup, plan: &str, ctx: &str) {
-    let ok = match setup {
-        Setup::NoIndex => !plan.contains("IndexScan"),
-        Setup::G => plan.contains("IndexScan") && !plan.contains("CompoundIndexScan"),
-        Setup::GV => plan.contains("CompoundIndexScan"),
+///
+/// One exception: a `find` against the compound `[g, v]` index may plan a
+/// plain `Scan`. Mongo's implicit equality `{g: "a"}` lowers to
+/// `g = "a" OR ARRAY_CONTAINS(g, "a")`, which a single-field index on `g`
+/// serves but a compound index does not (not sargable there on `main`), so
+/// only the SQL queries are guaranteed a `CompoundIndexScan`.
+fn plan_check(setup: Setup, surface: Surface, plan: &str, ctx: &str) {
+    let ok = match (setup, surface) {
+        (Setup::NoIndex, _) => !plan.contains("IndexScan"),
+        (Setup::G, _) => plan.contains("IndexScan") && !plan.contains("CompoundIndexScan"),
+        (Setup::GV, Surface::Sql) => plan.contains("CompoundIndexScan"),
+        (Setup::GV, Surface::Find) => {
+            plan.contains("CompoundIndexScan") || !plan.contains("IndexScan")
+        }
     };
     assert!(ok, "{ctx}: {setup:?} chose\n{plan}");
 }
@@ -118,7 +134,7 @@ fn sql_rows(db: &Database<MemoryStore>, setup: Setup, sql: &str) -> Vec<Bson> {
     let txn = db.begin(true).unwrap();
     let coll = db.collection("t");
     let q = coll.query(sql);
-    plan_check(setup, &q.explain(&txn).unwrap(), sql);
+    plan_check(setup, Surface::Sql, &q.explain(&txn).unwrap(), sql);
     q.iter::<Bson>(&txn).unwrap().map(|r| r.unwrap()).collect()
 }
 
@@ -160,7 +176,12 @@ fn find_rows(
     for (field, dir) in keys {
         q = q.sort(field, *dir);
     }
-    plan_check(setup, &q.explain(&txn).unwrap(), &format!("find {keys:?}"));
+    plan_check(
+        setup,
+        Surface::Find,
+        &q.explain(&txn).unwrap(),
+        &format!("find {keys:?}"),
+    );
     q.iter_raw(&txn)
         .unwrap()
         .map(|r| Document::try_from(r.unwrap().as_ref()).unwrap())
