@@ -22,7 +22,9 @@
 > are **`slate-wasm` (a JavaScript function)** and **`slate-uniffi` (a Swift
 > function)**.
 >
-> **Remaining work is tracked in** [#46](https://github.com/definitelycarter/slate/issues/46).
+> UDFs run in every query position, including `ORDER BY`, `GROUP BY`, aggregates and
+> `UNWIND` ([#46](https://github.com/definitelycarter/slate/issues/46), done). Still open: a `udf.*` call in a watch filter never
+> resolves, because watch filters compile without the collection's bindings.
 
 ## Summary
 

@@ -11,8 +11,8 @@
 see the [Native Functions RFC](./native-functions.md), now fully built. Each is a role-typed
 trait (`dyn Trigger` / `dyn Validator` / `dyn Udf`) registered into a database-scoped *bag*
 of code, with a durable per-collection *binding* mapping a name to a function. Validators and
-triggers are resolved once per query and run under `catch_unwind`; UDFs resolve at plan
-build. A dangling binding (code missing from the bag) aborts the affected writes, fail-safe,
+triggers are resolved once per query and run under `catch_unwind`; UDF bindings are checked at plan
+build and the code is looked up when each node compiles its expressions. A dangling binding (code missing from the bag) aborts the affected writes, fail-safe,
 and is reported by `dangling_bindings()`.
 
 There is **no scripting VM**: `slate-vm` (the former Lua/JS runtime) was deleted when

@@ -144,6 +144,15 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable, so a `WHERE` over them matches nothing. One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
+#### NaN
+
+Sorting and filtering treat `NaN` differently, on purpose:
+
+- **Ordering follows MongoDB.** In `ORDER BY` / `.sort(...)`, `GROUP BY` and `MIN`/`MAX`, `NaN` equals `NaN` and sorts below every other number, `-Infinity` included (and above `null`). Ascending, `[5, NaN, 1, -Infinity, null]` sorts as `null, NaN, -Infinity, 1, 5`. All `NaN`s form one `GROUP BY` group; over numbers, `MIN` is `NaN` when one is present and `MAX` ignores `NaN` unless every value is `NaN`. `MIN`/`MAX` still rank other types by type, so `null` (which sorts below every number) wins `MIN`: `MIN` over `null`, `NaN` and `5` is `null`.
+- **`DISTINCT` compares exact stored values.** It dedups by type and bits rather than by the sort order's equality, so two `NaN`s with different bit patterns stay distinct, as do `1` and `1.0` — where `GROUP BY` merges each pair into one group.
+- **Comparisons in `WHERE` don't match `NaN`.** `NaN` is incomparable there, as in IEEE 754: `c.v = NaN`, `c.v < NaN` and even `c.v = c.v` are false for a `NaN` value, and `c.v != NaN` is true. The same goes for `find` (`{v: NaN}` and `{v: {$in: [NaN]}}` match nothing), which differs from MongoDB, where `{v: NaN}` matches `NaN`.
+- **A `NaN` bound on an indexed field is an error.** `NaN` is never an index key, so with an index on `v` the query fails with an error for `{v: {$lt: NaN}}` (any range operator) and SQL `c.v = NaN`, `c.v < NaN` or `c.v IN (NaN)` instead of returning no rows. `find`'s `{v: NaN}` and `{v: {$in: [NaN]}}` still return no rows.
+
 ### Iterating results
 
 A terminal turns a `find` or `query` builder into a std [`Iterator`], so
@@ -206,7 +215,8 @@ db.collection("orders")
 **Resolution & errors.** The binding resolves at **plan build** — a `udf.name`
 with no binding is a plan error before any row runs, and `EXPLAIN` catches it.
 The bag resolves at **execution** — a binding whose target was never registered
-fails the query when it runs. A UDF is assumed **pure** (the engine may call it
+fails the query when it first evaluates the call (so a query that reads no rows,
+or never reaches the call because of short-circuiting, succeeds). A UDF is assumed **pure** (the engine may call it
 any number of times) and runs behind a `catch_unwind` boundary, so a panicking
 UDF fails the query, not the process.
 
@@ -214,9 +224,17 @@ UDF fails the query, not the process.
 `(query_name, native_name)` pairs; `db.dangling_bindings()` lists bindings whose
 target isn't registered — to check at startup rather than at query time.
 
-> **Where UDFs run.** UDFs evaluate in compiled expression positions — `SELECT`
-> and `WHERE`. `ORDER BY`, `UNWIND`, and `GROUP BY` are interpreted per row, so a
-> `udf.*` there is not yet supported ([#46](https://github.com/definitelycarter/slate/issues/46)).
+> **Where UDFs run.** Everywhere a query evaluates an expression: `SELECT`,
+> `WHERE`, `ORDER BY` keys, `GROUP BY` keys, aggregate arguments (`SUM(udf.f(c.x))`)
+> and the `JOIN … IN` / `FROM x IN` source. Each node compiles its expressions
+> once per execution, so the binding and the bag are resolved once, not per row
+> (inside a correlated subquery the subplan runs, and compiles, once per outer
+> row), and the errors above are the same in every position.
+>
+> **Watch filters are the exception.** A watch's filter is compiled without the
+> collection's bindings, so a `udf.*` call in it never resolves: the filter
+> errors on every change, and a watch treats an evaluation error as a non-match,
+> so it never fires.
 
 ## Index Configuration
 

@@ -1131,3 +1131,62 @@ fn from_container_alias_form() {
         vec!["alan", "grace"]
     );
 }
+
+#[test]
+fn implicit_equality_matches_documents_and_arrays_inside_arrays() {
+    // `x = v OR ARRAY_CONTAINS(x, v)` (the Mongo implicit-equality idiom) is
+    // fused into one compiled node; with a document or array `v` it must still
+    // compare array elements deeply, exactly as `ARRAY_CONTAINS` does.
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("m").execute(&txn).unwrap();
+    db.collection("m")
+        .insert_many(vec![
+            doc! { "_id": "1", "a": [{ "x": 1 }], "b": [[1, 2]] },
+            doc! { "_id": "2", "a": [{ "x": 2 }], "b": [[3]] },
+            doc! { "_id": "3", "a": { "x": 1 } },
+        ])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+
+    let txn = db.begin(true).unwrap();
+    let ids = |sql: &str| -> Vec<String> {
+        db.collection("m")
+            .query(sql)
+            .iter::<String>(&txn)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        ids(r#"SELECT VALUE c._id FROM c WHERE c.a = {"x": 1} OR ARRAY_CONTAINS(c.a, {"x": 1})"#),
+        vec!["1"]
+    );
+    assert_eq!(
+        ids("SELECT VALUE c._id FROM c WHERE c.b = [3] OR ARRAY_CONTAINS(c.b, [3])"),
+        vec!["2"]
+    );
+
+    // The same predicate as a GROUP BY key (the third document's key is
+    // undefined: not an array, and documents don't compare equal with `=`).
+    let mut groups: Vec<Document> = db
+        .collection("m")
+        .query(
+            r#"SELECT (c.a = {"x": 1} OR ARRAY_CONTAINS(c.a, {"x": 1})) AS k, COUNT(1) AS n
+               FROM c GROUP BY (c.a = {"x": 1} OR ARRAY_CONTAINS(c.a, {"x": 1}))"#,
+        )
+        .iter::<Document>(&txn)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    groups.sort_by_key(|d| d.get_bool("k").ok());
+    assert_eq!(
+        groups,
+        vec![
+            doc! { "n": 1_i64 },
+            doc! { "k": false, "n": 1_i64 },
+            doc! { "k": true, "n": 1_i64 },
+        ]
+    );
+}

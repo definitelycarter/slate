@@ -62,7 +62,7 @@ status at a glance; this table is organised by theme.
 
 | RFC | Status | Summary |
 |-----|--------|---------|
-| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs in ORDER BY / GROUP BY / UNWIND deferred ([#46](https://github.com/definitelycarter/slate/issues/46)). |
+| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs run in every query position ([#46](https://github.com/definitelycarter/slate/issues/46)); a UDF in a watch filter never resolves yet. |
 | [User-Defined Logic](./user-defined-logic.md) | 🟡 Partial | Umbrella for user-defined logic; triggers/validators/UDFs shipped native (via Native Functions); computed fields, key extractors, partial-index filters, and transform pipelines remain ([#47](https://github.com/definitelycarter/slate/issues/47); partial-index filters [#42](https://github.com/definitelycarter/slate/issues/42)). |
 
 ## Public API

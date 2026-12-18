@@ -2,8 +2,10 @@
 //!
 //! A *blocking* transform: it buffers the whole source, evaluates each row's
 //! sort keys against the row environment with the shared evaluator,
-//! sorts, then emits. Because it consumes the source eagerly (which can fail),
-//! its `execute` is fallible. The value ordering is `slate_eval::eval::order_values`
+//! sorts, then emits. The keys are compiled once per execution (see
+//! `raweval::compile`), so they resolve `udf.*` calls exactly as `WHERE` does.
+//! Because it consumes the source eagerly (which can fail), its `execute` is
+//! fallible. The value ordering is `slate_eval::eval::order_values`
 //! — the one definition shared with the in-memory engine, so `ORDER BY` can't
 //! drift.
 
@@ -13,10 +15,10 @@ use bson::RawBson;
 use slate_ast::{OrderByItem, SortDirection};
 use slate_eval::Value;
 use slate_eval::eval::order_values;
-use slate_eval::raweval;
+use slate_eval::raweval::{self, Compiled};
 use slate_planner::RowBinding;
 
-use super::env::with_row_env;
+use super::env::{sole_alias, with_row_env};
 use crate::budget;
 use crate::{ExecEnv, ExecError, ValueIter};
 
@@ -27,12 +29,17 @@ pub(crate) fn execute<'a>(
     source: ValueIter<'a>,
     env: ExecEnv<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
+    // Compile the key expressions once; each row evaluates the resolved form.
+    let programs: Vec<Compiled> = keys
+        .iter()
+        .map(|key| raweval::compile(&key.expr, sole_alias(&binding), env.udf_ctx()))
+        .collect();
     let mut rows: Vec<(Vec<Value>, RawBson)> = Vec::new();
     for item in source {
         // Undefined upstream rows are dropped (they'd be dropped at the
         // output boundary anyway).
         let Some(row) = item? else { continue };
-        let key_values = eval_keys(&row, &binding, &keys, &env)?;
+        let key_values = eval_keys(&row, &binding, &programs, &env)?;
         rows.push((key_values, row));
         // OOM guard: cap the buffered rows (Resource Limits RFC, B).
         budget::check_cap(rows.len(), env.materialization_cap, "Sort")?;
@@ -43,20 +50,20 @@ pub(crate) fn execute<'a>(
     Ok(Box::new(rows.into_iter().map(|(_, row)| Ok(Some(row)))))
 }
 
-/// Evaluate each sort key expression against one row environment.
+/// Evaluate each compiled sort key against one row environment.
 fn eval_keys(
     row: &RawBson,
     binding: &RowBinding,
-    keys: &[OrderByItem],
+    programs: &[Compiled],
     env: &ExecEnv,
 ) -> Result<Vec<Value>, ExecError> {
     with_row_env(row, binding, env, |renv| {
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
+        let mut out = Vec::with_capacity(programs.len());
+        for program in programs {
             // Sort keys are buffered, so they materialize to owned `Value`; the
             // ordering itself is the shared `order_values`, so `ORDER BY` can't
             // drift.
-            out.push(raweval::eval(&key.expr, renv)?.into_value()?);
+            out.push(raweval::eval_compiled(program, renv)?.into_value()?);
         }
         Ok(out)
     })

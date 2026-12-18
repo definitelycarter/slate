@@ -188,10 +188,11 @@ pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> 
         Expression::Subquery { .. } => Err(EvalError {
             message: "subquery must be lowered by the planner, not evaluated directly".into(),
         }),
-        // UDFs are resolved and baked at compile time (see `compile`), so the
-        // interpreted walk never executes one in the compiled SELECT/WHERE path.
-        // It is reached only from positions that interpret instead of compiling
-        // (ORDER BY / UNWIND / GROUP BY), where UDFs are not yet supported.
+        // UDFs are resolved and baked at compile time (see `compile`), and every
+        // query position (WHERE, SELECT, ORDER BY, GROUP BY, aggregate
+        // arguments, JOIN … IN) evaluates the compiled form. The interpreted
+        // walk is left to in-place update expressions, which come from the Mongo
+        // update translator and so never contain a UDF call.
         Expression::Udf { name, .. } => Err(EvalError {
             message: format!("user-defined function udf.{name} is not supported in this position"),
         }),
@@ -546,10 +547,10 @@ fn build_object<'a>(fields: &'a [(String, Expression)], env: &RowEnv<'a>) -> Res
     //
     // This re-validates each key per call. The hot projection path doesn't reach
     // here — `compile`/`Compiled::Object` validates keys once into [`ObjKey`] and
-    // appends by reference (see [`append_field`]). This interpreter path only
-    // runs for the uncompiled callers (`eval`), i.e. object literals in
-    // `ORDER BY` / `GROUP BY` / `JOIN … IN` expressions, which are rare; routing
-    // those nodes through `compile` would remove the per-call key validation.
+    // appends by reference (see [`append_field`]). Every query position
+    // compiles, so this interpreter path only runs for in-place update
+    // expressions (`apply::inplace`), which come from the Mongo update
+    // translator.
     let mut doc = RawDocumentBuf::new();
     for (k, v) in fields {
         // Undefined fields are omitted (Cosmos behavior).
@@ -1082,7 +1083,10 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             if eq == Some(true) {
                 return Ok(bool_value(true));
             }
-            let contains = array_contains(&b, &needle).as_bool();
+            // The `ARRAY_CONTAINS` arm, exactly as the interpreter dispatches it:
+            // `array_contains_value` deep-compares a document/array needle, where
+            // the scalar-only `array_contains` would never match one.
+            let contains = array_contains_value(b, needle)?.as_bool();
             Ok(RawValue::from_value(or3(eq, contains)))
         }
         Compiled::RegexMatch { subject, regex } => {
@@ -1251,6 +1255,8 @@ mod tests {
             "address": { "city": "Austin", "zip": "78701" },
             "tags": ["x", "y", "z"],
             "m": { "k": 9_i32 },
+            "objs": [{ "x": 1_i32 }, { "x": 2_i32 }],
+            "arrs": [[1_i32, 2_i32], [3_i32]],
         });
 
         for src in [
@@ -1308,6 +1314,14 @@ mod tests {
             "c.name = \"ada\" OR ARRAY_CONTAINS(c.name, \"ada\")",
             "c.name = \"zzz\" OR ARRAY_CONTAINS(c.name, \"zzz\")",
             "c.age = 30 OR ARRAY_CONTAINS(c.tags, \"y\")",
+            // …with a document or array needle, which `ARRAY_CONTAINS` compares
+            // deeply: array of documents, array of arrays, and a document base.
+            r#"c.objs = { "x": 1 } OR ARRAY_CONTAINS(c.objs, { "x": 1 })"#,
+            r#"c.objs = { "x": 9 } OR ARRAY_CONTAINS(c.objs, { "x": 9 })"#,
+            "c.arrs = [3] OR ARRAY_CONTAINS(c.arrs, [3])",
+            "c.arrs = [9] OR ARRAY_CONTAINS(c.arrs, [9])",
+            r#"c.m = { "k": 9 } OR ARRAY_CONTAINS(c.m, { "k": 9 })"#,
+            r#"ARRAY_CONTAINS(c.objs, { "x": 2 })"#,
         ] {
             assert_agree(src, &doc);
         }
