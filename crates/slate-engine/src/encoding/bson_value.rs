@@ -348,6 +348,8 @@ impl std::fmt::Display for BsonValue<'_> {
                 let b = self.bytes.first().is_some_and(|&v| v != 0);
                 write!(f, "{b}")
             }
+            // A unique key's null slot (a missing or `null` field).
+            ElementType::Null => f.write_str("null"),
             _ => self.fmt_raw_tag(f),
         }
     }
@@ -615,6 +617,14 @@ mod tests {
             "1700000000000"
         );
         assert_eq!(show(RawBsonRef::Boolean(true)), "true");
+    }
+
+    #[test]
+    fn display_null_slot() {
+        assert_eq!(
+            BsonValue::from_parts(ElementType::Null, &[]).to_string(),
+            "null"
+        );
     }
 
     #[test]

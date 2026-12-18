@@ -5,7 +5,7 @@
 > are green; numeric `Eq`/`Range` are now tight seeks. Two follow-ups were
 > deliberately deferred — see [Deferred work](#deferred-work).
 >
-> **Remaining work is tracked in** [#20](https://github.com/definitelycarter/slate/issues/20).
+> The unique-index follow-up landed with [#20](https://github.com/definitelycarter/slate/issues/20).
 
 ## Problem
 
@@ -184,9 +184,9 @@ for doc-ids, fetch records, and return original BSON.
   queries miss Decimal128 values ([#65](https://github.com/definitelycarter/slate/issues/65)).
 - **DateTime** — stays on its own `i64` encoding (a timestamp, not a member of the
   numeric line). Do not fold it in.
-- **Unique index** — decided: unique (`u`) entries will **collapse** to the f64 key
+- **Unique index** — done: unique (`u`) entries **collapse** to the f64 key
   too, so `5`/`5L`/`5.0` are one value (matching `compare_bson`, the `i` index, and
-  Cosmos). Shipped behavior is still per-`(type, value)`; the decision, its rationale
+  Cosmos), since index-encoding v4. The decision, its rationale
   (slate already chose f64; Cosmos is pure f64 and owns the 2⁵³ ceiling; Mongo's
   exact model considered and deferred), and the string-key guidance live in
   [Unique Indexes → Numeric uniqueness across types](./unique-indexes.md#numeric-uniqueness-across-types).
@@ -222,16 +222,14 @@ regressions.
 
 Two items were intentionally left out of Phase 2, to be picked up separately:
 
-- **Unique-index numeric collapse — decided, not yet implemented.** Only the regular
-  (`i`) index projects numerics to f64 today; unique (`u`) entries still encode
-  per-`(type, value)`. The [decision](./unique-indexes.md#numeric-uniqueness-across-types)
-  is to collapse `u` too, so `5`/`5L`/`5.0` are one value (matching `compare_bson`,
-  the `i` index, and the Cosmos oracle, which is itself pure f64). To implement:
-  project `u` values through `into_index_value`, settle the type-byte question, flip
-  the per-type test, and ship it with the unique-index planner point-get (gated on
-  it). The 2⁵³ within-type cost is accepted — it is the f64 model slate already runs,
-  and Cosmos's documented stance is to use a string key for exact integers beyond
-  2⁵³.
+- **Unique-index numeric collapse — done** ([#20](https://github.com/definitelycarter/slate/issues/20)).
+  Unique (`u`) entries project numerics through `into_index_value` like the `i`
+  index, under one shared numeric type byte, so `5`/`5L`/`5.0` are one value
+  (matching `compare_bson`, the `i` index, and the Cosmos oracle, which is itself
+  pure f64). The [decision](./unique-indexes.md#numeric-uniqueness-across-types)
+  accepts the 2⁵³ within-type cost — it is the f64 model slate already runs, and
+  Cosmos's documented stance is to use a string key for exact integers beyond
+  2⁵³. The unique-index planner point-get remains a separate follow-up.
 - **`into_index_value` decode-then-reencode.** The write path builds a per-type
   `BsonValue` (`from_raw_bson_ref`) and then decodes it back to a number to
   re-encode as the f64 key — three steps where one would do. Negligible per insert,

@@ -148,14 +148,14 @@ they're flagged on export).
 
 ### Manifest schema
 
-The manifest is `{ version, collections: [CollectionDef] }`. **Version 3** (current)
+The manifest is `{ version, collections: [CollectionDef] }`. **Version 4** (current)
 records each collection's full definition:
 
 | Field | Contents |
 |---|---|
 | `cf`, `name`, `pk_path`, `ttl_path` | Collection identity and key paths. |
 | `file` | The collection's document-stream file in the dump directory (`0001.bson`, …). Import requires a plain file name and a regular file (never a link), and refuses two collections (or a collection and the manifest) whose files are one file on disk. |
-| `indexes` | `[{ fields: [..], unique }]` — every secondary index. `fields` lists the components in key order, so a compound index is explicit rather than a joined identity. Includes the TTL path's index, which import skips (the collection recreates it). |
+| `indexes` | `[{ fields: [..], unique, sparse }]` — every secondary index. `fields` lists the components in key order, so a compound index is explicit rather than a joined identity. `sparse` marks a sparse unique index ([#20](https://github.com/definitelycarter/slate/issues/20)). Includes the TTL path's index, which import skips (the collection recreates it). |
 | `vector_indexes` | `[{ path, dims, metric, dtype }]` — every flat vector index with its full options (`Float32` / `Float16` / `Int8`). |
 | `validators`, `triggers`, `functions` | `[{ name, func }]` — bindings by name to a native function. |
 
@@ -169,7 +169,10 @@ Bindings are created after the collection's documents load, so the dumped
 documents are restored as data: validators do not re-judge them and triggers do not
 re-fire.
 
-**Version 2** dumps carried the same definition without `file`: each stream was
+**Version 3** dumps carried the same definition without `sparse`, which
+predates the option. They still import, with every unique index non-sparse.
+
+**Version 2** dumps also lacked `file`: each stream was
 named `<cf>.<collection>.bson`. Collection names are unrestricted, so that rule
 could give two collections one file (cf `a.b` + `c` and cf `a` + `b.c`; the second
 overwrote the first and import loaded its documents into both) or place a file

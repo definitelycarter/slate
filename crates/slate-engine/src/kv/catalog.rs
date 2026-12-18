@@ -18,6 +18,17 @@ use super::{CollectionMeta, SYS_CF};
 
 // ── Catalog helpers ─────────────────────────────────────────────
 
+/// A collection's index paths, split by role (see
+/// [`KvTransaction::split_index_specs`]).
+pub(crate) struct IndexPaths {
+    /// Every secondary index path.
+    pub(crate) indexes: Vec<String>,
+    /// The unique ones.
+    pub(crate) unique: Vec<String>,
+    /// The sparse unique ones.
+    pub(crate) sparse: Vec<String>,
+}
+
 impl<'a, S: Store + 'a> KvTransaction<'a, S> {
     pub(crate) fn sys_cf(&self) -> Result<<S::Txn<'a> as Transaction>::Cf, EngineError> {
         Ok(self.txn.cf(SYS_CF)?)
@@ -58,8 +69,9 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
 
     /// Load index definitions for a collection from the sys CF.
     ///
-    /// The index config value encodes uniqueness: a leading `0x01` byte marks a
-    /// unique index. Legacy/empty values are non-unique.
+    /// The index config value encodes the options: a leading `0x01` byte marks
+    /// a unique index, and a second `0x01` byte a sparse one. Legacy/empty
+    /// values are non-unique; a unique value with no second byte is non-sparse.
     pub(crate) fn load_indexes(
         &self,
         cf: &str,
@@ -75,6 +87,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                 specs.push(IndexSpec {
                     path: field.into_owned(),
                     unique: value.first() == Some(&1),
+                    sparse: value.get(1) == Some(&1),
                 });
             }
         }
@@ -106,18 +119,27 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         Ok(specs)
     }
 
-    /// Split loaded index specs into the full path list (drives `i` entries)
-    /// and the unique subset (drives `u` entries + enforcement).
-    fn split_index_specs(specs: Vec<IndexSpec>) -> (Vec<String>, Vec<String>) {
-        let mut indexes = Vec::with_capacity(specs.len());
-        let mut unique_indexes = Vec::new();
+    /// Split loaded index specs into the full path list (drives `i` entries),
+    /// the unique subset (drives `u` entries + enforcement) and the sparse
+    /// subset of that.
+    pub(crate) fn split_index_specs(specs: Vec<IndexSpec>) -> IndexPaths {
+        let mut paths = IndexPaths {
+            indexes: Vec::with_capacity(specs.len()),
+            unique: Vec::new(),
+            sparse: Vec::new(),
+        };
         for spec in specs {
             if spec.unique {
-                unique_indexes.push(spec.path.clone());
+                // The handle keeps each list as plain paths; a unique path is
+                // short and appears in at most three of them.
+                paths.unique.push(spec.path.clone());
+                if spec.sparse {
+                    paths.sparse.push(spec.path.clone());
+                }
             }
-            indexes.push(spec.path);
+            paths.indexes.push(spec.path);
         }
-        (indexes, unique_indexes)
+        paths
     }
 
     /// Drop any cached handle for `(cf, name)` so the next `collection()` call
@@ -146,15 +168,16 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             return Ok(handle.clone());
         }
         let meta = self.load_collection_meta(cf, name)?;
-        let (indexes, unique_indexes) = Self::split_index_specs(self.load_indexes(cf, name)?);
+        let paths = Self::split_index_specs(self.load_indexes(cf, name)?);
         let vector_indexes = self.load_vector_indexes(cf, name)?;
         let cf_handle = self.txn.cf(cf)?;
         let handle = CollectionHandle::new(
             name.to_string(),
             cf.to_string(),
             cf_handle,
-            indexes,
-            unique_indexes,
+            paths.indexes,
+            paths.unique,
+            paths.sparse,
             vector_indexes,
             meta.pk,
             meta.ttl,
@@ -185,16 +208,16 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
         let mut handles = Vec::new();
         for (cf_name, name) in entries {
             let meta = self.load_collection_meta(&cf_name, &name)?;
-            let (indexes, unique_indexes) =
-                Self::split_index_specs(self.load_indexes(&cf_name, &name)?);
+            let paths = Self::split_index_specs(self.load_indexes(&cf_name, &name)?);
             let vector_indexes = self.load_vector_indexes(&cf_name, &name)?;
             let cf_handle = self.txn.cf(&cf_name)?;
             handles.push(CollectionHandle::new(
                 name,
                 cf_name,
                 cf_handle,
-                indexes,
-                unique_indexes,
+                paths.indexes,
+                paths.unique,
+                paths.sparse,
                 vector_indexes,
                 meta.pk,
                 meta.ttl,
@@ -336,6 +359,12 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
         // to itself, so existing single-field keys are unchanged.
         let identity = crate::encoding::key::join_index_fields(fields);
 
+        // `sparse` only changes which documents claim a unique slot.
+        if options.sparse && !options.unique {
+            return Err(EngineError::InvalidDocument(format!(
+                "a sparse index must also be unique: {identity}"
+            )));
+        }
         // Unique indexes are scalar-only for now: a multikey (`[]`) component
         // would imply element-wise uniqueness semantics we don't yet support.
         if options.unique && fields.iter().any(|f| f.contains("[]")) {
@@ -363,8 +392,13 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
         if self.txn.get(&sys, &config_key)?.is_some() {
             return Err(EngineError::IndexExists(format!("{collection}.{identity}")));
         }
-        // Config value encodes uniqueness: `0x01` for unique, empty otherwise.
-        let config_value: &[u8] = if options.unique { &[1] } else { &[] };
+        // Config value encodes the options: `0x01` for unique, `0x01 0x01` for
+        // sparse unique, empty otherwise.
+        let config_value: &[u8] = match (options.unique, options.sparse) {
+            (true, true) => &[1, 1],
+            (true, false) => &[1],
+            (false, _) => &[],
+        };
         self.txn.put(&sys, &config_key, config_value)?;
 
         // Backfill: scan all existing records and create index entries.
@@ -374,12 +408,10 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             .scan_prefix(&cf_handle, &record_prefix)?
             .collect::<Result<_, _>>()?;
 
-        let indexes = vec![identity.clone()];
-        let unique_paths = if options.unique {
-            vec![identity.clone()]
-        } else {
-            Vec::new()
-        };
+        // The one new index, borrowed as the path lists the encoders take.
+        let indexes = std::slice::from_ref(&identity);
+        let unique_paths: &[String] = if options.unique { indexes } else { &[] };
+        let sparse_paths: &[String] = if options.sparse { indexes } else { &[] };
         // Tracks unique slots claimed during backfill (u_key → owning entry
         // value). A fresh index has no pre-existing `u` keys, so this in-memory
         // map is authoritative for collision detection.
@@ -395,7 +427,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
 
             // Regular `i` entries, written for every indexed path (compound
             // identities produce one combined entry; see `from_document`).
-            let entries = IndexRecord::from_document(collection, &indexes, doc, &doc_id, ttl)?;
+            let entries = IndexRecord::from_document(collection, indexes, doc, &doc_id, ttl)?;
             if !entries.is_empty() {
                 let refs: Vec<(&[u8], &[u8])> = entries
                     .iter()
@@ -406,16 +438,20 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
 
             // Array markers for a document whose value at a single-field path
             // is an array (which the scalar index above holds no entry for).
-            for marker in array_markers_from_document(collection, &indexes, doc, &doc_id)? {
+            for marker in array_markers_from_document(collection, indexes, doc, &doc_id)? {
                 self.txn.put(&cf_handle, &marker, &[])?;
             }
 
             // For a unique index, also write `u` entries — failing the whole
             // operation if existing data already holds a duplicate value.
             if options.unique {
-                for (u_key, u_val) in
-                    unique_entries_from_document(collection, &unique_paths, doc, &doc_id)?
-                {
+                for (u_key, u_val) in unique_entries_from_document(
+                    collection,
+                    unique_paths,
+                    sparse_paths,
+                    doc,
+                    &doc_id,
+                )? {
                     if let Some(existing) = seen_unique.get(&u_key) {
                         return Err(unique_violation(collection, &u_key, existing));
                     }

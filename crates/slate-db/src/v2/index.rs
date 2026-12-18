@@ -92,18 +92,48 @@ impl From<&[String]> for IndexPaths {
 
 /// Options for a secondary index — single, compound, or unique. The number of
 /// fields (single vs compound) comes from the `paths` passed to
-/// [`Indexes::create`]; this only carries the uniqueness flag.
+/// [`Indexes::create`]; this only carries the uniqueness and sparse flags.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOptions {
     /// Enforce that no two live documents share the value (or, for a compound
     /// index, the value combination) of the indexed path(s).
+    ///
+    /// Values compare as query equality does: `1`, `1_i64` and `1.0` are one
+    /// value, and so are `-0.0` and `0`; `"5"` and `5` are not. A missing field
+    /// and `null` share one null slot, so by default at most one document may
+    /// lack the field (see [`sparse`](Self::sparse)). For a compound index each
+    /// missing component counts as `null`. A document holding an array, a
+    /// sub-document or `NaN` in the indexed path(s) is not constrained.
     pub unique: bool,
+    /// MongoDB's `sparse` for a unique index: a document **missing** the field
+    /// — for a compound index, missing **every** field — claims no slot, so any
+    /// number of them may coexist. An explicit `null` still claims the null
+    /// slot. Requires [`unique`](Self::unique); creating a sparse index that
+    /// isn't unique fails.
+    pub sparse: bool,
 }
 
 impl IndexOptions {
     /// A unique index — rejects duplicate values across live documents.
     pub fn unique() -> Self {
-        Self { unique: true }
+        Self {
+            unique: true,
+            sparse: false,
+        }
+    }
+
+    /// Make a unique index sparse: documents missing the field claim no slot.
+    ///
+    /// ```
+    /// # use slate_db::v2::IndexOptions;
+    /// let options = IndexOptions::unique().sparse();
+    /// assert!(options.unique && options.sparse);
+    /// ```
+    pub fn sparse(self) -> Self {
+        Self {
+            sparse: true,
+            ..self
+        }
     }
 }
 
@@ -195,6 +225,7 @@ impl IndexBuild for IndexOptions {
     ) -> Result<(), DbError> {
         let options = slate_engine::IndexOptions {
             unique: self.unique,
+            sparse: self.sparse,
         };
         let fields = paths.into_vec();
         // A single path is a secondary index; more than one is compound. The

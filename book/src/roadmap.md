@@ -122,7 +122,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   `STRINGEQUALS` → `Eq` all push down to index access.
 - **[Unified Numeric Index Key](./rfcs/unified-numeric-index-key.md)** — *done.* All
   numbers except `Decimal128` ([#65](https://github.com/definitelycarter/slate/issues/65)) project to one order-preserving `f64` key; numeric `Eq` −93% at 10k rows.
-  Follow-ups: unique-index numeric collapse *decided* (matches Cosmos; impl pending, [#20](https://github.com/definitelycarter/slate/issues/20));
+  Follow-ups: unique-index numeric collapse *done* (matches Cosmos, [#20](https://github.com/definitelycarter/slate/issues/20));
   `into_index_value` micro-opt deferred.
 - **[Compound Indexes](./rfcs/compound-indexes.md)** — *done (Phase 1).* Multi-field
   keys, leftmost-prefix rule, compound-unique. Created with
@@ -242,7 +242,9 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 ## Constraints & Logic
 
 - **[Unique Indexes](./rfcs/unique-indexes.md)** — *done.* Scalar
-  uniqueness via a dual `i`/`u` key format, single-field or compound; sparse; scalar-only.
+  uniqueness via a dual `i`/`u` key format, single-field or compound; numbers
+  compare as `f64`; missing counts as null unless the index is `sparse`
+  (MongoDB semantics); scalar-only.
 - **[User-Defined Logic](./rfcs/user-defined-logic.md)** — *partially implemented.*
   Triggers, validators, and UDFs are all native now (see Native Functions);
   computed fields, custom key extractors, partial-index filters, and transform
@@ -389,8 +391,4 @@ Targeted hardening tests, on the memory and redb stores:
   error ([#69](https://github.com/definitelycarter/slate/issues/69)).
 - **`ClientPool`** — dropped: slate has no connection pool to test.
 
-Known bugs these found, each pinned by an `#[ignore]`d test until it is fixed:
-
-- A unique index lets `1`, `1_i64` and `1.0` (and `-0.0` and `0`) coexist,
-  though equality treats them as one value; the fix (numbers collapse to one
-  unique key) is decided and changes the on-disk unique key ([#20](https://github.com/definitelycarter/slate/issues/20)).
+Every known bug these found has since been fixed, and the test that pinned it now runs.

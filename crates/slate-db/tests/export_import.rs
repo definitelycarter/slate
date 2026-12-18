@@ -222,6 +222,11 @@ mod full_schema {
             .create("sku", IndexOptions::unique())
             .execute(&txn)
             .unwrap();
+        // No document has a `nick`: only a sparse index lets them coexist.
+        indexes
+            .create("nick", IndexOptions::unique().sparse())
+            .execute(&txn)
+            .unwrap();
         indexes
             .create(
                 "embedding",
@@ -379,6 +384,44 @@ mod full_schema {
             .insert_one(doc! { "_id": "y", "org": "o3", "handle": "ada", "sku": "s8" })
             .execute(&txn)
             .unwrap();
+        txn.rollback().unwrap();
+    }
+
+    #[test]
+    fn sparse_unique_index_round_trips() {
+        let src = memory_source();
+        let (dst, _, dump) = export_import(&src);
+        let manifest = read_manifest(dump.path());
+        let nick = manifest.collections[0]
+            .indexes
+            .iter()
+            .find(|index| index.fields == ["nick"])
+            .unwrap();
+        assert!(nick.unique && nick.sparse);
+        assert!(
+            manifest.collections[0]
+                .indexes
+                .iter()
+                .filter(|index| index.fields != ["nick"])
+                .all(|index| !index.sparse)
+        );
+
+        let txn = dst.begin(false).unwrap();
+        let schema = dst.collection(ITEMS).schema(&txn).unwrap();
+        assert_eq!(schema.sparse_indexes, vec!["nick".to_string()]);
+        // Still sparse: missing is skipped, but null claims the null slot.
+        let items = dst.collection(ITEMS);
+        items
+            .insert_one(doc! { "_id": "y", "org": "o3", "handle": "y", "sku": "s8", "nick": null })
+            .execute(&txn)
+            .unwrap();
+        let err = items
+            .insert_one(doc! { "_id": "z", "org": "o3", "handle": "z", "sku": "s9", "nick": null })
+            .execute(&txn);
+        assert!(
+            matches!(err, Err(DbError::UniqueViolation { .. })),
+            "expected a null-slot violation, got {err:?}"
+        );
         txn.rollback().unwrap();
     }
 

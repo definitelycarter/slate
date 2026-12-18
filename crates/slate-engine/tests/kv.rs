@@ -12,7 +12,10 @@ fn engine() -> KvEngine<MemoryStore> {
 
 /// Shorthand for the unique index options used throughout the unique tests.
 fn unique() -> IndexOptions {
-    IndexOptions { unique: true }
+    IndexOptions {
+        unique: true,
+        sparse: false,
+    }
 }
 
 // ── Catalog ──────────────────────────────────────────────────
@@ -434,6 +437,7 @@ fn stale_handle_misses_index_on_put() {
         "users".to_string(),
         DEFAULT_CF.to_string(),
         fresh_handle.cf().clone(),
+        vec![],
         vec![],
         vec![],
         vec![],
@@ -1177,14 +1181,10 @@ fn unique_index_allows_distinct_values() {
 }
 
 #[test]
-fn unique_index_keeps_numeric_types_distinct() {
-    // Current (transitional) behavior: uniqueness is per-(type, value). The `u` key
-    // folds the BSON type byte in, so Int32(5), Int64(5), and Double(5.0) occupy
-    // three distinct slots and may coexist — even though `compare_bson` treats them
-    // as equal. The decision (book/src/rfcs/unique-indexes.md, "Numeric uniqueness
-    // across types") is to collapse these onto one f64 slot, matching the query layer
-    // and Cosmos; this test asserts today's per-type behavior and flips to assert
-    // collapse when that migration lands.
+fn unique_index_collapses_numerically_equal_values() {
+    // Uniqueness follows query equality (`compare_bson`'s f64 tower): Int32(5),
+    // Int64(5) and Double(5.0) are one value, and so are -0.0 and 0. See
+    // book/src/rfcs/unique-indexes.md, "Numeric uniqueness across types".
     let engine = engine();
     let txn = engine.begin(false).unwrap();
     txn.create_collection(DEFAULT_CF, "scores", &Default::default())
@@ -1195,39 +1195,118 @@ fn unique_index_keeps_numeric_types_distinct() {
 
     txn.put_nx(&handle, &bson::rawdoc! { "_id": "i32", "score": 5_i32 })
         .unwrap();
-    txn.put_nx(&handle, &bson::rawdoc! { "_id": "i64", "score": 5_i64 })
-        .unwrap();
-    txn.put_nx(&handle, &bson::rawdoc! { "_id": "f64", "score": 5.0_f64 })
-        .unwrap();
+    for (id, dup) in [
+        ("i64", bson::RawBson::Int64(5)),
+        ("f64", bson::RawBson::Double(5.0)),
+        ("i32", bson::RawBson::Int32(5)),
+    ] {
+        let err = txn
+            .put_nx(
+                &handle,
+                &bson::rawdoc! { "_id": format!("dup-{id}"), "score": dup },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, EngineError::UniqueViolation { existing_id, .. } if existing_id == "i32"),
+            "{id}: expected UniqueViolation, got {err:?}"
+        );
+    }
 
-    // Within a single type, uniqueness still holds: a second Int32(5) collides.
+    txn.put_nx(&handle, &bson::rawdoc! { "_id": "neg", "score": -0.0_f64 })
+        .unwrap();
     let err = txn
-        .put_nx(&handle, &bson::rawdoc! { "_id": "dup", "score": 5_i32 })
+        .put_nx(&handle, &bson::rawdoc! { "_id": "zero", "score": 0_i64 })
         .unwrap_err();
     assert!(
         matches!(err, EngineError::UniqueViolation { .. }),
-        "expected UniqueViolation on same-type duplicate, got {err:?}"
+        "{err:?}"
     );
+
+    // The string "5" is a different value from the number 5.
+    txn.put_nx(&handle, &bson::rawdoc! { "_id": "str", "score": "5" })
+        .unwrap();
     txn.rollback().unwrap();
 }
 
 #[test]
-fn unique_index_is_sparse() {
-    // Documents missing the unique field are not constrained — any number may
-    // omit it.
+fn unique_index_counts_missing_as_null() {
+    // Without `sparse`, a missing field and null share one slot (MongoDB's
+    // default and Cosmos DB): only one document may lack the field.
     let engine = engine();
     let txn = engine.begin(false).unwrap();
     users_with_unique_email(&txn);
     let handle = txn.collection(DEFAULT_CF, "users").unwrap();
 
     txn.put_nx(&handle, &bson::rawdoc! { "_id": "a" }).unwrap();
-    txn.put_nx(&handle, &bson::rawdoc! { "_id": "b" }).unwrap();
+    for dup in [
+        bson::rawdoc! { "_id": "b" },
+        bson::rawdoc! { "_id": "b", "email": bson::RawBson::Null },
+    ] {
+        let err = txn.put_nx(&handle, &dup).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::UniqueViolation { value, existing_id, .. } if value == "null" && existing_id == "a"),
+            "{dup:?}: {err:?}"
+        );
+    }
     txn.put_nx(
         &handle,
         &bson::rawdoc! { "_id": "c", "email": "c@test.com" },
     )
     .unwrap();
     txn.commit().unwrap();
+}
+
+#[test]
+fn sparse_unique_index_skips_missing_but_not_null() {
+    // MongoDB's `sparse`: any number of documents may omit the field, but an
+    // explicit null still claims the null slot.
+    let engine = engine();
+    let txn = engine.begin(false).unwrap();
+    txn.create_collection(DEFAULT_CF, "users", &Default::default())
+        .unwrap();
+    let options = IndexOptions {
+        unique: true,
+        sparse: true,
+    };
+    txn.create_index_with_options(DEFAULT_CF, "users", "email", &options)
+        .unwrap();
+    let handle = txn.collection(DEFAULT_CF, "users").unwrap();
+    assert_eq!(handle.sparse_indexes(), ["email".to_string()]);
+
+    txn.put_nx(&handle, &bson::rawdoc! { "_id": "a" }).unwrap();
+    txn.put_nx(&handle, &bson::rawdoc! { "_id": "b" }).unwrap();
+    txn.put_nx(
+        &handle,
+        &bson::rawdoc! { "_id": "n1", "email": bson::RawBson::Null },
+    )
+    .unwrap();
+    let err = txn
+        .put_nx(
+            &handle,
+            &bson::rawdoc! { "_id": "n2", "email": bson::RawBson::Null },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::UniqueViolation { .. }),
+        "{err:?}"
+    );
+    txn.commit().unwrap();
+}
+
+#[test]
+fn sparse_index_must_be_unique() {
+    let engine = engine();
+    let txn = engine.begin(false).unwrap();
+    txn.create_collection(DEFAULT_CF, "users", &Default::default())
+        .unwrap();
+    let options = IndexOptions {
+        unique: false,
+        sparse: true,
+    };
+    let err = txn
+        .create_index_with_options(DEFAULT_CF, "users", "email", &options)
+        .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidDocument(_)), "{err:?}");
 }
 
 #[test]

@@ -62,8 +62,9 @@ fn create_indexes<S: Store>(
             .create("f", IndexOptions::default())
             .execute(txn)
             .unwrap(),
+        // Sparse, so `missing` and `null` don't share the null slot.
         Setup::Unique => idx
-            .create("f", IndexOptions::unique())
+            .create("f", IndexOptions::unique().sparse())
             .execute(txn)
             .unwrap(),
         Setup::Compound => idx

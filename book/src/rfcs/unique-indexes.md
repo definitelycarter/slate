@@ -3,7 +3,9 @@
 > **Status: implemented.** Extracted from the roadmap; the [roadmap](../roadmap.md)
 > tracks status at a glance.
 >
-> **Remaining work is tracked in** [#20](https://github.com/definitelycarter/slate/issues/20), [#40](https://github.com/definitelycarter/slate/issues/40).
+> **Remaining work is tracked in** [#40](https://github.com/definitelycarter/slate/issues/40).
+> Numeric collapse, missing-as-null and the `sparse` option landed in index-encoding
+> v4 ([#20](https://github.com/definitelycarter/slate/issues/20)).
 
 Single-field unique indexes enforce that no two live documents share the same value for a field. Created via `collection(..).indexes().create(path, IndexOptions::unique())`; violations surface as `UniqueViolation { index, value, existing_id }`.
 
@@ -16,7 +18,7 @@ i (scan):     i\0{collection}\0{field}\0{value_bytes}{doc_id_lp}   value: [type]
 u (enforce):  u\0{collection}\0{field}\0{type_byte}{value_bytes}   value: {doc_id_lp}
 ```
 
-The `u` key omits the doc_id (a unique value has at most one owner) and folds the BSON type byte into the key so distinct types never alias onto a single slot. The owning `_id` lives in the entry value, so the same `u` entry doubles as a point-lookup that returns the document id directly (see the planner follow-up).
+The `u` key omits the doc_id (a unique value has at most one owner) and folds the BSON type byte into the key so distinct types never alias onto a single slot. Every number shares one type byte (`Double`) and is keyed by its f64 projection, the same 8-byte key the `i` index uses (see [Numeric uniqueness across types](#numeric-uniqueness-across-types)). The null slot is the bare `Null` type byte with no value bytes. A compound key concatenates one `[type_byte][value_bytes]` block per component. The owning `_id` lives in the entry value, so the same `u` entry doubles as a point-lookup that returns the document id directly (see the planner follow-up).
 
 ## Enforcement
 
@@ -27,7 +29,16 @@ Two cooperating mechanisms:
 
 ## Why scalar-only is sound
 
-Uniqueness is defined here for single scalar values. A non-multikey path resolves to **at most one** value per document (`extract_all` on a path without `[]` yields zero or one scalar), so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. Sparse falls out for free: an absent or non-scalar field produces no `u` entry, so any number of documents may omit a unique field. Multikey (`[]`) paths are rejected at creation — array fan-out would imply cross-element uniqueness (no two documents may share *any* element), a semantic deferred to the multikey follow-up.
+Uniqueness is defined here for single scalar values. A non-multikey path resolves to **at most one** value per document, so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. An array or sub-document value — or a path that reaches the field through an array — produces no `u` entry, so any number of such documents may coexist; `NaN` likewise gets none, since it equals nothing. Multikey (`[]`) paths are rejected at creation — array fan-out would imply cross-element uniqueness (no two documents may share *any* element), a semantic deferred to the multikey follow-up.
+
+## Missing, null and `sparse`
+
+Sparseness used to fall out of the encoding (an absent field produced no `u` entry) rather than being chosen. It is now decided ([#20](https://github.com/definitelycarter/slate/issues/20)), following MongoDB 8.0 (tested) and Cosmos DB:
+
+- **Default: missing counts as null.** A document missing the field and one holding `null` share one null slot, so at most one document may go without the field. A path that stops at a scalar or `null` before its end (`a.b` on `{a: 5}`) is missing. For a compound index each missing component is keyed as null: `{v: 1}` twice clashes, `{v: 1}` and `{v: 2}` don't, `{v: 1, g: null}` and `{v: 1}` clash.
+- **`IndexOptions::sparse`** (MongoDB's `sparse: true`): a document **missing** the field claims no slot; for a compound index, only a document missing **every** component is skipped (`{v: 1}` twice still clashes). An explicit `null` still claims the null slot, so two `{v: null}` clash even on a sparse index. `sparse` requires `unique`; a sparse non-unique index is rejected at creation.
+
+`sparse` is stored in the index config value (`0x01` unique, `0x01 0x01` sparse unique; catalog v3) and in the export manifest (`IndexDef::sparse`, manifest v4). Indexes created before it existed are non-sparse.
 
 ## Numeric uniqueness across types
 
@@ -43,7 +54,11 @@ The cost of collapsing is inheriting the f64 model's lossiness past 2⁵³: `Int
 
 **Guidance.** Mirroring Cosmos: a value that must stay exact *and* unique beyond 2⁵³ should be a string key, not a number. Within ±(2⁵³−1) — every `Int32` and the overwhelming majority of `Int64` use — collapse is lossless.
 
-**Status: decided, not yet implemented.** The shipped index is still per-`(type, value)`. To implement: project `u` values through `BsonValue::into_index_value` (as the `i` index already does), settle the type-byte question, and ship it alongside the [planner point-get](#follow-ups), which is gated on it. The current per-type behavior is covered by `unique_index_keeps_numeric_types_distinct` in `slate-engine/tests/kv.rs`; that test flips to assert collapse when the migration lands. decimal128 stays out of scope (the `i` index excludes it today even though `compare_bson` collapses it) — a separate sub-decision.
+**Status: implemented (index-encoding v4).** `u` values go through `BsonValue::into_index_value` (as the `i` index does), and the type-byte question is settled by giving every number one tag (`Double`) while other types keep theirs, so `"5"` and `5` stay distinct. `-0.0` and `0` collapse through `encode_index_f64`. Covered by `unique_index_collapses_numerically_equal_values` in `slate-engine/tests/kv.rs` and `unique_index_rejects_numerically_equal_values` in `slate-db/tests/error_paths.rs`. decimal128 stays out of scope (neither index keys it, though `compare_bson` collapses it), and the precision model itself (exact vs `f64`) is [#55](https://github.com/definitelycarter/slate/issues/55): if that picks exact, unique keys follow it.
+
+## Upgrade
+
+Opening a store written before index-encoding v4 drops and rebuilds every unique index's `u` entries from the records, under the rules above; existing unique indexes become non-sparse. Data that held distinct slots before can clash now (`1` and `1.0`, or two documents missing the field). The upgrade then fails with `UniqueViolation`, naming the index, the value and the document holding the slot, and — since the migration runs in one transaction that never commits — leaves the store unchanged, still at the old version. This matches creating a unique index over duplicate data. Fix the data (or drop the index) with the older build, then open again.
 
 ## Slot-stealing safety (why blind `u` deletes are correct)
 
@@ -57,6 +72,6 @@ A unique value owned by a document that has expired via TTL but not yet been pur
 
 ## Follow-ups
 
-- **Planner point-get** — equality on a unique field has at most one match. The planner can read the `u` key directly (one point-get, doc_id straight from the entry value) instead of a prefix scan over the `i` keyspace, then a single `ReadRecord`. Purely additive; the `i` scan path stays the fallback. An expired owner's `u` entry resolves to a doc_id whose record `ReadRecord` filters out, so the lookup correctly returns no row. **Gated on the numeric collapse above:** while the `u` key is still per-`(type, value)` and the `i` index collapses numerics to f64, switching an equality plan from the `i` scan to the `u` point-get would change which rows match across numeric types. This optimization lands with (or after) the [numeric collapse](#numeric-uniqueness-across-types), which removes the divergence; it must not ship before then, or equality on a unique numeric field becomes path-dependent.
+- **Planner point-get** — equality on a unique field has at most one match. The planner can read the `u` key directly (one point-get, doc_id straight from the entry value) instead of a prefix scan over the `i` keyspace, then a single `ReadRecord`. Purely additive; the `i` scan path stays the fallback. An expired owner's `u` entry resolves to a doc_id whose record `ReadRecord` filters out, so the lookup correctly returns no row. The [numeric collapse](#numeric-uniqueness-across-types) it was gated on has landed, so the `u` key and the `i` index now agree on numbers. The null slot needs care: it holds a document *missing* the field as well as one holding `null`, so an equality on `null` must not be answered from it alone.
 - ~~**Compound unique**~~ — *shipped*: uniqueness over a combination of paths (e.g. `(org_id, email)`); see [Compound Indexes](./compound-indexes.md).
 - **Multikey unique** ([#40](https://github.com/definitelycarter/slate/issues/40)) — uniqueness across array elements; see [Multikey (Array) Indexes](./multikey-indexes.md).

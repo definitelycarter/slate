@@ -41,6 +41,7 @@ pub struct IndexDiff<'a> {
     old_record: Option<&'a [u8]>,
     property_paths: Vec<String>,
     unique_paths: Vec<String>,
+    sparse_paths: Vec<String>,
 }
 
 impl<'a> IndexDiff<'a> {
@@ -51,6 +52,7 @@ impl<'a> IndexDiff<'a> {
             old_record: None,
             property_paths: Vec::new(),
             unique_paths: Vec::new(),
+            sparse_paths: Vec::new(),
         }
     }
 
@@ -62,6 +64,7 @@ impl<'a> IndexDiff<'a> {
             old_record: None,
             property_paths: Vec::new(),
             unique_paths: Vec::new(),
+            sparse_paths: Vec::new(),
         }
     }
 
@@ -80,10 +83,12 @@ impl<'a> IndexDiff<'a> {
         self
     }
 
-    /// Register the subset of paths backed by a unique index. These produce
-    /// `u`-keyed enforcement entries in addition to their regular `i` entries.
-    pub fn with_unique_property_paths(mut self, paths: &[String]) -> Self {
+    /// Register the subset of paths backed by a unique index, and the subset of
+    /// those that are sparse. These produce `u`-keyed enforcement entries in
+    /// addition to their regular `i` entries.
+    pub fn with_unique_property_paths(mut self, paths: &[String], sparse: &[String]) -> Self {
         self.unique_paths.extend(paths.iter().cloned());
+        self.sparse_paths.extend(sparse.iter().cloned());
         self
     }
 
@@ -121,6 +126,7 @@ impl<'a> IndexDiff<'a> {
                     unique_entries_from_document(
                         collection,
                         &self.unique_paths,
+                        &self.sparse_paths,
                         new_doc,
                         self.doc_id,
                     )?
@@ -149,6 +155,7 @@ impl<'a> IndexDiff<'a> {
                     unique_entries_from_document(
                         collection,
                         &self.unique_paths,
+                        &self.sparse_paths,
                         old_doc,
                         self.doc_id,
                     )?
