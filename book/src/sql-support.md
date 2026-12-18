@@ -36,9 +36,11 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
   `i64::MIN`, yields `undefined`; `i64::MIN % -1` is `0`), while `/` always
   returns `Double`; the `INT*` functions return `Int64`,
   and `INC` is type-preserving. A stored `Decimal128` reads as its double value, so
-  comparison, arithmetic, `SUM`/`AVG`, the type tests, and the scalar math
-  functions (including `ABS`) all treat it as a number and return a `Double`;
-  `TOSTRING` prints the decimal's own string. See the
+  comparison, arithmetic, `SUM`/`AVG`, the type tests, and function arguments
+  all treat it as a number: a function that accepts a `Double` accepts the
+  equivalent decimal under the same rules (the math functions and `ABS` return a
+  `Double`), except that `TOSTRING` prints the decimal's own string and `INC`
+  doesn't accept one. See the
   [Function Reference](./functions.md) for the per-function detail. Integers beyond
   2^53 can match their neighbours: see [Large integers](./querying.md#large-integers).
 - A **type mismatch yields `undefined`**, which is omitted from a projection and
