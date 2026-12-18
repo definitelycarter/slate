@@ -62,7 +62,7 @@ status at a glance; this table is organised by theme.
 
 | RFC | Status | Summary |
 |-----|--------|---------|
-| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs run in every query position ([#46](https://github.com/definitelycarter/slate/issues/46)); a UDF in a watch filter never resolves yet ([#87](https://github.com/definitelycarter/slate/issues/87)). |
+| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs run in every query position ([#46](https://github.com/definitelycarter/slate/issues/46)); a UDF in a watch filter is rejected at registration ([#87](https://github.com/definitelycarter/slate/issues/87)). |
 | [User-Defined Logic](./user-defined-logic.md) | 🟡 Partial | Umbrella for user-defined logic; triggers/validators/UDFs shipped native (via Native Functions); computed fields, key extractors, partial-index filters, and transform pipelines remain ([#47](https://github.com/definitelycarter/slate/issues/47); partial-index filters [#42](https://github.com/definitelycarter/slate/issues/42)). |
 
 ## Public API
@@ -75,4 +75,4 @@ status at a glance; this table is organised by theme.
 
 | RFC | Status | Summary |
 |-----|--------|---------|
-| [Change Detection (Watch Queries)](./watch-queries.md) | 🟡 Partial | Change-event core with BSON/SQL filters, callback + cursor delivery, set-transition recasting shipped; the reactive result-set fold and durable delivery remain ([#51](https://github.com/definitelycarter/slate/issues/51)); a UDF in a watch filter never resolves ([#87](https://github.com/definitelycarter/slate/issues/87)). |
+| [Change Detection (Watch Queries)](./watch-queries.md) | 🟡 Partial | Change-event core with BSON/SQL filters, callback + cursor delivery, set-transition recasting shipped; the reactive result-set fold and durable delivery remain ([#51](https://github.com/definitelycarter/slate/issues/51)); a UDF in a watch filter is rejected at registration ([#87](https://github.com/definitelycarter/slate/issues/87)). |
