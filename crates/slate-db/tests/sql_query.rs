@@ -564,6 +564,32 @@ fn aggregate_avg_and_extremes() {
 }
 
 #[test]
+fn aggregate_extremes_over_arrays_or_documents_are_undefined() {
+    // Cosmos: an array or document input makes MIN/MAX undefined, so the
+    // field is omitted (#72). Undefined inputs are still skipped.
+    let db = seeded();
+    for sql in [
+        "SELECT MIN(c.tags) AS m, COUNT(1) AS n FROM c",
+        "SELECT MAX(c.tags) AS m, COUNT(1) AS n FROM c",
+        "SELECT MIN(c.address) AS m, COUNT(1) AS n FROM c",
+        "SELECT MAX(c.address) AS m, COUNT(1) AS n FROM c",
+        // One container among scalars still poisons the result.
+        "SELECT MIN(IIF(c.age = 41, c.tags, c.age)) AS m, COUNT(1) AS n FROM c",
+        "SELECT MAX(IIF(c.age = 41, c.address, c.age)) AS m, COUNT(1) AS n FROM c",
+    ] {
+        assert_eq!(docs(&db, sql), vec![doc! { "n": 3_i64 }], "{sql}");
+    }
+    // A skipped undefined input doesn't poison: MAX over 36 and 44.
+    assert_eq!(
+        docs(
+            &db,
+            "SELECT MAX(IIF(c.age = 41, c.missing, c.age)) AS m FROM c"
+        ),
+        vec![doc! { "m": 44_i32 }]
+    );
+}
+
+#[test]
 fn aggregate_multiple_in_tabular_projection() {
     let db = seeded();
     assert_eq!(

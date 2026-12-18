@@ -34,3 +34,19 @@ SELECT VALUE x FROM c JOIN x IN c.missing
 SELECT VALUE t.foo FROM c JOIN t IN c.tags
 # Double join over the same array → cross product
 SELECT c.id FROM c JOIN a IN c.tags JOIN b IN c.tags
+
+# ── MIN/MAX over arrays and objects → undefined (#72) ──────────────
+# Any array or object input makes the result undefined (field omitted);
+# undefined inputs are skipped and null still ranks lowest.
+SELECT MIN(c.tags) AS m, COUNT(1) AS n FROM c
+SELECT MAX(c.tags) AS m, COUNT(1) AS n FROM c
+SELECT MIN({'p': c.price}) AS m, COUNT(1) AS n FROM c
+SELECT MAX({'p': c.price}) AS m, COUNT(1) AS n FROM c
+SELECT MIN(IIF(c.price > 1000, c.tags, c.price)) AS m, COUNT(1) AS n FROM c
+SELECT MAX(IIF(c.price > 1000, {'p': c.price}, c.price)) AS m, COUNT(1) AS n FROM c
+SELECT MIN(IIF(c.price > 1000, [], c.price)) AS m, COUNT(1) AS n FROM c
+SELECT MAX(IIF(c.price > 1000, {}, c.price)) AS m, COUNT(1) AS n FROM c
+SELECT MAX(IIF(c.price > 1000, c.missing, c.price)) AS m, COUNT(1) AS n FROM c
+SELECT MIN(IIF(c.price > 1000, null, c.price)) AS m, COUNT(1) AS n FROM c
+SELECT VALUE MIN(c.tags) FROM c
+SELECT c.category, MAX(IIF(c.price > 1000, c.tags, c.price)) AS m FROM c GROUP BY c.category

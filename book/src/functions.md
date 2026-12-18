@@ -1106,8 +1106,8 @@ SELECT VALUE AVG(c.price) FROM products c
 ```
 
 ### `MIN(expr)`
-Smallest value of `expr` in the group, by Slate's total order across types.
-- **Returns:** the winning value, with its type preserved; `undefined` values are skipped, there is **no** poison rule (mixed types are ranked by the total order), and an empty group is `undefined`. Cosmos instead returns `undefined` when arrays or documents are mixed in; Slate ranks them above scalars ([#72](https://github.com/definitelycarter/slate/issues/72)).
+Smallest value of `expr` in the group, by Slate's total order across scalar types.
+- **Returns:** the winning value, with its type preserved; `undefined` values are skipped, mixed scalar types are ranked by the total order (`null` lowest, then booleans, numbers, strings), and an empty group is `undefined`. An array or document input anywhere in the group makes the result `undefined`, as in Cosmos: `MIN` over `[1]` and `5` is `undefined`.
 - **Example:** `MIN(c.price)` over `products` → `24.99`
 
 ```slate-sql
@@ -1115,7 +1115,7 @@ SELECT VALUE MIN(c.price) FROM products c
 ```
 
 ### `MAX(expr)`
-Largest value of `expr` in the group, by Slate's total order across types.
+Largest value of `expr` in the group, by Slate's total order across scalar types.
 - **Returns:** the winning value, with its type preserved; same rules as `MIN`.
 - **Example:** `MAX(c.price)` over `products` → `1299.99`
 

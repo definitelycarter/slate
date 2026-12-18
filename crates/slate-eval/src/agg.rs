@@ -12,9 +12,11 @@
 //! - `SUM`/`AVG` skip `undefined` values, but a single non-numeric *defined*
 //!   value (string/bool/null/…) poisons the whole result to `undefined`. With no
 //!   qualifying values the result is `undefined`.
-//! - `MIN`/`MAX` skip `undefined`, order by the shared total order
-//!   ([`order_bson`]), preserve the winning value's type, and have **no** poison
-//!   rule. An empty group is `undefined`.
+//! - `MIN`/`MAX` skip `undefined`, order the scalar values (null, booleans,
+//!   numbers, strings, …) by the shared total order ([`order_bson`]), and
+//!   preserve the winning value's type — mixed scalar types are allowed. But a
+//!   single array or document input poisons the result to `undefined`, as in
+//!   Cosmos. An empty group is `undefined`.
 //! - `ARRAY_AGG` (synonym `COLLECT`) gathers each row's *defined* value into an
 //!   array, preserving arrival order and each value's type; `undefined` values
 //!   are skipped. An empty group is the empty array `[]` — not `undefined` —
@@ -69,10 +71,12 @@ impl AggFunc {
             AggFunc::Min => Accumulator::Extreme {
                 want: std::cmp::Ordering::Less,
                 cur: None,
+                poisoned: false,
             },
             AggFunc::Max => Accumulator::Extreme {
                 want: std::cmp::Ordering::Greater,
                 cur: None,
+                poisoned: false,
             },
             AggFunc::ArrayAgg => Accumulator::ArrayAgg(Vec::new()),
         }
@@ -95,10 +99,12 @@ pub enum Accumulator {
         poisoned: bool,
     },
     /// `MIN` (`want = Less`) or `MAX` (`want = Greater`): keep the current value
-    /// when a new one orders `want` relative to it.
+    /// when a new one orders `want` relative to it. `poisoned` records an
+    /// array or document input, which makes the result `undefined`.
     Extreme {
         want: std::cmp::Ordering,
         cur: Option<Bson>,
+        poisoned: bool,
     },
     /// `ARRAY_AGG`/`COLLECT` — the group's defined values in arrival order.
     ArrayAgg(Vec<Bson>),
@@ -141,8 +147,24 @@ impl Accumulator {
                     None => *poisoned = true,
                 },
             },
-            Accumulator::Extreme { want, cur } => {
+            Accumulator::Extreme {
+                want,
+                cur,
+                poisoned,
+            } => {
+                if *poisoned {
+                    return;
+                }
                 if let Value::Defined(b) = value {
+                    // Cosmos has no order between containers and scalars, so an
+                    // array or document anywhere in the group makes the result
+                    // undefined (#72). Drop the running value; nothing after
+                    // this can change the outcome.
+                    if matches!(b, Bson::Array(_) | Bson::Document(_)) {
+                        *poisoned = true;
+                        *cur = None;
+                        return;
+                    }
                     let replace = match cur {
                         None => true,
                         Some(current) => order_bson(&b, current) == *want,
@@ -188,9 +210,9 @@ impl Accumulator {
                     Value::Defined(Bson::Double(total / count as f64))
                 }
             }
-            Accumulator::Extreme { cur, .. } => match cur {
-                Some(b) => Value::Defined(b),
-                None => Value::Undefined,
+            Accumulator::Extreme { cur, poisoned, .. } => match cur {
+                Some(b) if !poisoned => Value::Defined(b),
+                _ => Value::Undefined,
             },
             // Always an array — an empty group is `[]`, never undefined — so the
             // group row carries the slot (an undefined slot would be omitted).
@@ -296,9 +318,43 @@ mod tests {
             run(AggFunc::Min, vec![Value::Undefined, def(5_i32), def(9_i32)]),
             def(5_i32)
         );
-        // No poison rule — MIN/MAX range over mixed types via the total order.
+        // Mixed scalar types range over the total order: null ranks lowest
+        // and strings above numbers and booleans (Cosmos agrees).
+        let mixed = || {
+            vec![
+                Value::Defined(Bson::Null),
+                def(5_i32),
+                Value::Undefined,
+                def("s"),
+                def(true),
+            ]
+        };
+        assert_eq!(run(AggFunc::Min, mixed()), Value::Defined(Bson::Null));
+        assert_eq!(run(AggFunc::Max, mixed()), def("s"));
         assert!(run(AggFunc::Min, vec![]).is_undefined());
         assert!(run(AggFunc::Max, vec![Value::Undefined]).is_undefined());
+    }
+
+    #[test]
+    fn min_max_array_or_document_input_is_undefined() {
+        // Cosmos: MIN/MAX over [1] and 5 are both undefined (#72), wherever the
+        // array sits in the stream.
+        let arr = || def(Bson::Array(vec![Bson::Int32(1)]));
+        for func in [AggFunc::Min, AggFunc::Max] {
+            assert!(run(func, vec![arr(), def(5_i32)]).is_undefined());
+            assert!(run(func, vec![def(5_i32), arr()]).is_undefined());
+            assert!(run(func, vec![def(5_i32), arr(), def(9_i32)]).is_undefined());
+            assert!(run(func, vec![arr()]).is_undefined());
+            // Undefined inputs are still skipped, not counted as poison.
+            assert!(run(func, vec![Value::Undefined, arr(), Value::Undefined]).is_undefined());
+        }
+        // A document input behaves the same way.
+        let doc = || def(bson::doc! { "a": 1 });
+        for func in [AggFunc::Min, AggFunc::Max] {
+            assert!(run(func, vec![def(5_i32), doc()]).is_undefined());
+            assert!(run(func, vec![doc(), def("s")]).is_undefined());
+            assert!(run(func, vec![doc()]).is_undefined());
+        }
     }
 
     #[test]
