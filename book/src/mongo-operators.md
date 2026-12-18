@@ -19,7 +19,7 @@ Unlike MongoDB, a plain dotted path does not look inside arrays: `"items.sku"`
 on an array of sub-documents, or a positional `"tags.0"`, resolves to nothing. So
 equality, range and `$exists` don't match it, and `$ne`/`$nin` match every
 document. Use the explicit `.[]` form (`"items.[].sku"`) for array membership;
-positional paths aren't supported.
+positional paths aren't supported ([#92](https://github.com/definitelycarter/slate/issues/92)).
 
 ## Query operators (filters)
 
@@ -52,7 +52,7 @@ As a special case, `{ "field": null }` also matches documents where the field is
 The value must be a scalar. A document or array value (an exact sub-document or
 array match in MongoDB) is a translation error, as is `{}`. A BSON regex value is
 compared as a value, not used as a pattern, so against a string field it matches
-nothing; use `$regex` for a pattern.
+nothing; use `$regex` for a pattern ([#94](https://github.com/definitelycarter/slate/issues/94)).
 
 **On an indexed field.** A scalar index on `field` has no entry for a document
 whose `field` is an array, so the index alone can only answer the scalar half.
@@ -83,7 +83,7 @@ Comparisons are **type-bracketed** like SQL — a number bound only matches numb
 a string bound only strings. (Not available on explicit `.[]` array paths.)
 A range operator compares the field's own value, so an array-valued field never
 matches it: MongoDB's `{ "scores": { "$gt": 10 } }` matches when any element is
-greater than 10, but Slate has no element-wise range test.
+greater than 10, but Slate has no element-wise range test ([#93](https://github.com/definitelycarter/slate/issues/93)).
 
 Numbers compare as `f64`, for equality too, so integers beyond 2^53 can match their
 neighbours ([#55](https://github.com/definitelycarter/slate/issues/55) decides whether to keep this). The same filters select what an update or delete changes: see

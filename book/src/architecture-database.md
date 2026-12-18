@@ -342,7 +342,8 @@ collection's own validators and triggers run on the imported documents. Version-
 Scope is whole-DB or per-collection in both directions. `OnCollision::Error` (default) /
 `Overwrite` / `Skip` decides what happens to a document whose primary key already exists.
 `Skip` covers only that collision: a document that clashes with an existing one on a
-unique index still fails with `UniqueViolation` and aborts the import. The BSON
+unique index still fails with `UniqueViolation` and aborts the import
+([#97](https://github.com/definitelycarter/slate/issues/97)). The BSON
 canonical format is lossless — ObjectId, DateTime, and Decimal128 survive a
 round-trip. Public types (`Manifest`, `CollectionDef`, `IndexDef`, `BindingDef`, `ExportOptions`,
 `ImportOptions`, `ExportReport`, `ImportReport`, `OnCollision`) are re-exported

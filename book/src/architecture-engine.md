@@ -131,7 +131,7 @@ All keys use a tag-prefixed binary format with `\x00` separators and sort-preser
 BSON value encoding. Doc IDs are length-prefixed (`[type:1][len:2 BE][bytes]`) so
 they can be embedded in index keys without ambiguity, provided the encoded id is
 at most 65,535 bytes. A longer `_id` is not rejected today: the length wraps, and
-`verify` then reports the collection's index entries as orphaned and missing.
+`verify` then reports the collection's index entries as orphaned and missing ([#91](https://github.com/definitelycarter/slate/issues/91)).
 
 - **Collection metadata** — `c\x00{cf}\x00{name}` stores collection config in the `_sys_` CF. Collections are scoped per column family: the pair `(cf, name)` is the unique identity.
 - **Index config** — `x\x00{cf}\x00{collection}\x00{field}` stores index metadata.
