@@ -8,7 +8,7 @@ oracle is real Cosmos.
 Three replays — two hermetic (no Docker), one live:
 - **`cargo test -p slate-db --test cosmos_golden`** — our own curated matrices
   (`queries/*.sql`) vs **committed goldens** captured from the emulator (no Docker
-  at replay; see "Slate-matrix golden suite" below). **226 / 228 match**; the 2
+  at replay; see "Slate-matrix golden suite" below). **252 / 254 match**; the 2
   remaining are the divide/modulo-by-zero gap, reported as known gaps.
 - **`run_samples.py`** — the **Azure-Samples corpus** vs its authoritative
   `result.json` (no emulator needed). Currently **115 / 117 match**; the 2

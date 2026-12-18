@@ -191,17 +191,16 @@ fn path_get(base: Value, segments: &[&str]) -> Value {
     }
 }
 
-/// Array membership (owned twin of `raweval`'s `array_contains`): true when the
-/// defined array contains `needle` via the shared comparator. Non-array → undefined.
+/// Array membership (owned twin of `raweval`'s `array_contains_value`): true
+/// when the defined array contains an element equal to `needle` under
+/// [`values_equal`]. Non-array → undefined.
 fn array_membership(arr: Value, needle: Value) -> Value {
     let Value::Defined(needle) = needle else {
         return Value::Undefined;
     };
     match arr {
         Value::Defined(Bson::Array(items)) => Value::Defined(Bson::Boolean(
-            items
-                .iter()
-                .any(|e| compare_values(e, &needle) == Some(Ordering::Equal)),
+            items.iter().any(|e| values_equal(e, &needle)),
         )),
         _ => Value::Undefined,
     }

@@ -228,7 +228,7 @@ pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> 
                 get_path(eval(base, env)?, &segments)?
             };
             let needle = eval(value, env)?;
-            Ok(array_contains(&resolved, &needle))
+            array_contains_value(resolved, needle)
         }
     }
 }
@@ -326,9 +326,11 @@ fn array_contains<'a>(arr: &RawValue, needle: &RawValue) -> RawValue<'a> {
     bool_value(found)
 }
 
-/// `ARRAY_CONTAINS(array, needle)` dispatch: a scalar (or undefined) needle uses
-/// the zero-alloc raw fast path above; an object/array needle needs structural
-/// (deep) equality, so it defers to the owned [`crate::functions`] implementation.
+/// `ARRAY_CONTAINS(array, needle)` dispatch, also used for the Mongo multikey
+/// equality (`MultikeyEq`): a scalar (or undefined) needle uses the zero-alloc
+/// raw fast path above; any other needle (an object, array, `ObjectId`, …)
+/// needs value equality ([`crate::eval::values_equal`]), so it defers to the
+/// owned [`crate::functions`] implementation.
 fn array_contains_value<'a>(arr: RawValue<'a>, needle: RawValue<'a>) -> Result<RawValue<'a>> {
     if needle.is_undefined() || value_scalar(&needle).is_some() {
         return Ok(array_contains(&arr, &needle));
@@ -1105,7 +1107,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
         Compiled::MultikeyEq { base, path, value } => {
             let resolved = get_path(eval_compiled(base, env)?, path)?;
             let needle = eval_compiled(value, env)?;
-            Ok(array_contains(&resolved, &needle))
+            array_contains_value(resolved, needle)
         }
 
         Compiled::IsDefined(e) => Ok(bool_value(!eval_compiled(e, env)?.is_undefined())),
