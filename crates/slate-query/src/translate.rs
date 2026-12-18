@@ -617,6 +617,7 @@ fn rename_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
                 "$rename target must be a string".into(),
             ));
         };
+        check_rename_paths(from.as_str(), to)?;
         // Set the new field from the old's current value, then remove the old.
         // (apply evaluates every RHS against the original doc, so order is moot.)
         // A missing source makes the first value undefined; `RenameTarget` makes
@@ -633,6 +634,35 @@ fn rename_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Refuse a `$rename` whose source and target are the same field, or where one
+/// is a path inside the other (`d` → `d.f`, `d.f` → `d`), as MongoDB does
+/// (error code 2). Its two assignments would otherwise overlap: unsetting `d`
+/// removes the `d.f` just written. Paths compare by whole segments, so `a` →
+/// `ab` is fine.
+fn check_rename_paths(from: &str, to: &str) -> Result<()> {
+    let (from_path, to_path) = (split_path(from), split_path(to));
+    if from_path == to_path {
+        return Err(TranslateError::Malformed(
+            Input::Update,
+            format!("the source and target field for $rename must differ: '{from}' → '{to}'"),
+        ));
+    }
+    if is_prefix(&from_path, &to_path) || is_prefix(&to_path, &from_path) {
+        return Err(TranslateError::Malformed(
+            Input::Update,
+            format!(
+                "the source and target field for $rename must not be on the same path: '{from}' → '{to}'"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `prefix` is a whole-segment prefix of `path` (or equal to it).
+fn is_prefix(prefix: &[String], path: &[String]) -> bool {
+    path.starts_with(prefix)
 }
 
 fn path(field: &str) -> Expression {
@@ -1092,6 +1122,54 @@ mod tests {
         for (update, want) in cases {
             let err = ua(update.clone()).unwrap_err();
             assert_eq!(err.to_string(), want, "{update:?}");
+        }
+    }
+
+    #[test]
+    fn rename_onto_its_own_path_is_rejected() {
+        // Issue #63: `d` → `d.f` used to delete `d`.
+        let cases = [
+            (
+                doc! { "$rename": { "d": "d.f" } },
+                "malformed update: the source and target field for $rename must not be on the same path: 'd' → 'd.f'",
+            ),
+            (
+                doc! { "$rename": { "d.f": "d" } },
+                "malformed update: the source and target field for $rename must not be on the same path: 'd.f' → 'd'",
+            ),
+            (
+                doc! { "$rename": { "a.b": "a.b.c.d" } },
+                "malformed update: the source and target field for $rename must not be on the same path: 'a.b' → 'a.b.c.d'",
+            ),
+            (
+                doc! { "$rename": { "d": "d" } },
+                "malformed update: the source and target field for $rename must differ: 'd' → 'd'",
+            ),
+            (
+                doc! { "$rename": { "d.e": "d.e" } },
+                "malformed update: the source and target field for $rename must differ: 'd.e' → 'd.e'",
+            ),
+        ];
+        for (update, want) in cases {
+            let err = ua(update.clone()).unwrap_err();
+            assert!(
+                matches!(err, TranslateError::Malformed(Input::Update, _)),
+                "{update:?}: {err:?}"
+            );
+            assert_eq!(err.to_string(), want, "{update:?}");
+        }
+    }
+
+    #[test]
+    fn rename_compares_whole_segments() {
+        // `a` is a string prefix of `ab` but not a path prefix.
+        for (from, to) in [("a", "ab"), ("ab", "a"), ("a.b", "a.bc"), ("a.b", "a.c")] {
+            let got = ua(doc! { "$rename": { from: to } }).unwrap();
+            assert_eq!(got.len(), 2, "{from} → {to}");
+            assert_eq!(got[0].path, split_path(to));
+            assert_eq!(got[0].op, UpdateOp::RenameTarget);
+            assert_eq!(got[1].path, split_path(from));
+            assert_eq!(got[1].op, UpdateOp::RenameSource);
         }
     }
 

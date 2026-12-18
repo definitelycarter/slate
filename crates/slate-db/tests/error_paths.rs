@@ -346,6 +346,10 @@ fn bad_updates() -> Vec<Document> {
         doc! { "$set": { "_id": 99 } },
         doc! { "$rename": { "a": "_id" } },
         doc! { "$rename": { "a": 5 } },
+        // `$rename` onto its own path: `d` → `d.f` used to delete `d` (#63).
+        doc! { "$rename": { "s": "s.f" } },
+        doc! { "$rename": { "s.f": "s" } },
+        doc! { "$rename": { "s": "s" } },
         // Non-numeric `$inc` amounts: the field used to be deleted.
         doc! { "$inc": { "n": "x" } },
         doc! { "$inc": { "n": Bson::Null } },
@@ -423,6 +427,84 @@ fn type_mismatched_update_keeps_the_field() {
         txn.commit().unwrap();
         assert_eq!(snapshot(&db, "t"), before, "{update:?} changed data");
     }
+}
+
+// ── Overlapping update paths (#63, #64) ─────────────────────────
+
+/// Each update is rejected as an invalid query whose message contains the
+/// given text, and leaves `m` as it was.
+fn check_rejected_updates<S: Store + Send + Sync + 'static>(
+    make: fn() -> (S, Option<TempDir>),
+    cases: &[(Document, &str)],
+) {
+    let (store, _dir) = make();
+    let db = mismatch_db(store);
+    let before = snapshot(&db, "m");
+    for (update, want) in cases {
+        let txn = db.begin(false).unwrap();
+        let r = update_m(&db, &txn, update.clone());
+        match &r {
+            Err(DbError::InvalidQuery(msg)) => assert!(msg.contains(want), "{update:?}: {msg}"),
+            _ => panic!("{update:?}: expected InvalidQuery, got {r:?}"),
+        }
+        txn.commit().unwrap();
+        assert_eq!(snapshot(&db, "m"), before, "{update:?} changed data");
+    }
+}
+
+/// `$rename` from a field onto a path inside it (or the reverse, or onto
+/// itself) used to delete the field: `d` → `d.f` left `{}` (#63). MongoDB
+/// rejects it, and so does Slate.
+fn check_rename_onto_own_path<S: Store + Send + Sync + 'static>(
+    make: fn() -> (S, Option<TempDir>),
+) {
+    check_rejected_updates(
+        make,
+        &[
+            (
+                doc! { "$rename": { "d": "d.f" } },
+                "$rename must not be on the same path: 'd' → 'd.f'",
+            ),
+            (
+                doc! { "$rename": { "d.e": "d" } },
+                "$rename must not be on the same path: 'd.e' → 'd'",
+            ),
+            (
+                doc! { "$rename": { "d": "d" } },
+                "$rename must differ: 'd' → 'd'",
+            ),
+        ],
+    );
+
+    // Paths compare by whole segments; a rename between siblings still works.
+    let (store, _dir) = make();
+    let db = mismatch_db(store);
+    let txn = db.begin(false).unwrap();
+    for update in [
+        doc! { "$rename": { "n": "nn" } },
+        doc! { "$rename": { "d.e": "d.f" } },
+    ] {
+        assert_eq!(
+            update_m(&db, &txn, update.clone()).unwrap(),
+            1,
+            "{update:?}"
+        );
+    }
+    txn.commit().unwrap();
+    let after = snapshot(&db, "m");
+    assert_eq!(after[0].get("nn"), Some(&Bson::Int32(5)));
+    assert_eq!(after[0].get("n"), None);
+    assert_eq!(after[0].get("d"), Some(&Bson::Document(doc! { "f": 1 })));
+}
+
+#[test]
+fn rename_onto_own_path_is_rejected_memory() {
+    check_rename_onto_own_path(memory);
+}
+
+#[test]
+fn rename_onto_own_path_is_rejected_redb() {
+    check_rename_onto_own_path(redb);
 }
 
 // ── Update type mismatches (#19, #30) ───────────────────────────

@@ -261,9 +261,10 @@ scalar or null (`"a.b"` where `a` is a string), is a type mismatch.
 Renames a field by setting the new path from the old value, then unsetting the old
 field. If the old field is missing, nothing changes: an existing field at the new
 path is kept. Renaming from a path through a scalar or null (`"a.b"` where `a` is
-a string) is a type mismatch, and the target is kept. Renaming a field onto a path
-inside it (`"d"` → `"d.f"`), or the reverse, is not rejected yet and deletes the field
-([#63](https://github.com/definitelycarter/slate/issues/63)).
+a string) is a type mismatch, and the target is kept. As in MongoDB, the source and
+target must differ and must not be on the same path: renaming a field onto a path
+inside it (`"d"` → `"d.f"`), or the reverse (`"d.f"` → `"d"`), is rejected as a
+malformed update. Paths compare by whole segments, so `"a"` → `"ab"` is fine.
 
 ### Type mismatches
 
