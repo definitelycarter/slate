@@ -1,10 +1,18 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::{Bound, RangeBounds};
+use std::rc::{Rc, Weak};
 
 use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::error::StoreError;
 use crate::store::{Durability, Transaction, increment_prefix};
+
+/// One `(key, value)` pair, as a scan yields it.
+type Entry = (Vec<u8>, Vec<u8>);
+
+/// The boxed iterator the `Transaction` scan methods return.
+type ScanIter<'a> = Box<dyn Iterator<Item = Result<Entry, StoreError>> + 'a>;
 
 /// Map a slate [`Durability`] level onto redb's native durability.
 fn redb_durability(durability: Durability) -> redb::Durability {
@@ -15,23 +23,18 @@ fn redb_durability(durability: Durability) -> redb::Durability {
     }
 }
 
-/// Eagerly-collected `(key, value)` entries returned by the write-path helpers.
-type Entries = Vec<(Vec<u8>, Vec<u8>)>;
-
 /// Borrow a `RangeBounds<Vec<u8>>` as the `&[u8]`-keyed bounds redb wants for a
 /// `range` over a `&[u8]` table. The returned bounds borrow from `range`.
 fn range_as_byte_bounds<R: RangeBounds<Vec<u8>>>(range: &R) -> (Bound<&[u8]>, Bound<&[u8]>) {
-    let start = match range.start_bound() {
-        Bound::Included(b) => Bound::Included(b.as_slice()),
-        Bound::Excluded(b) => Bound::Excluded(b.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    let end = match range.end_bound() {
-        Bound::Included(b) => Bound::Included(b.as_slice()),
-        Bound::Excluded(b) => Bound::Excluded(b.as_slice()),
-        Bound::Unbounded => Bound::Unbounded,
-    };
-    (start, end)
+    (
+        as_byte_bound(range.start_bound()),
+        as_byte_bound(range.end_bound()),
+    )
+}
+
+/// Borrow one `Vec<u8>` bound as a byte-slice bound.
+fn as_byte_bound(bound: Bound<&Vec<u8>>) -> Bound<&[u8]> {
+    bound.map(Vec::as_slice)
 }
 
 // redb's `WriteTransaction` is much larger than the other variants, but a redb
@@ -54,6 +57,11 @@ pub struct RedbTransaction<'db> {
     /// Set by the first read or write. After that `set_durability` refuses a
     /// different level, as RocksDB must, so the backends agree (#96).
     used: Cell<bool>,
+    /// The write-transaction scans opened through this transaction, so a write
+    /// can detach any scan it would otherwise show up in (see
+    /// [`WriteScanState`]). Dropped iterators leave dead entries, pruned
+    /// whenever a scan is opened.
+    scans: RefCell<Vec<Weak<RefCell<WriteScanState>>>>,
 }
 
 impl<'db> RedbTransaction<'db> {
@@ -82,6 +90,7 @@ impl<'db> RedbTransaction<'db> {
             read_only,
             durability,
             used: Cell::new(false),
+            scans: RefCell::new(Vec::new()),
         })
     }
 
@@ -92,62 +101,223 @@ impl<'db> RedbTransaction<'db> {
         Ok(())
     }
 
-    /// Eagerly collect prefix entries for write transactions (where lazy iteration
-    /// isn't possible due to table handle lifetime constraints).
-    fn collect_prefix_write(
-        txn: &redb::WriteTransaction,
+    /// A lazy scan over `cf` within `(start, end)` in a write transaction,
+    /// registered so later writes through this transaction can detach it.
+    fn write_scan<'a>(
+        &'a self,
+        txn: &'a redb::WriteTransaction,
         cf: &str,
-        prefix: &[u8],
+        start: Bound<Vec<u8>>,
+        end: Bound<Vec<u8>>,
         reverse: bool,
-    ) -> Result<Entries, StoreError> {
-        let cf = cf.to_string();
-        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(&cf);
-        let upper = increment_prefix(prefix);
-
-        let table = txn
-            .open_table(def)
-            .map_err(|e| StoreError::Storage(e.to_string()))?;
-        collect_from_readable(&table, prefix, upper.as_deref(), reverse)
+    ) -> Result<ScanIter<'a>, StoreError> {
+        let state = Rc::new(RefCell::new(WriteScanState::new(
+            cf.to_string(),
+            start,
+            end,
+            reverse,
+        )));
+        let mut scans = self
+            .scans
+            .try_borrow_mut()
+            .map_err(|_| busy_error("scan registry"))?;
+        // Forget scans whose iterators were dropped, so the registry stays as
+        // small as the set of live scans.
+        scans.retain(|weak| weak.strong_count() > 0);
+        scans.push(Rc::downgrade(&state));
+        Ok(Box::new(WriteScan { txn, state }))
     }
 
-    /// Eagerly collect entries in `range` for write transactions (where lazy
-    /// iteration isn't possible due to table handle lifetime constraints). A
-    /// plain range — no prefix filter, so it's correct for ranges whose keys
-    /// don't share a common prefix.
-    fn collect_range_write<R: RangeBounds<Vec<u8>>>(
+    /// Before a write to `cf`: every live scan of `cf` that the write would
+    /// show up in (`affects` says which) reads the rest of its range now, so it
+    /// still yields the range as it stood when the scan was opened.
+    fn detach_scans(
+        &self,
         txn: &redb::WriteTransaction,
         cf: &str,
-        range: R,
-        reverse: bool,
-    ) -> Result<Entries, StoreError> {
-        let cf = cf.to_string();
-        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(&cf);
+        affects: impl Fn(&WriteScanState) -> bool,
+    ) -> Result<(), StoreError> {
+        let scans = self
+            .scans
+            .try_borrow()
+            .map_err(|_| busy_error("scan registry"))?;
+        for weak in scans.iter() {
+            let Some(state) = weak.upgrade() else {
+                continue;
+            };
+            let mut state = state.try_borrow_mut().map_err(|_| busy_error("scan"))?;
+            if !state.exhausted && state.cf == cf && affects(&state) {
+                state.fill(txn, None)?;
+            }
+        }
+        Ok(())
+    }
+}
 
+/// The first chunk a write-transaction scan reads; small, so a `LIMIT 1` reads
+/// little. Each later chunk doubles, up to [`MAX_SCAN_CHUNK`].
+const FIRST_SCAN_CHUNK: usize = 32;
+/// The largest chunk a write-transaction scan reads at once, so the executor's
+/// deadline and materialization cap see a long scan within a bounded number of
+/// entries read.
+const MAX_SCAN_CHUNK: usize = 1024;
+
+fn busy_error(what: &str) -> StoreError {
+    StoreError::Storage(format!("redb {what} is already borrowed"))
+}
+
+/// The progress of one scan in a write transaction.
+///
+/// A redb `Table` opened from a `WriteTransaction` borrows it, and redb refuses
+/// to open the same table twice, so a scan can't hold the table open while the
+/// caller reads or writes it between rows. Instead the scan reads its range in
+/// chunks: each chunk opens the table, copies the next few entries after
+/// `cursor` into `buffer`, and closes it again.
+///
+/// Reading in chunks would let a write made between chunks show up in later
+/// ones, but a scan yields its range as it stood when opened (the eager copy
+/// this replaces did, and so does the memory backend). So the transaction
+/// calls [`fill`](Self::fill) with no limit before it writes a key this scan
+/// has yet to read: the scan copies the rest of its range then, still
+/// unchanged, and never goes back to the table. Writes the scan has already
+/// passed (an update rewriting the row just yielded) or that fall outside its
+/// range (another collection's keys, index entries under another prefix) leave
+/// it lazy.
+struct WriteScanState {
+    cf: String,
+    start: Bound<Vec<u8>>,
+    end: Bound<Vec<u8>>,
+    reverse: bool,
+    /// Entries read from the table but not yet yielded, in yield order.
+    buffer: VecDeque<Entry>,
+    /// The last key read from the table; the next chunk resumes past it.
+    cursor: Option<Vec<u8>>,
+    /// Every entry in the range has been read from the table.
+    exhausted: bool,
+    /// How many entries the next chunk reads.
+    chunk: usize,
+}
+
+impl WriteScanState {
+    fn new(cf: String, start: Bound<Vec<u8>>, end: Bound<Vec<u8>>, reverse: bool) -> Self {
+        Self {
+            cf,
+            start,
+            end,
+            reverse,
+            buffer: VecDeque::new(),
+            cursor: None,
+            exhausted: false,
+            chunk: FIRST_SCAN_CHUNK,
+        }
+    }
+
+    /// The part of the range not yet read from the table: past `cursor` in
+    /// scan order.
+    fn unread_bounds(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
+        let start = as_byte_bound(self.start.as_ref());
+        let end = as_byte_bound(self.end.as_ref());
+        match (&self.cursor, self.reverse) {
+            (None, _) => (start, end),
+            (Some(cursor), false) => (Bound::Excluded(cursor.as_slice()), end),
+            (Some(cursor), true) => (start, Bound::Excluded(cursor.as_slice())),
+        }
+    }
+
+    /// Whether `key` lies in the part of the range this scan has yet to read.
+    fn unread_contains(&self, key: &[u8]) -> bool {
+        !self.exhausted && self.unread_bounds().contains(&key)
+    }
+
+    /// Copy up to `limit` more entries (all of them for `None`) from the table
+    /// into the buffer, advancing the cursor.
+    fn fill(
+        &mut self,
+        txn: &redb::WriteTransaction,
+        limit: Option<usize>,
+    ) -> Result<(), StoreError> {
+        let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(&self.cf);
         let table = txn
             .open_table(def)
             .map_err(|e| StoreError::Storage(e.to_string()))?;
         let range = table
-            .range::<&[u8]>(range_as_byte_bounds(&range))
+            .range::<&[u8]>(self.unread_bounds())
             .map_err(|e| StoreError::Storage(e.to_string()))?;
-
-        let entries: Vec<(Vec<u8>, Vec<u8>)> = if reverse {
-            range
-                .rev()
-                .map(|entry| {
-                    let (k, v) = entry.map_err(|e| StoreError::Storage(e.to_string()))?;
-                    Ok((k.value().to_vec(), v.value().to_vec()))
-                })
-                .collect::<Result<_, StoreError>>()?
+        let limit = limit.unwrap_or(usize::MAX);
+        let read = if self.reverse {
+            copy_entries(range.rev(), limit, &mut self.buffer)?
         } else {
-            range
-                .map(|entry| {
-                    let (k, v) = entry.map_err(|e| StoreError::Storage(e.to_string()))?;
-                    Ok((k.value().to_vec(), v.value().to_vec()))
-                })
-                .collect::<Result<_, StoreError>>()?
+            copy_entries(range, limit, &mut self.buffer)?
         };
+        if read < limit {
+            self.exhausted = true;
+        }
+        if let Some((key, _)) = self.buffer.back() {
+            // The cursor needs its own copy: the key itself is yielded later.
+            self.cursor = Some(key.to_vec());
+        }
+        Ok(())
+    }
+}
 
-        Ok(entries)
+/// Copy up to `limit` entries from `range` onto the back of `buffer`; returns
+/// how many were copied.
+fn copy_entries<'r>(
+    range: impl Iterator<
+        Item = Result<
+            (
+                redb::AccessGuard<'r, &'static [u8]>,
+                redb::AccessGuard<'r, &'static [u8]>,
+            ),
+            redb::StorageError,
+        >,
+    >,
+    limit: usize,
+    buffer: &mut VecDeque<Entry>,
+) -> Result<usize, StoreError> {
+    // Collect the chunk before touching `buffer`: if redb fails part-way, the
+    // scan's buffer and cursor stay as they were, so a caller that keeps
+    // iterating after the error re-reads from the same place instead of
+    // yielding the partial chunk and then reading it again.
+    let chunk = range
+        .take(limit)
+        .map(|entry| {
+            entry
+                .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
+                .map_err(|e| StoreError::Storage(e.to_string()))
+        })
+        .collect::<Result<Vec<Entry>, StoreError>>()?;
+    let read = chunk.len();
+    buffer.extend(chunk);
+    Ok(read)
+}
+
+/// A lazy scan in a write transaction; see [`WriteScanState`].
+struct WriteScan<'a> {
+    txn: &'a redb::WriteTransaction,
+    state: Rc<RefCell<WriteScanState>>,
+}
+
+impl WriteScan<'_> {
+    fn next_entry(&mut self) -> Result<Option<Entry>, StoreError> {
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| busy_error("scan"))?;
+        if state.buffer.is_empty() && !state.exhausted {
+            let chunk = state.chunk;
+            state.fill(self.txn, Some(chunk))?;
+            state.chunk = (chunk * 2).min(MAX_SCAN_CHUNK);
+        }
+        Ok(state.buffer.pop_front())
+    }
+}
+
+impl Iterator for WriteScan<'_> {
+    type Item = Result<Entry, StoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_entry().transpose()
     }
 }
 
@@ -263,8 +433,8 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 ))
             }
             Inner::Write(txn) => {
-                let entries = Self::collect_prefix_write(txn, cf, prefix, false)?;
-                Ok(Box::new(entries.into_iter().map(Ok)))
+                let (start, end) = prefix_bounds(prefix);
+                self.write_scan(txn, cf, start, end, false)
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
         }
@@ -317,8 +487,8 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 })))
             }
             Inner::Write(txn) => {
-                let entries = Self::collect_prefix_write(txn, cf, prefix, true)?;
-                Ok(Box::new(entries.into_iter().map(Ok)))
+                let (start, end) = prefix_bounds(prefix);
+                self.write_scan(txn, cf, start, end, true)
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
         }
@@ -358,8 +528,11 @@ impl<'db> Transaction for RedbTransaction<'db> {
                 }
             }
             Inner::Write(txn) => {
-                let entries = Self::collect_range_write(txn, cf, range, reverse)?;
-                Ok(Box::new(entries.into_iter().map(Ok)))
+                // The scan outlives this call, so it owns copies of the bounds;
+                // `RangeBounds` only lends them.
+                let start = range.start_bound().cloned();
+                let end = range.end_bound().cloned();
+                self.write_scan(txn, cf, start, end, reverse)
             }
             Inner::Consumed => Err(StoreError::TransactionConsumed),
         }
@@ -371,6 +544,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
             Inner::Write(txn) => {
+                self.detach_scans(txn, cf, |scan| scan.unread_contains(key))?;
                 let mut table = txn
                     .open_table(def)
                     .map_err(|e| StoreError::Storage(e.to_string()))?;
@@ -392,6 +566,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
             Inner::Write(txn) => {
+                self.detach_scans(txn, cf, |scan| {
+                    entries.iter().any(|(key, _)| scan.unread_contains(key))
+                })?;
                 let mut table = txn
                     .open_table(def)
                     .map_err(|e| StoreError::Storage(e.to_string()))?;
@@ -415,6 +592,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
             Inner::Write(txn) => {
+                self.detach_scans(txn, cf, |scan| scan.unread_contains(key))?;
                 let mut table = txn
                     .open_table(def)
                     .map_err(|e| StoreError::Storage(e.to_string()))?;
@@ -436,6 +614,9 @@ impl<'db> Transaction for RedbTransaction<'db> {
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
             Inner::Write(txn) => {
+                self.detach_scans(txn, cf, |scan| {
+                    keys.iter().any(|key| scan.unread_contains(key))
+                })?;
                 let mut table = txn
                     .open_table(def)
                     .map_err(|e| StoreError::Storage(e.to_string()))?;
@@ -476,6 +657,8 @@ impl<'db> Transaction for RedbTransaction<'db> {
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(&name);
         match &self.inner {
             Inner::Write(txn) => {
+                // Dropping the table changes every key a scan of it has yet to read.
+                self.detach_scans(txn, &name, |_| true)?;
                 txn.delete_table(def)
                     .map_err(|e| StoreError::Storage(e.to_string()))?;
                 Ok(())
@@ -553,37 +736,141 @@ fn readable_has_prefix<T: ReadableTable<&'static [u8], &'static [u8]>>(
     }
 }
 
-fn collect_from_readable<T: ReadableTable<&'static [u8], &'static [u8]>>(
-    table: &T,
-    prefix: &[u8],
-    upper: Option<&[u8]>,
-    reverse: bool,
-) -> Result<Entries, StoreError> {
-    let range = if let Some(upper) = upper {
-        table.range::<&[u8]>(prefix..upper)
-    } else {
-        table.range::<&[u8]>(prefix..)
-    }
-    .map_err(|e| StoreError::Storage(e.to_string()))?;
-
-    let entries: Vec<(Vec<u8>, Vec<u8>)> = if reverse {
-        range
-            .rev()
-            .map(|entry| {
-                entry
-                    .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
-                    .map_err(|e| StoreError::Storage(e.to_string()))
-            })
-            .collect::<Result<_, _>>()?
-    } else {
-        range
-            .map(|entry| {
-                entry
-                    .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
-                    .map_err(|e| StoreError::Storage(e.to_string()))
-            })
-            .collect::<Result<_, _>>()?
+/// The key range a prefix scan covers: every key starting with `prefix`.
+fn prefix_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let end = match increment_prefix(prefix) {
+        Some(upper) => Bound::Excluded(upper),
+        // An all-0xFF prefix has no successor: every key from it on matches.
+        None => Bound::Unbounded,
     };
+    (Bound::Included(prefix.to_vec()), end)
+}
 
-    Ok(entries)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CF: &str = "t";
+    const N: usize = 10_000;
+
+    fn key(i: usize) -> Vec<u8> {
+        format!("k{i:05}").into_bytes()
+    }
+
+    fn seeded() -> (Database, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("t.redb")).unwrap();
+        let txn = RedbTransaction::new(&db, false, Durability::Relaxed).unwrap();
+        txn.create_cf(CF).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        for i in 0..N {
+            txn.put(&cf, &key(i), b"v").unwrap();
+        }
+        txn.commit().unwrap();
+        (db, dir)
+    }
+
+    /// The one live scan registered on `txn`.
+    fn only_scan(txn: &RedbTransaction<'_>) -> Rc<RefCell<WriteScanState>> {
+        let scans = txn.scans.borrow();
+        let live: Vec<_> = scans.iter().filter_map(Weak::upgrade).collect();
+        assert_eq!(live.len(), 1);
+        live.into_iter().next().unwrap()
+    }
+
+    /// How many entries the scan has read from the table so far.
+    fn entries_read(state: &WriteScanState, yielded: usize) -> usize {
+        state.buffer.len() + yielded
+    }
+
+    #[test]
+    fn first_row_reads_one_small_chunk() {
+        let (db, _dir) = seeded();
+        let txn = RedbTransaction::new(&db, false, Durability::Relaxed).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        for name in ["prefix", "prefix rev", "range", "range rev"] {
+            let mut scan = match name {
+                "prefix" => txn.scan_prefix(&cf, b"k").unwrap(),
+                "prefix rev" => txn.scan_prefix_rev(&cf, b"k").unwrap(),
+                "range" => txn.scan_range(&cf, .., false).unwrap(),
+                _ => txn.scan_range(&cf, .., true).unwrap(),
+            };
+            let first = scan.next().unwrap().unwrap();
+            let state = only_scan(&txn);
+            let state = state.borrow();
+            assert_eq!(entries_read(&state, 1), FIRST_SCAN_CHUNK, "{name}");
+            assert!(!state.exhausted, "{name}");
+            let expected = if state.reverse { key(N - 1) } else { key(0) };
+            assert_eq!(first.0, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn chunks_double_up_to_the_max() {
+        let (db, _dir) = seeded();
+        let txn = RedbTransaction::new(&db, false, Durability::Relaxed).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        let mut scan = txn.scan_prefix(&cf, b"k").unwrap();
+        let mut yielded = 0;
+        let mut chunk = FIRST_SCAN_CHUNK;
+        let mut total = 0;
+        // Pull exactly one chunk's worth at a time; each refill reads the next
+        // (doubled, capped) chunk and no more.
+        while total + chunk <= N {
+            total += chunk;
+            for _ in 0..chunk {
+                scan.next().unwrap().unwrap();
+                yielded += 1;
+            }
+            let state = only_scan(&txn);
+            assert_eq!(entries_read(&state.borrow(), yielded), total);
+            chunk = (chunk * 2).min(MAX_SCAN_CHUNK);
+        }
+        assert_eq!(chunk, MAX_SCAN_CHUNK);
+        assert_eq!(scan.count(), N - yielded);
+    }
+
+    #[test]
+    fn write_behind_the_scan_keeps_it_lazy() {
+        let (db, _dir) = seeded();
+        let txn = RedbTransaction::new(&db, false, Durability::Relaxed).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        let mut scan = txn.scan_prefix(&cf, b"k").unwrap();
+        let (k, _) = scan.next().unwrap().unwrap();
+        // The row just yielded, a buffered row, and a key outside the range.
+        txn.put(&cf, &k, b"updated").unwrap();
+        txn.put(&cf, &key(5), b"updated").unwrap();
+        txn.put(&cf, b"other", b"x").unwrap();
+        let state = only_scan(&txn);
+        assert!(!state.borrow().exhausted);
+        assert_eq!(entries_read(&state.borrow(), 1), FIRST_SCAN_CHUNK);
+        // The buffered row was copied before the write.
+        let rest: Vec<_> = scan.map(Result::unwrap).collect();
+        assert_eq!(rest[4], (key(5), b"v".to_vec()));
+    }
+
+    #[test]
+    fn write_ahead_of_the_scan_reads_the_rest_first() {
+        let (db, _dir) = seeded();
+        let txn = RedbTransaction::new(&db, false, Durability::Relaxed).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        let mut scan = txn.scan_prefix(&cf, b"k").unwrap();
+        scan.next().unwrap().unwrap();
+        txn.put(&cf, &key(N / 2), b"changed").unwrap();
+        let state = only_scan(&txn);
+        assert!(state.borrow().exhausted);
+        assert_eq!(entries_read(&state.borrow(), 1), N);
+    }
+
+    #[test]
+    fn dropped_scans_leave_the_registry() {
+        let (db, _dir) = seeded();
+        let txn = RedbTransaction::new(&db, false, Durability::Relaxed).unwrap();
+        let cf = txn.cf(CF).unwrap();
+        for _ in 0..10 {
+            txn.scan_prefix(&cf, b"k").unwrap().next();
+        }
+        let _live = txn.scan_prefix(&cf, b"k").unwrap();
+        assert_eq!(txn.scans.borrow().len(), 1);
+    }
 }
