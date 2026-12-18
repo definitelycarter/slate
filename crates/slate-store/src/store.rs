@@ -66,7 +66,7 @@ pub trait Store {
     /// always `false` here — durability only concerns writes.
     fn begin_with_durability(&self, durability: Durability) -> Result<Self::Txn<'_>, StoreError> {
         let mut txn = self.begin(false)?;
-        txn.set_durability(durability);
+        txn.set_durability(durability)?;
         Ok(txn)
     }
 
@@ -149,14 +149,25 @@ pub trait Transaction {
     // Durability
 
     /// Set this transaction's durability level, overriding the store default for
-    /// this transaction's [`commit`](Self::commit). Has effect only before
-    /// commit; calling it on a read-only transaction is a harmless no-op (a read
-    /// makes no durability promise).
+    /// this transaction's [`commit`](Self::commit). Calling it on a read-only
+    /// transaction is a harmless no-op (a read makes no durability promise).
+    ///
+    /// **Call it before the transaction's first read or write.** Setting the
+    /// level the transaction already has is always `Ok` and changes nothing.
+    /// Changing it after a read or write is backend-dependent, so portable code
+    /// shouldn't: RocksDB fixes the level when the transaction begins and
+    /// returns [`StoreError::DurabilityAfterUse`] rather than restart the
+    /// transaction (which would drop its staged writes and move its read
+    /// snapshot); the transaction is left as it was. redb applies the level at
+    /// commit, so it accepts the change and keeps everything staged. To choose
+    /// the level up front, prefer [`Store::begin_with_durability`].
     ///
     /// The default implementation does nothing — appropriate for ephemeral
     /// backends (`MemoryStore`) where every commit is equally non-durable.
     /// Persistent backends override it to drive their native flush control.
-    fn set_durability(&mut self, _durability: Durability) {}
+    fn set_durability(&mut self, _durability: Durability) -> Result<(), StoreError> {
+        Ok(())
+    }
 
     // Lifecycle
     fn commit(self) -> Result<(), StoreError>;

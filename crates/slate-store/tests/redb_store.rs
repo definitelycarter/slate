@@ -1045,7 +1045,7 @@ fn per_transaction_override_commits() {
 fn set_durability_after_begin_commits() {
     let (store, _dir) = temp_store();
     let mut txn = store.begin(false).unwrap();
-    txn.set_durability(Durability::Strict);
+    txn.set_durability(Durability::Strict).unwrap();
     let cf = txn.cf(CF).unwrap();
     txn.put(&cf, b"a", b"b").unwrap();
     txn.commit().unwrap();
@@ -1056,6 +1056,37 @@ fn set_durability_after_begin_commits() {
         txn.get(&cf, b"a").unwrap().as_deref(),
         Some(b"b".as_slice())
     );
+}
+
+/// redb applies the level at commit, so changing it after a `put` is accepted
+/// and keeps the put (unlike RocksDB, which refuses; see #96).
+#[test]
+fn set_durability_after_put_keeps_write() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"a", b"b").unwrap();
+    txn.set_durability(Durability::Strict).unwrap();
+    // Same level again is a no-op.
+    txn.set_durability(Durability::Strict).unwrap();
+    txn.commit().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(
+        txn.get(&cf, b"a").unwrap().as_deref(),
+        Some(b"b".as_slice())
+    );
+}
+
+/// A read-only transaction makes no durability promise: a no-op `Ok`.
+#[test]
+fn set_durability_on_read_only_is_ok() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(txn.get(&cf, b"a").unwrap(), None);
+    txn.set_durability(Durability::Strict).unwrap();
 }
 
 // ── has_prefix ──────────────────────────────────────────────

@@ -469,11 +469,20 @@ impl<'db> Transaction for RedbTransaction<'db> {
         }
     }
 
-    fn set_durability(&mut self, durability: Durability) {
+    fn set_durability(&mut self, durability: Durability) -> Result<(), StoreError> {
         // redb applies the durability at commit, so re-set it on the live write
-        // transaction; read transactions make no durability promise (no-op).
-        if let Inner::Write(txn) = &mut self.inner {
-            txn.set_durability(redb_durability(durability));
+        // transaction — staged writes and the read view are untouched, so this
+        // is safe even after reads and writes. Read transactions make no
+        // durability promise (no-op). redb's own `set_durability` asserts only
+        // when persistent savepoints were created or deleted, which this store
+        // never does.
+        match &mut self.inner {
+            Inner::Write(txn) => {
+                txn.set_durability(redb_durability(durability));
+                Ok(())
+            }
+            Inner::Read(_) => Ok(()),
+            Inner::Consumed => Err(StoreError::TransactionConsumed),
         }
     }
 

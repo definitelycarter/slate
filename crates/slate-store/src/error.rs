@@ -14,6 +14,13 @@ pub enum StoreError {
     /// condition those backends might surface should also map, so callers can
     /// detect "retryable conflict" the same way on every backend.
     Conflict,
+    /// [`Transaction::set_durability`](crate::Transaction::set_durability)
+    /// asked for a different level after the transaction had already read or
+    /// written. A backend that fixes the level when the transaction begins
+    /// (RocksDB) can only apply a new one by starting over, which would drop
+    /// the staged writes and move the read snapshot, so it refuses instead.
+    /// The transaction is unchanged and still usable at its original level.
+    DurabilityAfterUse,
     Storage(String),
 }
 
@@ -25,6 +32,11 @@ impl fmt::Display for StoreError {
             StoreError::Conflict => write!(
                 f,
                 "write conflict: a concurrent transaction modified the same data"
+            ),
+            StoreError::DurabilityAfterUse => write!(
+                f,
+                "cannot change durability after the transaction has read or written; \
+                 set it before the first read or write"
             ),
             StoreError::Storage(msg) => write!(f, "storage error: {msg}"),
         }

@@ -60,10 +60,10 @@ pub trait Transaction {
     fn create_cf(&self, name: &str) -> Result<(), StoreError>;
     fn drop_cf(&self, name: &str) -> Result<(), StoreError>;
 
-    // Durability
+    // Durability — call before the first read or write (see below).
     /// Override the store default for this transaction's commit. Defaults to a
     /// no-op (right for `MemoryStore`); persistent backends override it.
-    fn set_durability(&mut self, durability: Durability);
+    fn set_durability(&mut self, durability: Durability) -> Result<(), StoreError>;
 
     // Lifecycle
     fn commit(self) -> Result<(), StoreError>;
@@ -71,10 +71,7 @@ pub trait Transaction {
 }
 ```
 
-Call `set_durability` right after `begin`, before any read or write, or use
-`Store::begin_with_durability`. On RocksDB, changing the level re-creates the
-inner transaction, so anything already staged is discarded and the read snapshot
-moves ([#96](https://github.com/definitelycarter/slate/issues/96)).
+`set_durability` overrides the store's default level for this transaction's commit. Call it before the transaction's first read or write, or choose the level up front with `Store::begin_with_durability`. Asking for the level the transaction already has is always `Ok`. Changing it later depends on the backend: RocksDB fixes the level when the transaction begins, and swapping it would mean starting a new inner transaction that drops the staged writes and moves the read snapshot, so it returns `StoreError::DurabilityAfterUse` and leaves the transaction as it was. redb applies the level at commit and accepts the change. `MemoryStore` ignores it. Read-only transactions treat it as a no-op on every backend. `slate-db` never calls it; it begins with the level it wants.
 
 ### BackupStore Trait
 
