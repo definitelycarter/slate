@@ -152,17 +152,31 @@ pub fn validate_udfs(query: &Query, udfs: &HashMap<String, String>) -> Result<()
 /// the typo would pass. Builtin names come from
 /// [`slate_eval::functions::is_builtin`], the list the evaluator dispatches on,
 /// plus the planner-only `DOCUMENTID` (desugared during lowering). Only the name
-/// is checked: a wrong argument count is still reported per row.
+/// is checked: a wrong argument count is still reported per row. The message
+/// upper-cases the name, as the evaluator's does.
 pub fn validate_functions(query: &Query) -> Result<(), PlanError> {
-    check_query_calls(query, &|callee| match callee {
+    check_query_calls(query, &accept_known_function).map_err(|name| PlanError {
+        message: format!("unknown function: {}", name.to_ascii_uppercase()),
+    })
+}
+
+/// The name of the first plain function call anywhere in `expr` (including
+/// inside function arguments and subqueries) that [`validate_functions`] would
+/// reject, or `None` if every name is known. For surfaces that compile an
+/// expression without planning a query, such as a watch filter.
+pub fn find_unknown_function(expr: &Expression) -> Option<&str> {
+    check_expr_calls(expr, &accept_known_function).err()
+}
+
+/// The [`validate_functions`] rule: a plain call must name a builtin; `udf.NAME`
+/// calls are left to [`validate_udfs`].
+fn accept_known_function(callee: Callee<'_>) -> bool {
+    match callee {
         Callee::Builtin(name) => {
             slate_eval::functions::is_builtin(name) || name.eq_ignore_ascii_case(DOCUMENTID)
         }
         Callee::Udf(_) => true,
-    })
-    .map_err(|name| PlanError {
-        message: format!("unknown function: {name}"),
-    })
+    }
 }
 
 /// The name of the first `udf.NAME` call anywhere in `expr` (including inside
@@ -479,6 +493,13 @@ mod tests {
             let err = functions(sql).unwrap_err();
             assert_eq!(err.message, "unknown function: NOSUCHFN", "{sql}");
         }
+        // The message upper-cases the name, like the evaluator's.
+        assert_eq!(
+            functions("SELECT VALUE nosuchFn(c.a) FROM c")
+                .unwrap_err()
+                .message,
+            "unknown function: NOSUCHFN"
+        );
     }
 
     #[test]
@@ -516,6 +537,30 @@ mod tests {
         assert_eq!(validate_udfs(&q, &bound), Ok(()));
         let err = validate_udfs(&q, &HashMap::new()).unwrap_err();
         assert!(err.message.contains("udf.f"), "{err:?}");
+    }
+
+    #[test]
+    fn find_unknown_function_reports_the_first_unknown_name_anywhere() {
+        assert_eq!(
+            find_unknown_function(&filter("SELECT * FROM c WHERE NOSUCHFN(c.x)")),
+            Some("NOSUCHFN")
+        );
+        assert_eq!(
+            find_unknown_function(&filter("SELECT * FROM c WHERE ABS(nosuch(c.x)) = 1")),
+            Some("nosuch")
+        );
+        assert_eq!(
+            find_unknown_function(&filter(
+                "SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags WHERE BAD(t))"
+            )),
+            Some("BAD")
+        );
+        assert_eq!(
+            find_unknown_function(&filter(
+                "SELECT * FROM c WHERE UPPER(c.s) = 'A' AND udf.f(c.x) AND IS_DEFINED(c.y)"
+            )),
+            None
+        );
     }
 
     #[test]

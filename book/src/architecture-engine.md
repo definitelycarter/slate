@@ -16,7 +16,7 @@ A "document" is just the case where the value flowing through execution happens 
 
 ### Shared AST (`slate-ast`)
 
-A leaf crate (its only dependency is `bson`): the single intermediate representation every surface targets (`Query`, `Expression`, `Literal`, `BinOp`, …). `slate-sql` parses SQL text into it, `slate-query` translates a Mongo find into it, `slate-planner` lowers it, and `slate-eval` evaluates it — none of them depend on a sibling surface.
+A leaf crate (its only dependency is `bson`): the single intermediate representation every surface targets (`Query`, `Expression`, `Literal`, `BinOp`, …). `slate-sql` parses SQL text into it, `slate-query` translates a Mongo find into it, `slate-planner` lowers it, and `slate-eval` evaluates it. The two front-ends (`slate-sql`, `slate-query`) don't depend on each other. `slate-eval` sits below two of the others: `slate-sql` uses it for its in-memory `exec` engine, and `slate-planner` for the builtin function names it validates against.
 
 ### Front-ends (`slate-query`, `slate-sql`)
 

@@ -516,6 +516,7 @@ pub(crate) fn parse_watch_filter(sql: &str) -> Result<(String, Expression), DbEr
         .filter
         .unwrap_or(Expression::Value(Bson::Boolean(true)));
     reject_udfs(&filter)?;
+    reject_unknown_functions(&filter)?;
     Ok((alias, filter))
 }
 
@@ -535,6 +536,20 @@ fn reject_udfs(filter: &Expression) -> Result<(), DbError> {
     }
 }
 
+/// Reject a watch filter that calls an unknown function name anywhere in its
+/// tree, the same rule a query applies at plan time (#21). A watch never plans
+/// its filter, and it treats the evaluator's per-row "unknown function" error as
+/// a non-match, so without this the watch would register and never fire.
+fn reject_unknown_functions(filter: &Expression) -> Result<(), DbError> {
+    match slate_planner::find_unknown_function(filter) {
+        Some(name) => Err(DbError::InvalidQuery(format!(
+            "unknown function: {}",
+            name.to_ascii_uppercase()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Translate a BSON (`find`-style) filter document into a watch's `(alias,
 /// WHERE predicate)`, reusing `slate_query::translate_filter` so a BSON watch
 /// can never drift from `find` semantics. An empty filter (`{}`) is match-all.
@@ -548,6 +563,7 @@ pub(crate) fn bson_watch_filter(filter: &RawDocument) -> Result<(String, Express
     // The BSON surface has no `udf.*` syntax today; checked anyway so a future
     // operator that lowers to a UDF call cannot register a dead watch.
     reject_udfs(&filter)?;
+    reject_unknown_functions(&filter)?;
     Ok((BSON_ALIAS.to_string(), filter))
 }
 
