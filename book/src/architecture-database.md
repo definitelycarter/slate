@@ -247,8 +247,10 @@ left unset on an override inherits the database default. `Timeout` and
 big"; neither is retryable — raise the limit, or narrow the query (add a `LIMIT` or
 an index) so it streams instead of materializing.
 
-**Scope.** The deadline bounds query *reads*; the write path (and the out-of-band
-`delete_range`) is not deadline-checked. Input-size limits (max document / key /
+**Scope.** A per-query override (`.deadline(..)` / `.materialization_cap(..)`) exists
+only on the read builders. Writes have no override but inherit the database-wide
+limits, so a default deadline still bounds an update or delete over a full scan. The
+out-of-band `delete_range` is not deadline-checked. Input-size limits (max document / key /
 value size → `DbError::TooLarge`, [#36](https://github.com/definitelycarter/slate/issues/36))
 and a rows-*examined* cap ([#37](https://github.com/definitelycarter/slate/issues/37))
 are designed in the [Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md)

@@ -194,7 +194,7 @@ let count: UInt64 = try db.count(collection: "users", filter: bson(["status": "a
 ### Update
 
 Updates are Mongo-style update documents (`$set`, `$unset`, `$inc`, `$push`,
-`$pop`, `$rename`; see [Mongo Operators](./mongo-operators.md)). Each call
+`$lpush`, `$pop`, `$rename`; see [Mongo Operators](./mongo-operators.md)). Each call
 returns the number of documents it changed.
 
 ```swift

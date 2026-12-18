@@ -1,7 +1,8 @@
 # RFC: Compound Indexes
 
-> **Status: shipped (Phase 1).** Programmatic-only — `collection(..).indexes().create(paths, opts)`
-> (unique via `IndexOptions::unique()`). Scalar components only; multikey
+> **Status: shipped (Phase 1).** Created through `collection(..).indexes().create(paths, opts)`
+> (unique via `IndexOptions::unique()`) or the CLI's `.index a b` / `.unique-index a b`;
+> no SQL `CREATE INDEX` grammar. Scalar components only; multikey
 > (`[]`) components are rejected at creation. The [roadmap](../roadmap.md) tracks
 > status at a glance.
 >

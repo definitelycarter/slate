@@ -1,9 +1,12 @@
 # RFC: Execution Context (env bundle & plan-derived scope)
 
-> **Status: shipped — all steps landed.** Steps 1–2 (the env bundle +
-> plan-derived scope) are on `main`; steps 3–4 (the per-query udf / validator /
-> trigger resolvers landing on the bundle) shipped with the
-> [Native Functions RFC](./native-functions.md) (see Migration / sequencing).
+> **Status: steps 1–2 shipped; steps 3–4 not done.** Steps 1–2 (the `ExecEnv`
+> bundle; nodes take `ExecEnv`) are on `main`, and the udf / validator / trigger
+> capabilities then landed on the bundle with the
+> [Native Functions RFC](./native-functions.md). Step 3 (`plan.container()`,
+> executor-derived scope) and the optional step 4 (`TxnEnv` on the `Transaction`)
+> were not done: `Plan::Query` carries no container, and slate-db still passes
+> `udf_bindings(cf, collection)` into the env.
 > Extracted from the design discussion around the
 > [Native Functions RFC](./native-functions.md). Before this RFC, each per-query
 > capability — SQL `@`-params, the `RAND()` source, the injected `$now` clock, the
@@ -304,11 +307,11 @@ re-threading — step 3 is also what lets UDF resolution resolve at plan-build:
    build a `RowEnv` from it — **no separate node-env type**. Node/bench call
    sites switch from `None, None` to `ExecEnv::new()`. Net simplification (−61
    lines); `udf` later is one bundle field, not a node-signature change.
-3. **`plan.container()` + executor-derived scope.** Stamp the container at
+3. **`plan.container()` + executor-derived scope. Not done.** Stamp the container at
    lowering; change the resolver seam to unscoped; move UDF scoping into the
    executor using `plan.container()`. Removes `cf/collection` from the db→executor
    handoff. (Touches the `raw_matches_owned` differential test in slate-eval.)
-4. **`Services`/`TxnEnv` on the `Transaction`** (optional, last). Bundle the
+4. **`Services`/`TxnEnv` on the `Transaction`** (optional, last). **Not done.** Bundle the
    txn's capability fields; `wrap_txn` clones one value. Highest payoff once the
    txn carries many capabilities (post triggers/validators).
 
