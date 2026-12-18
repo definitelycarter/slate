@@ -53,7 +53,13 @@ use super::transaction::KvTransaction;
 ///   one, with a null component indexed as null and a missing / array /
 ///   sub-document one as an *undefined* marker (Cosmos DB parity). The v2 → v3
 ///   step rebuilds each compound index's entries from the records.
-pub(crate) const INDEX_ENCODING_VERSION: u8 = 3;
+/// - `4` — unique (`u`) keys follow query equality: every number is keyed by
+///   its f64 projection under one tag (`1`, `1_i64` and `1.0` share a slot,
+///   as do `-0.0` and `0`), and a missing field and `null` share a null slot,
+///   per component for a compound index. The v3 → v4 step rebuilds every
+///   unique index's entries from the records and refuses, leaving the store
+///   unchanged, if existing data clashes under the new rules.
+pub(crate) const INDEX_ENCODING_VERSION: u8 = 4;
 
 /// Current catalog format version. Bumped whenever the catalog layout
 /// (`CollectionMeta`, the index-config value) changes in a way an older binary
@@ -69,7 +75,10 @@ pub(crate) const INDEX_ENCODING_VERSION: u8 = 3;
 ///   additive — v1 catalogs carry no `y`/`w` keys, so the forward migration is a
 ///   version stamp with **no migration code** (there are no persisted databases
 ///   to migrate; the bump is for honesty under the migrate-or-refuse contract).
-pub(crate) const CATALOG_VERSION: u8 = 2;
+/// - `3` — a unique index's config value may carry a second `0x01` byte marking
+///   it sparse. Additive — no v2 index is sparse — so the forward migration is a
+///   version stamp; an older binary would read a sparse index as non-sparse.
+pub(crate) const CATALOG_VERSION: u8 = 3;
 
 /// An *active* on-disk format — one that carries a stamped version marker and
 /// participates in the open-time check. The record format is reserved (see the

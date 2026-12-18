@@ -426,31 +426,6 @@ fn compound_component<'d>(doc: &'d RawDocument, path: &str) -> BsonValue<'d> {
         .unwrap_or_else(undefined_component)
 }
 
-/// Extract the per-component values for a *unique* compound index, in field
-/// order.
-///
-/// Returns `None` (no entry) if any component is absent or resolves to a
-/// non-scalar / multikey value — unique compound keys stay sparse (whether a
-/// missing value should count as null there is a separate decision). Each
-/// component is re-keyed onto the unified numeric f64 key, matching the
-/// single-field write path.
-fn compound_unique_values(field: &str, doc: &RawDocument) -> Option<Vec<BsonValue<'static>>> {
-    let mut values = Vec::new();
-    for component in key::split_index_fields(field) {
-        // A compound component must be a single scalar — a multikey path would
-        // imply a cross-product we don't expand in this phase. `extract_all`
-        // yields exactly one value for a scalar path; take it, else bail.
-        let mut vals = bson_value::extract_all(doc, &component).into_iter();
-        let val = vals.next()?.into_index_value()?;
-        if vals.next().is_some() {
-            // More than one value (multikey) — not a compound-indexable shape.
-            return None;
-        }
-        values.push(val);
-    }
-    Some(values)
-}
-
 /// O(1) TTL expiry check on raw single-field index metadata bytes.
 ///
 /// Metadata layout: `[type_byte][end : u32 LE]` (5 bytes, no TTL) or
@@ -487,57 +462,139 @@ pub fn is_index_expired_n(data: &[u8], n: usize, now_millis: i64) -> bool {
 /// length-prefixed).
 pub type UniqueEntry = (Vec<u8>, Vec<u8>);
 
+/// The type tag every number shares in a unique key. `Int32`, `Int64` and
+/// `Double` are keyed by their f64 projection (the unified numeric index key)
+/// under this one tag, so uniqueness follows query equality: `1`, `1_i64` and
+/// `1.0` claim one slot, and so do `-0.0` and `0`.
+const UNIQUE_NUMBER_TAG: ElementType = ElementType::Double;
+
+/// One field of a unique key, as a document holds it.
+enum UniqueComponent<'d> {
+    /// The path is absent, or stops at a scalar or `null` before its end.
+    Missing,
+    /// The field holds `null`.
+    Null,
+    /// A keyable scalar, numbers collapsed onto [`UNIQUE_NUMBER_TAG`].
+    Value(BsonValue<'d>),
+    /// An array (at the field or on the way to it), a sub-document, `NaN`, or
+    /// a type unique keys don't cover (Decimal128, binary, …): the document
+    /// claims no slot in this index.
+    Unkeyable,
+}
+
+/// Resolve one dot-path of a unique index in `doc`.
+fn unique_component<'d>(doc: &'d RawDocument, path: &str) -> UniqueComponent<'d> {
+    let mut bytes = doc.as_bytes();
+    let mut segments = path.split('.').peekable();
+    while let Some(segment) = segments.next() {
+        let Some(field) = RawField::get(bytes, segment) else {
+            return UniqueComponent::Missing;
+        };
+        if segments.peek().is_none() {
+            return unique_leaf(&field);
+        }
+        match field.value() {
+            Some(bson::RawBsonRef::Document(sub)) => bytes = sub.as_bytes(),
+            Some(bson::RawBsonRef::Array(_)) => return UniqueComponent::Unkeyable,
+            // A scalar or `null` on the way: the path names nothing.
+            _ => return UniqueComponent::Missing,
+        }
+    }
+    UniqueComponent::Missing
+}
+
+/// The [`UniqueComponent`] of a resolved field.
+fn unique_leaf<'d>(field: &RawField<'d>) -> UniqueComponent<'d> {
+    if field.is_null() {
+        return UniqueComponent::Null;
+    }
+    let Some(value) = field.value().and_then(BsonValue::from_raw_bson_ref) else {
+        return UniqueComponent::Unkeyable;
+    };
+    let numeric = matches!(
+        value.tag,
+        ElementType::Int32 | ElementType::Int64 | ElementType::Double
+    );
+    match value.into_index_value() {
+        Some(value) if numeric => UniqueComponent::Value(BsonValue {
+            tag: UNIQUE_NUMBER_TAG,
+            bytes: value.bytes,
+        }),
+        Some(value) => UniqueComponent::Value(value),
+        // NaN: `compare_bson` never treats it as equal to anything.
+        None => UniqueComponent::Unkeyable,
+    }
+}
+
+/// The value part of `path`'s unique key for `doc` — each component's
+/// `[type_byte][value_bytes]` block, in field order — or `None` when the
+/// document claims no slot.
+///
+/// A missing component and a `null` one both key as the bare null tag, so they
+/// share a slot. With `sparse`, a document missing the field (every component,
+/// for a compound index) claims no slot; an explicit `null` still does.
+fn unique_key_value(path: &str, doc: &RawDocument, sparse: bool) -> Option<Vec<u8>> {
+    let mut keyed = Vec::new();
+    let mut all_missing = true;
+    for component in path.split(key::FIELD_SEP as char) {
+        match unique_component(doc, component) {
+            UniqueComponent::Missing => keyed.push(ElementType::Null as u8),
+            UniqueComponent::Null => {
+                all_missing = false;
+                keyed.push(ElementType::Null as u8);
+            }
+            UniqueComponent::Value(value) => {
+                all_missing = false;
+                keyed.push(value.tag as u8);
+                keyed.extend_from_slice(&value.bytes);
+            }
+            UniqueComponent::Unkeyable => return None,
+        }
+    }
+    if sparse && all_missing {
+        return None;
+    }
+    Some(keyed)
+}
+
 /// Compute unique-index entries for a document.
 ///
-/// Returns `(u_key, entry_value)` pairs — one per unique path that resolves to
-/// a scalar value. Sparse by construction: a path that is absent or holds a
-/// non-scalar (array/document) produces no entry, since [`extract_all`] yields
-/// nothing for it on a non-multikey path.
+/// Returns `(u_key, entry_value)` pairs — at most one per unique path (a
+/// compound identity for a compound index), whose key is the document's value
+/// (value combination) under the rules uniqueness follows:
+///
+/// - numbers collapse onto their f64 projection under one tag, so numerically
+///   equal values clash whatever their BSON type; other types keep their tag,
+///   so `"5"` and `5` stay distinct;
+/// - a missing field and `null` share the null slot — for a compound index,
+///   per component;
+/// - a path in `sparse_paths` skips a document missing the field (missing
+///   every component, for a compound index);
+/// - an array, a sub-document or `NaN` anywhere in the key gives no entry.
 ///
 /// Layout:
-/// - key:   `u\0{collection}\0{field}\0{type_byte}{sortable_value_bytes}`
-///   (the type byte is folded into the key so distinct BSON types never alias
-///   onto the same unique slot, even if their sortable encodings collide)
+/// - key:   `u\0{collection}\0{field}\0{type_byte}{value_bytes}…` (one
+///   `[type][value]` block per component; the type byte keeps distinct BSON
+///   types from aliasing onto one slot)
 /// - value: the owning `doc_id`, length-prefixed
-///
-/// [`extract_all`]: bson_value::extract_all
 pub fn unique_entries_from_document(
     collection: &str,
     unique_paths: &[String],
+    sparse_paths: &[String],
     doc: &RawDocument,
     doc_id: &BsonValue<'_>,
 ) -> Result<Vec<UniqueEntry>, EncodingError> {
     let mut entries = Vec::new();
     for path in unique_paths {
-        if path.as_bytes().contains(&key::FIELD_SEP) {
-            // Compound unique index: concatenate each component's `[type][value]`
-            // block into one `u` key, enforcing uniqueness of the *combination*.
-            // Sparse: a missing/multikey component yields no entry.
-            if let Some(values) = compound_unique_values(path, doc) {
-                let mut keyed_value = Vec::new();
-                for val in &values {
-                    keyed_value.push(val.tag as u8);
-                    keyed_value.extend_from_slice(&val.bytes);
-                }
-                let unique_key = Key::encode_unique_index(collection, path, &keyed_value);
-                let mut value = Vec::with_capacity(3 + doc_id.bytes.len());
-                doc_id.write_length_prefixed(&mut value)?;
-                entries.push((unique_key, value));
-            }
+        let sparse = sparse_paths.contains(path);
+        let Some(keyed_value) = unique_key_value(path, doc, sparse) else {
             continue;
-        }
-        for val in bson_value::extract_all(doc, path) {
-            let mut keyed_value = Vec::with_capacity(1 + val.bytes.len());
-            keyed_value.push(val.tag as u8);
-            keyed_value.extend_from_slice(&val.bytes);
-            let unique_key = Key::encode_unique_index(collection, path, &keyed_value);
-
-            // length-prefix header is 1 type byte + 2 length bytes
-            let mut value = Vec::with_capacity(3 + doc_id.bytes.len());
-            doc_id.write_length_prefixed(&mut value)?;
-
-            entries.push((unique_key, value));
-        }
+        };
+        let unique_key = Key::encode_unique_index(collection, path, &keyed_value);
+        // length-prefix header is 1 type byte + 2 length bytes
+        let mut value = Vec::with_capacity(3 + doc_id.bytes.len());
+        doc_id.write_length_prefixed(&mut value)?;
+        entries.push((unique_key, value));
     }
     Ok(entries)
 }
@@ -1109,26 +1166,131 @@ mod tests {
         assert!(UNDEFINED_KEY < NULL_KEY);
     }
 
+    /// The `u` key value (the part after the field) `doc` gets in a unique
+    /// index on `fields`, or `None` when it claims no slot.
+    fn unique_value(doc: &RawDocument, fields: &[&str], sparse: bool) -> Option<Vec<u8>> {
+        let identity = compound_identity(fields);
+        let sparse_paths = if sparse {
+            vec![identity.clone()]
+        } else {
+            Vec::new()
+        };
+        let entries = unique_entries_from_document(
+            "c",
+            std::slice::from_ref(&identity),
+            &sparse_paths,
+            doc,
+            &str_id("d1"),
+        )
+        .unwrap();
+        assert!(entries.len() <= 1);
+        entries.into_iter().next().map(|(key, _)| {
+            let (_, field, value) = Key::decode_unique_index(&key).unwrap();
+            assert_eq!(field, identity);
+            value.to_vec()
+        })
+    }
+
     #[test]
-    fn unique_compound_stays_sparse() {
-        // Unique compound keys keep the sparse rule: a missing or null component
-        // writes no `u` entry.
-        let doc_id = str_id("d1");
-        let identity = compound_identity(&["org_id", "email"]);
-        for doc in [
-            bson::rawdoc! { "_id": "d1", "org_id": "acme" },
-            bson::rawdoc! { "_id": "d1", "org_id": "acme", "email": bson::RawBson::Null },
-            bson::rawdoc! { "_id": "d1", "org_id": "acme", "email": ["x"] },
-        ] {
-            let entries = unique_entries_from_document(
-                "members",
-                std::slice::from_ref(&identity),
-                &doc,
-                &doc_id,
-            )
-            .unwrap();
-            assert!(entries.is_empty(), "{doc:?}");
+    fn unique_numbers_collapse_across_types_and_zero_sign() {
+        for fields in [&["v"][..], &["v", "g"][..]] {
+            let one = |v: bson::RawBson| {
+                unique_value(
+                    &bson::rawdoc! { "_id": "d1", "v": v, "g": "x" },
+                    fields,
+                    false,
+                )
+                .unwrap()
+            };
+            let int = one(bson::RawBson::Int32(5));
+            assert_eq!(int, one(bson::RawBson::Int64(5)), "{fields:?}");
+            assert_eq!(int, one(bson::RawBson::Double(5.0)), "{fields:?}");
+            assert_eq!(
+                one(bson::RawBson::Double(-0.0)),
+                one(bson::RawBson::Int32(0)),
+                "{fields:?}"
+            );
+            assert_ne!(int, one(bson::RawBson::Double(5.5)), "{fields:?}");
+            // Other types keep their tag: the string "5" is not the number 5.
+            assert_ne!(int, one(bson::RawBson::String("5".into())), "{fields:?}");
+            assert_eq!(int[0], UNIQUE_NUMBER_TAG as u8);
         }
+    }
+
+    #[test]
+    fn unique_missing_and_null_share_the_null_slot() {
+        let null = vec![ElementType::Null as u8];
+        let missing = bson::rawdoc! { "_id": "d1" };
+        let explicit = bson::rawdoc! { "_id": "d1", "v": bson::RawBson::Null };
+        // A path through a scalar or `null` names nothing: missing too.
+        let through_scalar = bson::rawdoc! { "_id": "d1", "a": 5 };
+        let through_null = bson::rawdoc! { "_id": "d1", "a": bson::RawBson::Null };
+        assert_eq!(unique_value(&missing, &["v"], false), Some(null.clone()));
+        assert_eq!(unique_value(&explicit, &["v"], false), Some(null.clone()));
+        assert_eq!(
+            unique_value(&through_scalar, &["a.b"], false),
+            Some(null.clone())
+        );
+        assert_eq!(
+            unique_value(&through_null, &["a.b"], false),
+            Some(null.clone())
+        );
+        // Sparse skips only a missing field; an explicit null still counts.
+        assert_eq!(unique_value(&missing, &["v"], true), None);
+        assert_eq!(unique_value(&through_scalar, &["a.b"], true), None);
+        assert_eq!(unique_value(&explicit, &["v"], true), Some(null));
+    }
+
+    #[test]
+    fn unique_compound_missing_component_counts_as_null() {
+        let fields = ["v", "g"];
+        let only_v = bson::rawdoc! { "_id": "d1", "v": 1 };
+        let null_g = bson::rawdoc! { "_id": "d1", "v": 1, "g": bson::RawBson::Null };
+        let neither = bson::rawdoc! { "_id": "d1" };
+        let null_both =
+            bson::rawdoc! { "_id": "d1", "v": bson::RawBson::Null, "g": bson::RawBson::Null };
+        for sparse in [false, true] {
+            let key = unique_value(&only_v, &fields, sparse).unwrap();
+            assert_eq!(key, unique_value(&null_g, &fields, sparse).unwrap());
+            assert_eq!(key.last(), Some(&(ElementType::Null as u8)));
+            assert_ne!(
+                key,
+                unique_value(&bson::rawdoc! { "_id": "d1", "v": 2 }, &fields, sparse).unwrap()
+            );
+            assert!(unique_value(&null_both, &fields, sparse).is_some());
+        }
+        // Missing every component: the null slot, or nothing when sparse.
+        assert_eq!(
+            unique_value(&neither, &fields, false),
+            unique_value(&null_both, &fields, false)
+        );
+        assert_eq!(unique_value(&neither, &fields, true), None);
+    }
+
+    #[test]
+    fn unique_arrays_subdocuments_and_nan_claim_no_slot() {
+        let docs = [
+            bson::rawdoc! { "_id": "d1", "v": [1], "g": 1 },
+            bson::rawdoc! { "_id": "d1", "v": [], "g": 1 },
+            bson::rawdoc! { "_id": "d1", "v": { "x": 1 }, "g": 1 },
+            bson::rawdoc! { "_id": "d1", "v": f64::NAN, "g": 1 },
+            bson::rawdoc! { "_id": "d1", "v": bson::Decimal128::from_bytes([0; 16]), "g": 1 },
+        ];
+        for doc in &docs {
+            for sparse in [false, true] {
+                assert_eq!(unique_value(doc, &["v"], sparse), None, "{doc:?}");
+                assert_eq!(unique_value(doc, &["g", "v"], sparse), None, "{doc:?}");
+            }
+        }
+        // A path through an array is not followed (multikey unique is #40).
+        let through_array = bson::rawdoc! { "_id": "d1", "a": [{ "b": 1 }] };
+        assert_eq!(unique_value(&through_array, &["a.b"], false), None);
+        // A nested scalar is keyed.
+        let nested = bson::rawdoc! { "_id": "d1", "a": { "b": 1 } };
+        assert_eq!(
+            unique_value(&nested, &["a.b"], false),
+            unique_value(&bson::rawdoc! { "_id": "d1", "v": 1.0 }, &["v"], false)
+        );
     }
 
     #[test]
@@ -1173,7 +1335,8 @@ mod tests {
         let doc_id = str_id("d1");
         let identity = compound_identity(&["org_id", "email"]);
 
-        let entries = unique_entries_from_document("members", &[identity], &doc, &doc_id).unwrap();
+        let entries =
+            unique_entries_from_document("members", &[identity], &[], &doc, &doc_id).unwrap();
         assert_eq!(entries.len(), 1);
         // The value stores the owning doc_id.
         let (_, value) = &entries[0];
@@ -1194,13 +1357,19 @@ mod tests {
         let a = unique_entries_from_document(
             "members",
             std::slice::from_ref(&identity),
+            &[],
             &same_email_diff_org_a,
             &doc_id,
         )
         .unwrap();
-        let b =
-            unique_entries_from_document("members", &[identity], &same_email_diff_org_b, &doc_id)
-                .unwrap();
+        let b = unique_entries_from_document(
+            "members",
+            &[identity],
+            &[],
+            &same_email_diff_org_b,
+            &doc_id,
+        )
+        .unwrap();
         // Same email but different org → different unique keys (allowed).
         assert_ne!(a[0].0, b[0].0);
     }

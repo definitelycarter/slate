@@ -579,7 +579,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         let changes = IndexDiff::new(&record, &doc_id)
             .with_old_record(old_data.as_deref())
             .with_property_paths(handle.indexes())
-            .with_unique_property_paths(handle.unique_indexes())
+            .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
             .with_property_path(handle.ttl_path())
             .diff(handle.name())?;
         self.check_unique_puts(handle, &changes)?;
@@ -745,7 +745,7 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
         let changes = IndexDiff::new(&record, &doc_id)
             .with_old_record(old_data.as_deref())
             .with_property_paths(handle.indexes())
-            .with_unique_property_paths(handle.unique_indexes())
+            .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
             .with_property_path(handle.ttl_path())
             .diff(handle.name())?;
 
@@ -794,7 +794,7 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
             let changes = IndexDiff::for_delete(&doc_id)
                 .with_old_record(Some(data.as_slice()))
                 .with_property_paths(handle.indexes())
-                .with_unique_property_paths(handle.unique_indexes())
+                .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
                 .with_property_path(handle.ttl_path())
                 .diff(handle.name())?;
 
@@ -1099,7 +1099,7 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
                 let changes = IndexDiff::for_delete(doc_id)
                     .with_old_record(Some(data.as_slice()))
                     .with_property_paths(handle.indexes())
-                    .with_unique_property_paths(handle.unique_indexes())
+                    .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
                     .with_property_path(handle.ttl_path())
                     .diff(handle.name())?;
                 self.apply_index_changes(handle, &changes)?;

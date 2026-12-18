@@ -141,7 +141,7 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 - The stored integer is never rounded; only comparisons are. The one exception is a [covered scan](#covered-scans), which answers from the index and returns the rounded value.
 - **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v`), which looks up the stored key directly. Ranges, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
 - That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types. SQL integer literals are `Int64`, so `WHERE c._id = 1` misses a document inserted with `doc! { "_id": 1 }` (an `Int32`, Rust's default); insert integer ids as `i64`, or store ids as strings ([#88](https://github.com/definitelycarter/slate/issues/88)).
-- A [unique index](#unique-indexes) currently accepts two such neighbours as different values, even though a filter can't tell them apart ([#20](https://github.com/definitelycarter/slate/issues/20)).
+- A [unique index](#unique-indexes) compares the same way, so it rejects the second of two such neighbours as a duplicate.
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable: across domains `=` is false and `!=` is true, while `<`, `>`, `<=` and `>=` are undefined, so a `WHERE` with an ordering comparison across domains matches nothing (even under `NOT`). One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
@@ -251,11 +251,22 @@ Indexes hold numbers as `f64`, so integers beyond 2^53 can match their neighbour
 
 A unique index additionally enforces that no two live documents share the same value for a field. Create one with `indexes().create(field, IndexOptions::unique())`; an insert or update that lands on a value already held by another document fails with `UniqueViolation { index, value, existing_id }`.
 
-A unique index keeps its regular value-first `i` entry, so it serves index scans, range scans, and covered projections exactly like any other index. It additionally writes a point-lookup `u` entry — keyed by the value alone (`u\0{collection}\0{field}\0{type}{value}`) with the owning `_id` stored in the entry value. Enforcement is a point read on that `u` key before each write, backed by the store's write-write conflict detection for concurrent writers.
+**Equal means equal to a filter.** Numbers compare as `f64`, as everywhere else: `5`, `5_i64` and `5.0` are one value, and so are `-0.0` and `0`, so a unique field admits only one of them (and two large integers that round to the same `f64` clash; see [Large integers](#large-integers)). Other types stay distinct: the string `"5"` is not the number `5`. A `NaN` equals nothing, so it is never a duplicate.
+
+**Missing counts as null.** A document that lacks the field and one that holds `null` there share one *null slot*, as in MongoDB's default and Cosmos DB, so at most one document may go without the field. To let any number of documents omit it, make the index sparse:
+
+```rust
+db.collection("users")
+    .indexes().create("email", IndexOptions::unique().sparse()).execute(&txn)?;
+```
+
+A **sparse** unique index (MongoDB's `sparse: true`) skips a document that is *missing* the field. An explicit `null` still claims the null slot, so two documents with `email: null` clash even then. `sparse` requires `unique`.
+
+A unique index keeps its regular value-first `i` entry, so it serves index scans, range scans, and covered projections exactly like any other index. It additionally writes a point-lookup `u` entry — keyed by the value alone (`u\0{collection}\0{field}\0{type}{value}`, every number under one type tag) with the owning `_id` stored in the entry value. Enforcement is a point read on that `u` key before each write, backed by the store's write-write conflict detection for concurrent writers.
 
 **Scalar values only (for now).** Uniqueness is defined for single scalar values: a non-multikey path resolves to at most one value per document, so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. A unique index on a multikey (`[]`) path is rejected — array fields fan out to multiple values per document, which implies cross-element uniqueness semantics we have not yet committed to. Compound unique indexes ship — see [Compound Indexes](#compound-indexes) below; multikey unique indexes are tracked in [#40](https://github.com/definitelycarter/slate/issues/40).
 
-**Sparse.** A document that lacks the field (or holds a non-scalar there) produces no `u` entry and is unconstrained — any number of documents may omit a unique field ([#20](https://github.com/definitelycarter/slate/issues/20)).
+**Arrays and sub-documents are not constrained.** A document holding an array or a sub-document in the field, or reaching the field through an array (`a.b` where `a` is an array), claims no slot; any number of them may coexist.
 
 **Expired documents keep their slot.** A unique value owned by a document that has expired via TTL but not yet been purged still blocks new inserts of that value. This is conservative — a unique index never silently accepts a duplicate — and the slot is reclaimed when the dead document is purged.
 
@@ -282,7 +293,7 @@ The engine seeks the leading-equality prefix as a conservative superset (a strin
 
 These examples use literals because a predicate on an `@param` doesn't use an index yet; it stays a `Filter` ([#23](https://github.com/definitelycarter/slate/issues/23)).
 
-**Compound-unique** enforces uniqueness of the whole tuple: two documents may share `status` or `created_at` individually, but not the same `(status, created_at)` pair. Backfill on creation fails with `UniqueViolation` if existing data already holds a duplicate combination. A document missing any component (or holding a non-scalar there) gets no unique entry and isn't constrained ([#20](https://github.com/definitelycarter/slate/issues/20)).
+**Compound-unique** enforces uniqueness of the whole tuple: two documents may share `status` or `created_at` individually, but not the same `(status, created_at)` pair. Backfill on creation fails with `UniqueViolation` if existing data already holds a duplicate combination. A missing component counts as `null`, so `{status: 'open'}` and `{status: 'open', created_at: null}` clash, and so do two documents with only `status: 'open'`. A sparse compound index skips only a document missing *every* component. A document holding an array or a sub-document in any component isn't constrained.
 
 **Every document is indexed.** As in Cosmos DB, a compound index holds an entry for every document, so a query on a leading prefix (`WHERE status = 'open'`) still returns documents whose `created_at` is missing, null, an array or a sub-document. Those components are indexed as null or as an *undefined* marker, which never satisfies a comparison; a covered query fetches the document for a row whose component is undefined. `WHERE created_at = null` is not served from the index.
 

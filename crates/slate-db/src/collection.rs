@@ -21,7 +21,7 @@ impl Default for CollectionConfig {
 /// the fields it indexes. Returned by
 /// [`Transaction::collection_schema`](crate::DatabaseTransaction::collection_schema)
 /// for introspection (`unique_indexes` is the subset of `indexes` that enforce
-/// uniqueness).
+/// uniqueness, and `sparse_indexes` the subset of those created sparse).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionSchema {
     pub cf: String,
@@ -30,4 +30,5 @@ pub struct CollectionSchema {
     pub ttl_path: String,
     pub indexes: Vec<String>,
     pub unique_indexes: Vec<String>,
+    pub sparse_indexes: Vec<String>,
 }

@@ -103,6 +103,7 @@ pub(crate) fn collection_schema_core<S: Store>(
         ttl_path: handle.ttl_path().to_string(),
         indexes: handle.indexes().to_vec(),
         unique_indexes: handle.unique_indexes().to_vec(),
+        sparse_indexes: handle.sparse_indexes().to_vec(),
     })
 }
 

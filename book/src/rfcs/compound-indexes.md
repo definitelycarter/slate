@@ -65,10 +65,10 @@ Phase 1 is the scalar-component case of the design below:
   values across `fields` (e.g. unique on `(org_id, email)` allows the same email
   across different orgs). Composes with the existing `u` keyspace by
   concatenating the per-component sortable values into one `u` key, exactly as
-  the `i` key does. Unlike the `i` entries, compound `u` keys stay **sparse**: a
-  document with a missing, null or non-scalar component writes none. Whether a
-  missing value should count as null there, as in Cosmos DB, is decided
-  separately (issue #20).
+  the `i` key does. A missing component counts as null, as in Cosmos DB and
+  MongoDB's default, so `{v: 1}` and `{v: 1, g: null}` clash; a sparse unique
+  index skips only a document missing every component; a document with an
+  array or sub-document component writes no `u` entry (issue #20).
 
 ### Remaining
 
@@ -123,4 +123,4 @@ Compound indexes can be combined with Lua-based [partial index](./partial-indexe
 
 ### Interaction with unique indexes
 
-A compound index can also be unique, enforcing that no two documents share the same *combination* of values (e.g. unique on `(org_id, email)` — the same email is allowed across different orgs). This composes with the existing single-field `u` keyspace (see [Unique Indexes](./unique-indexes.md)) by concatenating the per-field sortable values into one `u` key, exactly as the `i` key layout above does. The scalar-only and sparse rules carry over per component.
+A compound index can also be unique, enforcing that no two documents share the same *combination* of values (e.g. unique on `(org_id, email)` — the same email is allowed across different orgs). This composes with the existing single-field `u` keyspace (see [Unique Indexes](./unique-indexes.md)) by concatenating the per-field sortable values into one `u` key, exactly as the `i` key layout above does. The scalar-only and missing-as-null rules carry over per component; `sparse` skips a document only when every component is missing.

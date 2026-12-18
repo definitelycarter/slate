@@ -145,6 +145,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             index_paths.push(ttl_path);
         }
         let unique_paths: Vec<String> = handle.unique_indexes().to_vec();
+        let sparse_paths: Vec<String> = handle.sparse_indexes().to_vec();
 
         let mut report = IntegrityReport::default();
 
@@ -195,9 +196,13 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                 expected_index.insert(key, meta);
             }
 
-            for (key, value) in
-                unique_entries_from_document(collection, &unique_paths, doc, &doc_id)?
-            {
+            for (key, value) in unique_entries_from_document(
+                collection,
+                &unique_paths,
+                &sparse_paths,
+                doc,
+                &doc_id,
+            )? {
                 expected_unique.insert(key, value);
             }
 
@@ -321,6 +326,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         let cf_handle = self.txn.cf(cf)?;
         let handle = self.collection(cf, collection)?;
         let unique_paths: Vec<String> = handle.unique_indexes().to_vec();
+        let sparse_paths: Vec<String> = handle.sparse_indexes().to_vec();
         for field in &unique_paths {
             let prefix =
                 KeyPrefix::UniqueIndexField(Cow::Borrowed(collection), Cow::Borrowed(field))
@@ -339,9 +345,13 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                 };
                 let record = Record::from_bytes(value_bytes.clone())?;
                 let doc = record.doc()?;
-                for (u_key, u_val) in
-                    unique_entries_from_document(collection, &unique_paths, doc, &doc_id)?
-                {
+                for (u_key, u_val) in unique_entries_from_document(
+                    collection,
+                    &unique_paths,
+                    &sparse_paths,
+                    doc,
+                    &doc_id,
+                )? {
                     self.txn.put(&cf_handle, &u_key, &u_val)?;
                 }
             }
@@ -400,8 +410,16 @@ mod tests {
         tx.create_collection(DEFAULT_CF, "c", &Default::default())
             .unwrap();
         tx.create_index(DEFAULT_CF, "c", "name").unwrap();
-        tx.create_index_with_options(DEFAULT_CF, "c", "email", &IndexOptions { unique: true })
-            .unwrap();
+        tx.create_index_with_options(
+            DEFAULT_CF,
+            "c",
+            "email",
+            &IndexOptions {
+                unique: true,
+                sparse: false,
+            },
+        )
+        .unwrap();
         let handle = tx.collection(DEFAULT_CF, "c").unwrap();
         for i in 0..n {
             let doc = bson::rawdoc! {
@@ -722,8 +740,16 @@ mod tests {
             tx.create_collection(DEFAULT_CF, "c", &Default::default())
                 .unwrap();
             tx.create_index(DEFAULT_CF, "c", "bucket").unwrap();
-            tx.create_index_with_options(DEFAULT_CF, "c", "email", &IndexOptions { unique: true })
-                .unwrap();
+            tx.create_index_with_options(
+                DEFAULT_CF,
+                "c",
+                "email",
+                &IndexOptions {
+                    unique: true,
+                    sparse: false,
+                },
+            )
+            .unwrap();
             tx.commit().unwrap();
         }
 

@@ -1156,8 +1156,10 @@ fn check_duplicates<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<T
                     &db,
                     t,
                     vec![
-                        doc! { "_id": 3, "email": "m" },
-                        doc! { "_id": 4, "email": "m" },
+                        // Distinct `a`, so only the email clashes (a missing
+                        // compound component counts as null).
+                        doc! { "_id": 3, "email": "m", "a": "p3" },
+                        doc! { "_id": 4, "email": "m", "a": "p4" },
                     ],
                 )
             }),
@@ -1211,13 +1213,43 @@ fn check_duplicates<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<T
             }),
             "email",
         ),
+        // A missing field and null share one slot (issue #20). Distinct `a`
+        // keeps the compound index out of it.
+        (
+            "missing email twice",
+            Box::new(|t| {
+                insert(
+                    &db,
+                    t,
+                    vec![doc! { "_id": 3, "a": "p3" }, doc! { "_id": 4, "a": "p4" }],
+                )
+            }),
+            "email",
+        ),
+        (
+            "null and missing email",
+            Box::new(|t| {
+                insert(
+                    &db,
+                    t,
+                    vec![
+                        doc! { "_id": 3, "a": "p3", "email": Bson::Null },
+                        doc! { "_id": 4, "a": "p4" },
+                    ],
+                )
+            }),
+            "email",
+        ),
         (
             "unique index over existing dups",
             Box::new(|t| {
                 insert(
                     &db,
                     t,
-                    vec![doc! { "_id": 8, "u": "d" }, doc! { "_id": 9, "u": "d" }],
+                    vec![
+                        doc! { "_id": 8, "u": "d", "email": "e8", "a": "p8" },
+                        doc! { "_id": 9, "u": "d", "email": "e9", "a": "p9" },
+                    ],
                 )?;
                 db.collection("t")
                     .indexes()
@@ -1264,14 +1296,6 @@ fn check_duplicates<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<T
             "compound swapped",
             vec![doc! { "_id": 3, "a": "bc", "b": "a" }],
         ),
-        ("missing twice", vec![doc! { "_id": 3 }, doc! { "_id": 4 }]),
-        (
-            "null twice",
-            vec![
-                doc! { "_id": 3, "email": Bson::Null },
-                doc! { "_id": 4, "email": Bson::Null },
-            ],
-        ),
     ];
     for (what, docs) in accepted {
         let txn = db.begin(false).unwrap();
@@ -1291,14 +1315,9 @@ fn duplicate_keys_are_typed_errors_redb() {
     check_duplicates(redb);
 }
 
-/// Equality treats `1`, `1_i64` and `1.0` as one value, and `-0.0` as `0`, but
-/// a unique index lets them coexist: its key keeps each value's type tag (and
-/// the sign of zero), unlike the f64-collapsed secondary index key.
-///
-/// Ignored: fixing it changes the unique key encoding, which is on disk. See
-/// the PR that added this test.
+/// Equality treats `1`, `1_i64` and `1.0` as one value, and `-0.0` as `0`, so
+/// a unique index does too (issue #20).
 #[test]
-#[ignore = "known bug: unique index allows numerically equal values"]
 fn unique_index_rejects_numerically_equal_values() {
     let db = seeded(MemoryStore::new());
     for (a, b) in [

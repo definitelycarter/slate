@@ -68,12 +68,14 @@
 //!
 //! ## Format versions
 //!
-//! Version 3 (current) carries the full definition above, including each
-//! collection's stream file name. Version 2 carried the same definition but
-//! named every stream `<cf>.<collection>.bson`; version 1 also recorded only
-//! index identities plus the unique subset, and no vector indexes or bindings.
-//! Both still import: each stream name is derived with the old rule, and each
-//! v1 identity is split back into its component fields. Import refuses an old
+//! Version 4 (current) carries the full definition above, including each
+//! collection's stream file name and whether each unique index is sparse.
+//! Version 3 was the same without the sparse flag, and imports with every index
+//! non-sparse (no index could be sparse then). Version 2 also named every
+//! stream `<cf>.<collection>.bson`; version 1 also recorded only index
+//! identities plus the unique subset, and no vector indexes or bindings. Both
+//! still import: each stream name is derived with the old rule, and each v1
+//! identity is split back into its component fields. Import refuses an old
 //! manifest whose derived names collide or would leave the dump directory,
 //! because that dump cannot have stored each collection's documents
 //! separately.
@@ -205,11 +207,16 @@ pub struct CollectionDef {
 }
 
 /// A secondary index definition: its component fields (one for a single-field
-/// index, several for a compound one, in key order) and whether it is unique.
+/// index, several for a compound one, in key order), whether it is unique, and
+/// whether a unique index is sparse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexDef {
     pub fields: Vec<String>,
     pub unique: bool,
+    /// See [`IndexOptions::sparse`]. Absent from manifests before version 4,
+    /// which read it as `false`.
+    #[serde(default)]
+    pub sparse: bool,
 }
 
 /// A native binding: the binding's `name` and the native function it targets.
@@ -239,7 +246,7 @@ pub struct Manifest {
 }
 
 /// Current manifest format version.
-const MANIFEST_VERSION: u32 = 3;
+const MANIFEST_VERSION: u32 = 4;
 
 /// The version-2 manifest: the full collection definition, but no stream file
 /// name (it was derived as `<cf>.<collection>.bson`). Read-only — kept so older
@@ -307,6 +314,7 @@ impl From<CollectionDefV1> for CollectionDef {
             .map(|identity| IndexDef {
                 fields: slate_engine::split_index_fields(identity),
                 unique: unique.contains(identity.as_str()),
+                sparse: false,
             })
             .collect();
         let file = legacy_stream_file_name(&v1.cf, &v1.name);
@@ -354,7 +362,14 @@ impl Manifest {
             |e: bson::error::Error| DbError::InvalidDocument(format!("malformed manifest: {e}"));
         let probe: VersionProbe = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
         match probe.version {
-            MANIFEST_VERSION => bson::deserialize_from_slice(&bytes).map_err(malformed),
+            // Version 3 lacks only `IndexDef::sparse`, which defaults to false.
+            3 | MANIFEST_VERSION => {
+                let manifest: Manifest = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
+                Ok(Manifest {
+                    version: MANIFEST_VERSION,
+                    collections: manifest.collections,
+                })
+            }
             2 => {
                 let v2: ManifestV2 = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
                 Ok(Manifest {
@@ -713,12 +728,14 @@ fn collection_def<S: Store>(
 ) -> Result<CollectionDef, DbError> {
     let handle = txn.engine_txn().collection(cf, name)?;
     let unique: HashSet<&str> = handle.unique_indexes().iter().map(String::as_str).collect();
+    let sparse: HashSet<&str> = handle.sparse_indexes().iter().map(String::as_str).collect();
     let indexes = handle
         .indexes()
         .iter()
         .map(|identity| IndexDef {
             fields: slate_engine::split_index_fields(identity),
             unique: unique.contains(identity.as_str()),
+            sparse: sparse.contains(identity.as_str()),
         })
         .collect();
     let collection = db.cf(cf).collection(name);
@@ -763,10 +780,9 @@ fn create_collection_from_def<S: Store>(
         {
             continue;
         }
-        let options = if index.unique {
-            IndexOptions::unique()
-        } else {
-            IndexOptions::default()
+        let options = IndexOptions {
+            unique: index.unique,
+            sparse: index.sparse,
         };
         indexes
             .create(index.fields.as_slice(), options)
@@ -1596,7 +1612,7 @@ mod tests {
         src.export(dir.path(), ExportOptions::default()).unwrap();
         let bytes = std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap();
         let manifest: Manifest = bson::deserialize_from_slice(&bytes).unwrap();
-        assert_eq!(manifest.version, 3);
+        assert_eq!(manifest.version, MANIFEST_VERSION);
         let files: Vec<&str> = manifest
             .collections
             .iter()
@@ -1794,6 +1810,36 @@ mod tests {
         );
         write_stream(&dir.path().join("a.b.c.bson"), &[doc! { "_id": 1 }]);
         assert_refused_without_writes(&mem_db(), dir.path());
+    }
+
+    /// A version 3 manifest has no `sparse` flag; its unique indexes import as
+    /// non-sparse, so two documents missing the field clash.
+    #[test]
+    fn imports_a_version_3_unique_index_as_non_sparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut def = v2_def(DEFAULT_CF, "t");
+        def.insert("file", "0001.bson");
+        def.insert(
+            "indexes",
+            vec![doc! { "fields": ["email"], "unique": true }],
+        );
+        write_manifest_doc(dir.path(), &doc! { "version": 3, "collections": [def] });
+        write_stream(&dir.path().join("0001.bson"), &[doc! { "_id": 1 }]);
+        let db = mem_db();
+        db.import(dir.path(), ImportOptions::default()).unwrap();
+
+        let txn = db.begin(false).unwrap();
+        let schema = db.collection("t").schema(&txn).unwrap();
+        assert_eq!(schema.unique_indexes, vec!["email".to_string()]);
+        assert!(schema.sparse_indexes.is_empty());
+        let err = db
+            .collection("t")
+            .insert_one(doc! { "_id": 2 })
+            .execute(&txn);
+        assert!(
+            matches!(err, Err(DbError::UniqueViolation { .. })),
+            "{err:?}"
+        );
     }
 
     #[test]

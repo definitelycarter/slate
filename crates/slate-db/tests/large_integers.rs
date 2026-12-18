@@ -114,12 +114,33 @@ fn stored_values_are_exact_but_covered_projections_round() {
     assert_eq!(stored, [BIG]);
 }
 
-/// A unique index compares exactly today, so both values are accepted even though
-/// a filter can't tell them apart.
+/// A unique index compares as a filter does (`f64`), so it rejects the second
+/// neighbour as a duplicate: the accepted cost of the f64 model past 2^53.
 #[test]
-fn unique_index_accepts_both_neighbours() {
-    let (db, _dir) = seeded(Some(IndexOptions::unique()));
-    assert_eq!(ids(&db, doc! { "n": BIG }).len(), 2);
+fn unique_index_rejects_the_second_neighbour() {
+    let (db, _dir) = temp_db();
+    create_collection(&db, COLLECTION);
+    let txn = db.begin(false).unwrap();
+    let c = db.collection(COLLECTION);
+    c.indexes()
+        .create("n", IndexOptions::unique())
+        .execute(&txn)
+        .unwrap();
+    c.insert_one(doc! { "_id": "neighbour", "n": NEIGHBOUR })
+        .execute(&txn)
+        .unwrap();
+    let err = c.insert_one(doc! { "_id": "big", "n": BIG }).execute(&txn);
+    assert!(
+        matches!(err, Err(slate_db::DbError::UniqueViolation { .. })),
+        "{err:?}"
+    );
+    // As strings the two values are distinct.
+    c.insert_one(doc! { "_id": "s", "n": NEIGHBOUR.to_string() })
+        .execute(&txn)
+        .unwrap();
+    c.insert_one(doc! { "_id": "t", "n": BIG.to_string() })
+        .execute(&txn)
+        .unwrap();
 }
 
 /// `_id` equality is a key lookup on the exact stored bytes. Every other `_id`

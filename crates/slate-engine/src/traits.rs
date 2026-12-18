@@ -43,6 +43,8 @@ struct CollectionHandleInner<Cf> {
     cf: Cf,
     indexes: Vec<String>,
     unique_indexes: Vec<String>,
+    /// The subset of `unique_indexes` created `sparse`.
+    sparse_indexes: Vec<String>,
     /// Flat vector indexes, keyed per field — parallel to `indexes` so the hot
     /// secondary path is untouched. Usually empty.
     vector_indexes: Vec<VectorIndexSpec>,
@@ -73,6 +75,7 @@ impl<Cf: fmt::Debug> fmt::Debug for CollectionHandle<Cf> {
             .field("cf", &self.inner.cf)
             .field("indexes", &self.inner.indexes)
             .field("unique_indexes", &self.inner.unique_indexes)
+            .field("sparse_indexes", &self.inner.sparse_indexes)
             .field("vector_indexes", &self.inner.vector_indexes)
             .field("pk_path", &self.inner.pk_path)
             .field("ttl_path", &self.inner.ttl_path)
@@ -88,6 +91,7 @@ impl<Cf: Clone> CollectionHandle<Cf> {
         cf: Cf,
         indexes: Vec<String>,
         unique_indexes: Vec<String>,
+        sparse_indexes: Vec<String>,
         vector_indexes: Vec<VectorIndexSpec>,
         pk_path: String,
         ttl_path: String,
@@ -99,6 +103,7 @@ impl<Cf: Clone> CollectionHandle<Cf> {
                 cf,
                 indexes,
                 unique_indexes,
+                sparse_indexes,
                 vector_indexes,
                 pk_path,
                 ttl_path,
@@ -125,6 +130,13 @@ impl<Cf: Clone> CollectionHandle<Cf> {
     /// The subset of indexed paths that carry a unique constraint.
     pub fn unique_indexes(&self) -> &[String] {
         &self.inner.unique_indexes
+    }
+
+    /// The subset of [`unique_indexes`](Self::unique_indexes) created
+    /// [`sparse`](IndexOptions::sparse): they skip a document missing the field
+    /// (every field, for a compound index) instead of giving it the null slot.
+    pub fn sparse_indexes(&self) -> &[String] {
+        &self.inner.sparse_indexes
     }
 
     /// The flat vector indexes defined on this collection (usually empty).
@@ -572,19 +584,33 @@ impl IndexEntry {
     }
 }
 
-/// A loaded index definition: the field path and whether it is unique.
+/// A loaded index definition: the field path, whether it is unique, and
+/// whether its unique constraint is sparse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexSpec {
     pub path: String,
     pub unique: bool,
+    /// Only ever set on a unique index; see [`IndexOptions::sparse`].
+    pub sparse: bool,
 }
 
 /// Options for creating a new index. Extensible — future index knobs
-/// (sparse, collation, compound order) land here.
+/// (collation, compound order) land here.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOptions {
     /// Enforce that no two live documents share the same value for this field.
+    ///
+    /// Numbers compare as query equality does: `1`, `1_i64` and `1.0` are one
+    /// value, and so are `-0.0` and `0`. A missing field and `null` share one
+    /// null slot, so at most one document may lack the field (unless
+    /// [`sparse`](Self::sparse)). An array, a sub-document or `NaN` claims no
+    /// slot and is not constrained.
     pub unique: bool,
+    /// MongoDB's `sparse` for a unique index: a document **missing** the field
+    /// (for a compound index, missing **every** field) claims no slot, so any
+    /// number of them may coexist. An explicit `null` still claims the null slot.
+    /// Requires [`unique`](Self::unique).
+    pub sparse: bool,
 }
 
 /// Options for creating a new collection. All fields are optional
