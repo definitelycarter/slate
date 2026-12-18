@@ -1190,3 +1190,42 @@ fn implicit_equality_matches_documents_and_arrays_inside_arrays() {
         ]
     );
 }
+
+/// `%` and unary minus at `i64::MIN`, from a literal and from a stored value,
+/// through the full SQL stack (#86). `i64::MIN % -1` used to panic; it is 0.
+/// `-i64::MIN` overflows and is undefined, so `SELECT VALUE` drops the row.
+#[test]
+fn integer_mod_and_negation_at_i64_min_do_not_panic() {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("nums").execute(&txn).unwrap();
+    db.collection("nums")
+        .insert_one(doc! { "_id": "min", "n": i64::MIN })
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+
+    let values = |sql: &str| -> Vec<bson::Bson> {
+        let txn = db.begin(true).unwrap();
+        db.collection("nums")
+            .query(sql)
+            .iter::<bson::Bson>(&txn)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    let zero = vec![bson::Bson::Int64(0)];
+    assert_eq!(
+        values("SELECT VALUE (-9223372036854775807 - 1) % -1 FROM c"),
+        zero
+    );
+    assert_eq!(values("SELECT VALUE c.n % -1 FROM c"), zero);
+    assert_eq!(values("SELECT VALUE c.n % 1 FROM c"), zero);
+    assert!(values("SELECT VALUE c.n % 0 FROM c").is_empty());
+    assert!(values("SELECT VALUE -c.n FROM c").is_empty());
+    // In a filter too.
+    assert_eq!(
+        values("SELECT VALUE c._id FROM c WHERE c.n % -1 = 0"),
+        vec![bson::Bson::from("min")]
+    );
+}

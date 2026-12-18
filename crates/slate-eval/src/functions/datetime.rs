@@ -226,15 +226,17 @@ pub(super) fn add(name: &str, args: Vec<Value>) -> Result<Value> {
         let Some(ndt) = ticks_to_ndt(ticks) else {
             return Ok(Value::Undefined);
         };
-        let shifted = if months >= 0 {
-            u32::try_from(months)
-                .ok()
-                .and_then(|m| ndt.checked_add_months(chrono::Months::new(m)))
-        } else {
-            u32::try_from(-months)
-                .ok()
-                .and_then(|m| ndt.checked_sub_months(chrono::Months::new(m)))
-        };
+        // `unsigned_abs`, not `-months`: negating i64::MIN overflows.
+        let shifted = u32::try_from(months.unsigned_abs())
+            .ok()
+            .map(chrono::Months::new)
+            .and_then(|m| {
+                if months >= 0 {
+                    ndt.checked_add_months(m)
+                } else {
+                    ndt.checked_sub_months(m)
+                }
+            });
         return Ok(match shifted {
             Some(ndt) => dt(ndt_to_ticks(&ndt)),
             None => Value::Undefined,
@@ -364,6 +366,31 @@ mod tests {
         assert_eq!(
             call("DATETIMEPART", vec![def("ns"), def(dt)]).unwrap(),
             def(130161700_i64)
+        );
+    }
+
+    #[test]
+    fn add_months_at_the_i64_extremes_is_undefined() {
+        for n in [i64::MIN, i64::MAX, i64::from(u32::MAX) + 1] {
+            assert!(
+                call(
+                    "DATETIMEADD",
+                    vec![def("mm"), def(n), def("2020-07-03T00:00:00.0000000")]
+                )
+                .unwrap()
+                .is_undefined(),
+                "{n}"
+            );
+        }
+        assert_eq!(
+            s(defined(
+                call(
+                    "DATETIMEADD",
+                    vec![def("mm"), def(-1), def("2020-07-03T00:00:00.0000000")]
+                )
+                .unwrap()
+            )),
+            "2020-06-03T00:00:00.0000000Z"
         );
     }
 

@@ -481,7 +481,11 @@ fn eval_unary<'a>(op: UnaryOp, v: RawValue<'a>) -> RawValue<'a> {
             None => RawValue::Undefined,
         },
         UnaryOp::Neg => match value_num(&v) {
-            Some(Num::Int(i)) => RawValue::Owned(Bson::Int64(-i)),
+            // `-i64::MIN` overflows; undefined, like the checked `+`/`-`/`*`.
+            Some(Num::Int(i)) => match i.checked_neg() {
+                Some(n) => RawValue::Owned(Bson::Int64(n)),
+                None => RawValue::Undefined,
+            },
             Some(Num::Float(f)) => RawValue::Owned(Bson::Double(-f)),
             None => RawValue::Undefined,
         },
@@ -1322,6 +1326,26 @@ mod tests {
             "c.arrs = [9] OR ARRAY_CONTAINS(c.arrs, [9])",
             r#"c.m = { "k": 9 } OR ARRAY_CONTAINS(c.m, { "k": 9 })"#,
             r#"ARRAY_CONTAINS(c.objs, { "x": 2 })"#,
+        ] {
+            assert_agree(src, &doc);
+        }
+    }
+
+    /// Integer `%` and unary minus at `i64::MIN` (#86): the raw interpreter and
+    /// the compiled form agree with the owned evaluator, and none of them
+    /// panic (`i64::MIN % -1` is 0, `-i64::MIN` is undefined).
+    #[test]
+    fn integer_overflow_edges_match_owned() {
+        let doc = bson!({ "min": i64::MIN, "max": i64::MAX });
+        for src in [
+            "c.min % -1",
+            "(-9223372036854775807 - 1) % -1",
+            "c.min % 1",
+            "7 % -1",
+            "7 % 0",
+            "-c.min",
+            "-(-9223372036854775807 - 1)",
+            "-c.max",
         ] {
             assert_agree(src, &doc);
         }
