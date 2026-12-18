@@ -563,6 +563,69 @@ fn watch_without_udf_still_fires_on_a_udf_database() {
     }
 }
 
+// ── Unknown functions in a watch filter ──────────────────────
+//
+// A watch never plans its filter, and the evaluator reports an unknown function
+// only per row, which a watch treats as a non-match. Registration rejects it
+// instead, the same rule a query applies at plan time (#21).
+
+fn assert_unknown_function_rejected<T>(result: Result<T, DbError>, name: &str) {
+    match result {
+        Err(DbError::InvalidQuery(msg)) => assert_eq!(msg, format!("unknown function: {name}")),
+        Err(other) => panic!("expected an InvalidQuery error, got {other:?}"),
+        Ok(_) => panic!("expected registration to fail for {name}"),
+    }
+}
+
+#[test]
+fn watch_with_unknown_function_is_rejected_at_registration() {
+    let (db, _dir) = temp_db();
+    create_collection(&db, SENSORS);
+    let noop = |_: &[ChangeEvent]| {};
+    assert_unknown_function_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE NOSUCHFN(c.n)")
+            .watch(noop),
+        "NOSUCHFN",
+    );
+    // Nested in a builtin's arguments, lower-case, and inside a subquery.
+    assert_unknown_function_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE ABS(nosuchfn(c.n)) = 5")
+            .watch(noop),
+        "NOSUCHFN",
+    );
+    assert_unknown_function_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags WHERE BAD(t))")
+            .watch(noop),
+        "BAD",
+    );
+    assert_unknown_function_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE NOSUCHFN(c.n)")
+            .stream(),
+        "NOSUCHFN",
+    );
+}
+
+#[test]
+fn watch_with_known_functions_still_fires() {
+    let (db, _dir) = temp_db();
+    create_collection(&db, SENSORS);
+    let (batches, cb) = collector();
+    let _handle = db
+        .collection(SENSORS)
+        .query("SELECT * FROM c WHERE upper(c.s) = 'HOT' AND IS_NUMBER(c.temp)")
+        .watch(cb)
+        .unwrap();
+    insert(&db, doc! { "_id": "a", "s": "hot", "temp": 90 });
+    match only_event(&batches) {
+        ChangeEvent::Insert { doc } => assert_eq!(doc.get_str("s").unwrap(), "hot"),
+        other => panic!("expected Insert, got {other:?}"),
+    }
+}
+
 // ── BSON-filter watch (`db.watch`) ───────────────────────────
 //
 // Same detection core as `watch_query`, just a `find`-style filter document

@@ -16,7 +16,7 @@ A "document" is just the case where the value flowing through execution happens 
 
 ### Shared AST (`slate-ast`)
 
-A leaf crate (its only dependency is `bson`): the single intermediate representation every surface targets (`Query`, `Expression`, `Literal`, `BinOp`, …). `slate-sql` parses SQL text into it, `slate-query` translates a Mongo find into it, `slate-planner` lowers it, and `slate-eval` evaluates it — none of them depend on a sibling surface.
+A leaf crate (its only dependency is `bson`): the single intermediate representation every surface targets (`Query`, `Expression`, `Literal`, `BinOp`, …). `slate-sql` parses SQL text into it, `slate-query` translates a Mongo find into it, `slate-planner` lowers it, and `slate-eval` evaluates it. The two front-ends (`slate-sql`, `slate-query`) don't depend on each other. `slate-eval` sits below two of the others: `slate-sql` uses it for its in-memory `exec` engine, and `slate-planner` for the builtin function names it validates against.
 
 ### Front-ends (`slate-query`, `slate-sql`)
 
@@ -52,7 +52,7 @@ The meaning of the AST: an `owned` evaluator (`eval`, walks `bson::Bson`) and a 
 
 ### Planning + execution (`slate-planner`, `slate-executor`)
 
-**`slate-planner`** makes the *decisions*: it lowers `slate_ast::Query` to a `Plan`/`Node` IR, choosing a scan source via sargability (`c.<indexed-field> <cmp> <literal>` conjuncts push into an `IndexScan`; pk equality becomes a direct `KeyLookup`; everything else stays a residual `Filter`). It is fed the collection's index metadata (`CollectionMeta`) so it can choose an index.
+**`slate-planner`** makes the *decisions*: it lowers `slate_ast::Query` to a `Plan`/`Node` IR, choosing a scan source via sargability (`c.<indexed-field> <cmp> <literal>` conjuncts push into an `IndexScan`; pk equality becomes a direct `KeyLookup`; everything else stays a residual `Filter`). It is fed the collection's index metadata (`CollectionMeta`) so it can choose an index. Before lowering a read it validates it: unqualified identifiers, the `GROUP BY` rule, unbound `udf.NAME` calls, and unknown function names. The builtin names come from `slate_eval::functions::is_builtin`, generated from the same arms as the evaluator's dispatch, so a name the planner accepts is one the evaluator handles.
 
 **`slate-executor`** runs the plan: pull-based streaming, one small per-node function per `Node`. The stream item is `Result<Option<RawBson>, ExecError>` — the `Option` is the *undefined* channel (a `None` row is dropped at the output boundary), and carrying raw `RawBson` keeps `find` deserialization-free (the pipeline never re-materializes a typed `bson::Document`).
 

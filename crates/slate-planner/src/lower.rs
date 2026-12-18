@@ -777,6 +777,10 @@ fn rewrite_projection(
     }
 }
 
+/// The planner-only builtin [`desugar_pk`] rewrites. It never reaches the
+/// evaluator's dispatch, so name validation accepts it separately.
+pub(crate) const DOCUMENTID: &str = "DOCUMENTID";
+
 /// Desugar `DOCUMENTID(<expr>)` into `<expr>.<pk_path>`, recursively, so it reads
 /// the configured primary-key field of the bound document (Cosmos's `DOCUMENTID`,
 /// which returns the document's id). The pk path is a catalog fact known only at
@@ -787,7 +791,7 @@ fn rewrite_projection(
 fn desugar_pk(expr: Expression, pk_path: &str) -> Expression {
     match expr {
         Expression::Function { name, mut args }
-            if name.eq_ignore_ascii_case("DOCUMENTID") && args.len() == 1 =>
+            if name.eq_ignore_ascii_case(DOCUMENTID) && args.len() == 1 =>
         {
             // `arg` itself may contain a nested DOCUMENTID — desugar it first.
             let arg = desugar_pk(args.remove(0), pk_path);

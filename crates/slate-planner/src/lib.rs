@@ -46,4 +46,6 @@ pub use planner::{PlanContext, plan};
 pub use sargable::{CollectionMeta, VectorIndexMeta, mongo_eq_fields};
 pub use slate_ast::Statement;
 pub use stats::PlanStats;
-pub use validate::{PlanError, find_udf, validate_bindings, validate_grouping};
+pub use validate::{
+    PlanError, find_udf, find_unknown_function, validate_bindings, validate_grouping,
+};

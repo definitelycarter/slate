@@ -237,7 +237,9 @@ target isn't registered — to check at startup rather than at query time.
 > and `.stream()` therefore reject a filter that calls `udf.*` anywhere (including
 > inside a function argument or a subquery) with `DbError::InvalidQuery`
 > ("udf.NAME is not supported in a watch filter"), rather than registering a
-> watch that would silently never fire.
+> watch that would silently never fire. For the same reason they reject an
+> unknown function name ("unknown function: NAME"), the check a query gets at
+> plan time ([#21](https://github.com/definitelycarter/slate/issues/21)).
 
 ## Index Configuration
 

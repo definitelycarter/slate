@@ -145,12 +145,8 @@ fn check_malformed_sql<S: Store + Send + Sync + 'static>(make: fn() -> (S, Optio
     for sql in MALFORMED_SQL {
         let r = sql_count(&db, &txn, "t", sql);
         assert!(is_invalid_query(&r), "{sql:?}: {r:?}");
-        // An unknown function is caught only when a row is evaluated (see
-        // `unknown_function_errors_on_an_empty_collection`), so not by explain.
-        if !sql.contains("NOSUCHFN") {
-            let r = db.collection("t").query(sql).explain(&txn);
-            assert!(is_invalid_query(&r), "explain {sql:?}: {r:?}");
-        }
+        let r = db.collection("t").query(sql).explain(&txn);
+        assert!(is_invalid_query(&r), "explain {sql:?}: {r:?}");
     }
 }
 
@@ -164,20 +160,41 @@ fn malformed_sql_is_invalid_query_redb() {
     check_malformed_sql(redb);
 }
 
-/// An unknown function is reported by the evaluator, so only once a row is
-/// evaluated: on an empty collection (or one whose filter matches nothing) the
-/// query succeeds with no rows.
-///
-/// Ignored: rejecting it at plan time needs the planner to know every builtin
-/// and registered UDF name. See the PR that added this test.
+/// An unknown function is rejected when the query is planned, so it errors even
+/// when no row reaches the call: on an empty collection, or behind a filter that
+/// matches nothing (#21).
 #[test]
-#[ignore = "known bug: unknown SQL function passes on an empty collection"]
 fn unknown_function_errors_on_an_empty_collection() {
     let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
     let txn = db.begin(false).unwrap();
     db.collections().create("empty").execute(&txn).unwrap();
     let r = sql_count(&db, &txn, "empty", "SELECT NOSUCHFN(c.a) FROM c");
     assert!(is_invalid_query(&r), "{r:?}");
+    let r = sql_count(&db, &txn, "empty", "SELECT * FROM c ORDER BY nosuchfn(c.a)");
+    assert!(is_invalid_query(&r), "{r:?}");
+}
+
+/// The same holds on a non-empty collection whose filter matches no row, so the
+/// call in the projection is never evaluated.
+#[test]
+fn unknown_function_errors_when_no_row_reaches_the_call() {
+    let db = seeded(MemoryStore::new());
+    let txn = db.begin(true).unwrap();
+    let r = sql_count(
+        &db,
+        &txn,
+        "t",
+        "SELECT VALUE NOSUCHFN(c.a) FROM c WHERE c.n > 100",
+    );
+    assert!(is_invalid_query(&r), "{r:?}");
+    // A known function in the same shape still succeeds with no rows.
+    let r = sql_count(
+        &db,
+        &txn,
+        "t",
+        "SELECT VALUE UPPER(c.a) FROM c WHERE c.n > 100",
+    );
+    assert!(matches!(r, Ok(0)), "{r:?}");
 }
 
 // ── Unknown, unsupported and malformed Mongo filters ────────────
