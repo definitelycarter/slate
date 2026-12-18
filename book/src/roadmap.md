@@ -372,10 +372,8 @@ Targeted hardening tests, on the memory and redb stores:
 - **NaN ordering** — *covered* (`slate-db/tests/nan_ordering.rs`). `ORDER BY`,
   `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
   below every other number in any insertion order, both from a full scan and
-  through an index on the filter field, including a compound `[g, v]` index
-  (that test still carries an `#[ignore]` from the compound-index bug
-  [#18](https://github.com/definitelycarter/slate/issues/18), which is fixed, and passes when run); `WHERE` with a `NaN` operand
-  is pinned as unchanged.
+  through an index on the filter field, single or compound `[g, v]`; `WHERE`
+  with a `NaN` operand is pinned as unchanged.
 - **`ClientPool`** — dropped: slate has no connection pool to test.
 
 Known bugs these found, each pinned by an `#[ignore]`d test until it is fixed:
