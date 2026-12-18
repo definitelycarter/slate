@@ -788,6 +788,79 @@ fn group_by_rejects_ungrouped_column() {
     );
 }
 
+// ── HAVING without GROUP BY or an aggregate (#76) ──────────────────
+
+/// A `people` collection with no documents.
+fn empty() -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("people").execute(&txn).unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+#[test]
+fn having_without_group_by_groups_the_whole_input() {
+    // Any HAVING groups the input into one group (standard SQL; Cosmos has no
+    // HAVING), so the projection runs at most once — over 3 documents or none.
+    for db in [seeded(), empty()] {
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING false"),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING true"),
+            vec![1]
+        );
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING 1 = 1"),
+            vec![1]
+        );
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING 1 = 0"),
+            Vec::<i64>::new()
+        );
+    }
+}
+
+#[test]
+fn having_without_group_by_plans_an_aggregate_and_filter() {
+    // The HAVING is applied, not dropped: the plan is Project ← Filter ←
+    // Aggregate, not the old Project ← Scan.
+    for db in [seeded(), empty()] {
+        for sql in [
+            "SELECT VALUE 1 FROM c HAVING false",
+            "SELECT VALUE 1 FROM c HAVING true",
+            "SELECT VALUE 1 FROM c HAVING 1 = 1",
+        ] {
+            let txn = db.begin(true).unwrap();
+            let plan = db.collection("people").query(sql).analyze(&txn).unwrap();
+            txn.rollback().unwrap();
+            let nodes: Vec<&str> = plan
+                .lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .collect();
+            assert!(
+                nodes.starts_with(&["Project", "Filter", "Aggregate"]),
+                "{sql}: {plan}"
+            );
+        }
+    }
+}
+
+#[test]
+fn having_without_group_by_rejects_an_ungrouped_column() {
+    // Grouping is on, so a bare row column in the projection is rejected.
+    let db = seeded();
+    let txn = db.begin(true).unwrap();
+    assert!(
+        db.collection("people")
+            .query("SELECT VALUE c._id FROM c HAVING 1 = 0")
+            .iter_raw(&txn)
+            .is_err()
+    );
+}
+
 // ── FROM-less queries (Cosmos: the FROM clause is optional) ──────────
 
 #[test]
