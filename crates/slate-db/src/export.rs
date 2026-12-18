@@ -11,10 +11,19 @@
 //!
 //! ```text
 //! dump/
-//!   manifest.bson            ← collection defs: key paths, every index with its
-//!                              options, and the validator / trigger / UDF bindings
-//!   <cf>.<collection>.bson   ← one document stream per collection
+//!   manifest.bson   ← collection defs: key paths, every index with its options,
+//!                     the validator / trigger / UDF bindings, and the name of
+//!                     each collection's stream file
+//!   0001.bson       ← one document stream per collection, named by the
+//!   0002.bson         manifest (`0001.bson`, `0002.bson`, … in manifest order)
 //! ```
+//!
+//! Stream file names are generated, never derived from the column-family or
+//! collection name. Those names are not restricted, so a derived name could
+//! collide (cf `a.b` + collection `c` and cf `a` + collection `b.c`) or leave
+//! the dump directory (a collection named `/../x`). Import checks every stream
+//! name the manifest gives it before touching the database: each must be a
+//! plain file name inside the dump directory, and no two may be the same.
 //!
 //! A document-stream file is the concatenation of each document's raw BSON bytes.
 //! BSON is self-framing — its first four little-endian bytes are the document's
@@ -49,15 +58,20 @@
 //!
 //! ## Format versions
 //!
-//! Version 2 (current) carries the full definition above. Version 1 dumps
-//! recorded only index identities plus the unique subset, and no vector indexes
-//! or bindings; they still import, with each identity split back into its
-//! component fields.
+//! Version 3 (current) carries the full definition above, including each
+//! collection's stream file name. Version 2 carried the same definition but
+//! named every stream `<cf>.<collection>.bson`; version 1 also recorded only
+//! index identities plus the unique subset, and no vector indexes or bindings.
+//! Both still import: each stream name is derived with the old rule, and each
+//! v1 identity is split back into its component fields. Import refuses an old
+//! manifest whose derived names collide or would leave the dump directory,
+//! because that dump cannot have stored each collection's documents
+//! separately.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use slate_engine::{Catalog, VectorIndexSpec};
@@ -71,6 +85,9 @@ use crate::v2::{
 
 /// File name of the manifest within a dump directory.
 const MANIFEST_FILE: &str = "manifest.bson";
+
+/// Extension of a document-stream file.
+const STREAM_EXTENSION: &str = "bson";
 
 /// Documents per `insert`/`upsert` batch on import. Bounds peak memory so a
 /// multi-GB dump reloads without ever being fully resident.
@@ -145,11 +162,16 @@ impl ImportReport {
 
 /// One collection's full definition in the manifest. Everything import needs to
 /// recreate the collection before reloading its documents: its key paths, every
-/// index with its options, and its validator / trigger / UDF bindings.
+/// index with its options, its validator / trigger / UDF bindings, and the file
+/// its documents are streamed to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionDef {
     pub cf: String,
     pub name: String,
+    /// The document-stream file, relative to the dump directory. Export
+    /// generates it (`0001.bson`, … in manifest order); import requires a plain
+    /// file name, unique within the manifest.
+    pub file: String,
     pub pk_path: String,
     pub ttl_path: String,
     /// Every secondary index, single-field or compound (including the TTL
@@ -201,7 +223,46 @@ pub struct Manifest {
 }
 
 /// Current manifest format version.
-const MANIFEST_VERSION: u32 = 2;
+const MANIFEST_VERSION: u32 = 3;
+
+/// The version-2 manifest: the full collection definition, but no stream file
+/// name (it was derived as `<cf>.<collection>.bson`). Read-only — kept so older
+/// dumps still import.
+#[derive(Debug, Deserialize)]
+struct ManifestV2 {
+    collections: Vec<CollectionDefV2>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CollectionDefV2 {
+    cf: String,
+    name: String,
+    pk_path: String,
+    ttl_path: String,
+    indexes: Vec<IndexDef>,
+    vector_indexes: Vec<VectorIndexSpec>,
+    validators: Vec<BindingDef>,
+    triggers: Vec<BindingDef>,
+    functions: Vec<BindingDef>,
+}
+
+impl From<CollectionDefV2> for CollectionDef {
+    fn from(v2: CollectionDefV2) -> Self {
+        let file = legacy_stream_file_name(&v2.cf, &v2.name);
+        CollectionDef {
+            cf: v2.cf,
+            name: v2.name,
+            file,
+            pk_path: v2.pk_path,
+            ttl_path: v2.ttl_path,
+            indexes: v2.indexes,
+            vector_indexes: v2.vector_indexes,
+            validators: v2.validators,
+            triggers: v2.triggers,
+            functions: v2.functions,
+        }
+    }
+}
 
 /// The version-1 manifest: index identities (compound ones joined with
 /// `\x01`) plus the unique subset, and nothing else. Read-only — kept so older
@@ -232,9 +293,11 @@ impl From<CollectionDefV1> for CollectionDef {
                 unique: unique.contains(identity.as_str()),
             })
             .collect();
+        let file = legacy_stream_file_name(&v1.cf, &v1.name);
         CollectionDef {
             cf: v1.cf,
             name: v1.name,
+            file,
             pk_path: v1.pk_path,
             ttl_path: v1.ttl_path,
             indexes,
@@ -254,8 +317,16 @@ struct VersionProbe {
 
 impl Manifest {
     /// Read and decode a manifest from `dir/manifest.bson`, upgrading an older
-    /// format version to the current in-memory shape.
+    /// format version to the current in-memory shape, and check that every
+    /// stream file it names is safe to open (see [`check_stream_files`]).
     fn read(dir: &Path) -> Result<Self, DbError> {
+        let manifest = Self::decode(dir)?;
+        check_stream_files(&manifest.collections)?;
+        Ok(manifest)
+    }
+
+    /// Decode `dir/manifest.bson` without checking its stream file names.
+    fn decode(dir: &Path) -> Result<Self, DbError> {
         let path = dir.join(MANIFEST_FILE);
         let mut bytes = Vec::new();
         File::open(&path)
@@ -268,6 +339,17 @@ impl Manifest {
         let probe: VersionProbe = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
         match probe.version {
             MANIFEST_VERSION => bson::deserialize_from_slice(&bytes).map_err(malformed),
+            2 => {
+                let v2: ManifestV2 = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
+                Ok(Manifest {
+                    version: MANIFEST_VERSION,
+                    collections: v2
+                        .collections
+                        .into_iter()
+                        .map(CollectionDef::from)
+                        .collect(),
+                })
+            }
             1 => {
                 let v1: ManifestV1 = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
                 Ok(Manifest {
@@ -280,7 +362,7 @@ impl Manifest {
                 })
             }
             other => Err(DbError::InvalidDocument(format!(
-                "unsupported dump format version {other} (expected 1 or {MANIFEST_VERSION})"
+                "unsupported dump format version {other} (expected 1 to {MANIFEST_VERSION})"
             ))),
         }
     }
@@ -298,17 +380,78 @@ impl Manifest {
     }
 }
 
-/// The document-stream file name for a collection: `<cf>.<collection>.bson`.
-fn stream_file_name(cf: &str, collection: &str) -> String {
-    format!("{cf}.{collection}.bson")
+/// The generated document-stream file name for the collection at `position`
+/// (0-based) in the manifest: `0001.bson`, `0002.bson`, …. Made of digits only,
+/// so it is always a plain file name and never collides with another position's.
+fn stream_file_name(position: usize) -> String {
+    format!("{:04}.{STREAM_EXTENSION}", position + 1)
+}
+
+/// The stream file name a version 1 or 2 dump used: `<cf>.<collection>.bson`.
+/// Only for reading those dumps; [`check_stream_files`] refuses the ones that
+/// collide or leave the dump directory.
+fn legacy_stream_file_name(cf: &str, collection: &str) -> String {
+    format!("{cf}.{collection}.{STREAM_EXTENSION}")
+}
+
+/// Check every stream file a manifest names before import opens any of them.
+///
+/// Each name must be a single plain path component — not empty, not `.` or
+/// `..`, and with no `/`, `\\` or NUL — so the file is inside the dump
+/// directory, and it must not be the manifest. No two collections may name the
+/// same file, compared without case because a case-insensitive file system
+/// (the macOS and Windows default) stores `A.bson` and `a.bson` as one file.
+/// Any of these means the dump cannot have stored each collection's documents
+/// separately, so import refuses it rather than load the wrong documents.
+fn check_stream_files(defs: &[CollectionDef]) -> Result<(), DbError> {
+    let mut seen: HashMap<String, &CollectionDef> = HashMap::with_capacity(defs.len());
+    for def in defs {
+        if !is_plain_file_name(&def.file) {
+            return Err(DbError::InvalidDocument(format!(
+                "dump stream file {:?} for collection {:?} in column family {:?} is not a \
+                 plain file name inside the dump directory",
+                def.file, def.name, def.cf
+            )));
+        }
+        if def.file.eq_ignore_ascii_case(MANIFEST_FILE) {
+            return Err(DbError::InvalidDocument(format!(
+                "dump stream file for collection {:?} in column family {:?} is the manifest",
+                def.name, def.cf
+            )));
+        }
+        if let Some(other) = seen.insert(def.file.to_lowercase(), def) {
+            return Err(DbError::InvalidDocument(format!(
+                "dump stream file {:?} is shared by collection {:?} in column family {:?} \
+                 and collection {:?} in column family {:?}; the dump cannot hold both \
+                 collections' documents",
+                def.file, other.name, other.cf, def.name, def.cf
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` is one plain file-name component: joined onto a directory, it
+/// names a file directly inside that directory on every platform.
+fn is_plain_file_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(c)), None) if c == name
+    )
 }
 
 impl<S: Store> Database<S> {
     /// Export the database (or a single collection) to a logical dump under
     /// `dir`, creating `dir` if needed.
     ///
-    /// Writes `manifest.bson` (collection definitions) plus one
-    /// `<cf>.<collection>.bson` document stream per collection. Documents are read
+    /// Writes `manifest.bson` (collection definitions) plus one document stream
+    /// per collection, named `0001.bson`, `0002.bson`, … in manifest order (the
+    /// manifest records each collection's file). Every file lands directly in
+    /// `dir`, whatever the column-family and collection names. Documents are read
     /// through a single read-only transaction so the dump is a coherent snapshot,
     /// and streamed document-by-document so the whole database is never resident.
     ///
@@ -338,9 +481,10 @@ impl<S: Store> Database<S> {
 
         let mut defs = Vec::with_capacity(targets.len());
         let mut report = Vec::with_capacity(targets.len());
-        for (cf, name) in &targets {
-            defs.push(collection_def(self, &txn, cf, name)?);
-            let count = write_collection_stream(dir, self, &txn, cf, name)?;
+        for (position, (cf, name)) in targets.iter().enumerate() {
+            let def = collection_def(self, &txn, cf, name, stream_file_name(position))?;
+            let count = write_collection_stream(dir, self, &txn, cf, name, &def.file)?;
+            defs.push(def);
             // Clone the two name strings into the report; `cf`/`name` are
             // borrowed from `targets` and still needed by later iterations.
             report.push((cf.clone(), name.clone(), count));
@@ -361,7 +505,9 @@ impl<S: Store> Database<S> {
 
     /// Import a logical dump from `dir` into this database.
     ///
-    /// Reads `manifest.bson`, recreates each collection with its full definition
+    /// Reads `manifest.bson` and checks the stream file it names for each
+    /// collection (see the module docs); a bad name fails the import before
+    /// anything is written. Then recreates each collection with its full definition
     /// (key paths, secondary / compound / unique indexes and vector indexes),
     /// then streams the dumped documents back in — the engine rebuilds
     /// correctly-encoded index entries for *this* backend as the documents land. The whole import runs in one
@@ -402,8 +548,7 @@ impl<S: Store> Database<S> {
                 create_collection_from_def(self, &txn, def)?;
             }
 
-            let count =
-                read_collection_stream(dir, self, &txn, &def.cf, &def.name, options.on_collision)?;
+            let count = read_collection_stream(dir, self, &txn, def, options.on_collision)?;
 
             // Bindings land after the documents: the dump is restored as data,
             // not re-validated or re-triggered. (They take effect from the next
@@ -423,12 +568,14 @@ impl<S: Store> Database<S> {
     }
 }
 
-/// Read one collection's full definition from the catalog within `txn`.
+/// Read one collection's full definition from the catalog within `txn`, with
+/// `file` as its stream file name.
 fn collection_def<S: Store>(
     db: &Database<S>,
     txn: &crate::database::Transaction<'_, S>,
     cf: &str,
     name: &str,
+    file: String,
 ) -> Result<CollectionDef, DbError> {
     let handle = txn.engine_txn().collection(cf, name)?;
     let unique: HashSet<&str> = handle.unique_indexes().iter().map(String::as_str).collect();
@@ -444,6 +591,7 @@ fn collection_def<S: Store>(
     Ok(CollectionDef {
         cf: handle.cf_name().to_string(),
         name: handle.name().to_string(),
+        file,
         pk_path: handle.pk_path().to_string(),
         ttl_path: handle.ttl_path().to_string(),
         indexes,
@@ -527,17 +675,18 @@ fn create_bindings_from_def<S: Store>(
     Ok(())
 }
 
-/// Stream every document of one collection into its `<cf>.<collection>.bson`
-/// file, returning the document count. Reads through the supplied read-only
-/// transaction (the export snapshot) so the file is coherent with the manifest.
+/// Stream every document of one collection into `dir/file`, returning the
+/// document count. Reads through the supplied read-only transaction (the export
+/// snapshot) so the file is coherent with the manifest.
 fn write_collection_stream<S: Store>(
     dir: &Path,
     db: &Database<S>,
     txn: &crate::database::Transaction<'_, S>,
     cf: &str,
     collection: &str,
+    file: &str,
 ) -> Result<u64, DbError> {
-    let path: PathBuf = dir.join(stream_file_name(cf, collection));
+    let path: PathBuf = dir.join(file);
     let file = File::create(&path)
         .map_err(|e| DbError::InvalidDocument(format!("cannot write {}: {e}", path.display())))?;
     let mut writer = BufWriter::new(file);
@@ -563,19 +712,20 @@ fn write_collection_stream<S: Store>(
     Ok(count)
 }
 
-/// Read a collection's `<cf>.<collection>.bson` document stream and load it into
-/// the target collection within `txn`, returning the number of documents loaded
-/// (for [`OnCollision::Skip`], the number actually inserted). Documents are read
-/// and inserted in bounded batches so a large dump never fully materializes.
+/// Read a collection's document stream (`def.file`, already checked by
+/// [`check_stream_files`]) and load it into the target collection within `txn`,
+/// returning the number of documents loaded (for [`OnCollision::Skip`], the
+/// number actually inserted). Documents are read and inserted in bounded
+/// batches so a large dump never fully materializes.
 fn read_collection_stream<S: Store>(
     dir: &Path,
     db: &Database<S>,
     txn: &crate::database::Transaction<'_, S>,
-    cf: &str,
-    collection: &str,
+    def: &CollectionDef,
     on_collision: OnCollision,
 ) -> Result<u64, DbError> {
-    let path = dir.join(stream_file_name(cf, collection));
+    let (cf, collection) = (def.cf.as_str(), def.name.as_str());
+    let path = dir.join(&def.file);
     let file = File::open(&path)
         .map_err(|e| DbError::InvalidDocument(format!("cannot open {}: {e}", path.display())))?;
     let mut reader = DocStreamReader::new(BufReader::new(file), path);
@@ -1097,7 +1247,8 @@ mod tests {
             stream.extend(bson::serialize_to_vec(&d).unwrap());
         }
         std::fs::write(
-            dir.path().join(stream_file_name(DEFAULT_CF, "people")),
+            dir.path()
+                .join(legacy_stream_file_name(DEFAULT_CF, "people")),
             stream,
         )
         .unwrap();
@@ -1161,5 +1312,253 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// Create `cf`/`name` and insert `docs`, in its own committed transaction.
+    fn create_with<S: Store>(db: &Database<S>, cf: &str, name: &str, docs: Vec<bson::Document>) {
+        let txn = db.begin(false).unwrap();
+        db.cf(cf).collections().create(name).execute(&txn).unwrap();
+        if !docs.is_empty() {
+            db.cf(cf)
+                .collection(name)
+                .insert_many(docs)
+                .execute(&txn)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    /// A version-2 collection definition with no indexes or bindings.
+    fn v2_def(cf: &str, name: &str) -> bson::Document {
+        doc! {
+            "cf": cf, "name": name, "pk_path": "_id", "ttl_path": "ttl",
+            "indexes": [], "vector_indexes": [],
+            "validators": [], "triggers": [], "functions": [],
+        }
+    }
+
+    fn write_manifest_doc(dir: &Path, manifest: &bson::Document) {
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            bson::serialize_to_vec(manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_stream(path: &Path, docs: &[bson::Document]) {
+        let mut stream = Vec::new();
+        for d in docs {
+            stream.extend(bson::serialize_to_vec(d).unwrap());
+        }
+        std::fs::write(path, stream).unwrap();
+    }
+
+    /// Assert an import was refused as an invalid dump and created nothing.
+    fn assert_refused_without_writes(dst: &Database<MemoryStore>, dir: &Path) {
+        let err = dst.import(dir, ImportOptions::default());
+        assert!(
+            matches!(&err, Err(DbError::InvalidDocument(m)) if m.contains("dump stream file")),
+            "{err:?}"
+        );
+        assert!(dst.list_collections().unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_whose_legacy_files_collide_round_trip_separately() {
+        // cf `a.b` + collection `c` and cf `a` + collection `b.c` both derived
+        // `a.b.c.bson` under the version-2 rule; each must keep its own docs.
+        let src = mem_db();
+        create_with(&src, "a.b", "c", vec![doc! { "_id": 1, "from": "a.b/c" }]);
+        create_with(&src, "a", "b.c", vec![doc! { "_id": 1, "from": "a/b.c" }]);
+        let dir = tempfile::tempdir().unwrap();
+        src.export(dir.path(), ExportOptions::default()).unwrap();
+
+        let dst = mem_db();
+        dst.import(dir.path(), ImportOptions::default()).unwrap();
+        for (cf, name, from) in [("a.b", "c", "a.b/c"), ("a", "b.c", "a/b.c")] {
+            let txn = dst.begin(true).unwrap();
+            let docs: Vec<bson::Document> = dst
+                .cf(cf)
+                .collection(name)
+                .find(doc! {})
+                .iter::<bson::Document>(&txn)
+                .unwrap()
+                .map(|d| d.unwrap())
+                .collect();
+            assert_eq!(docs, vec![doc! { "_id": 1, "from": from }], "{cf}/{name}");
+        }
+    }
+
+    #[test]
+    fn export_writes_only_inside_the_dump_dir() {
+        // Cf `.` + collection `/../escaped` derived `<dump>/./../escaped.bson`,
+        // a file beside the dump directory.
+        let src = mem_db();
+        create_with(&src, ".", "/../escaped", vec![doc! { "_id": 1, "v": "x" }]);
+        let outer = tempfile::tempdir().unwrap();
+        let dump = outer.path().join("dump");
+        src.export(&dump, ExportOptions::default()).unwrap();
+
+        let outside: Vec<_> = std::fs::read_dir(outer.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(outside, vec![std::ffi::OsString::from("dump")]);
+        let mut inside: Vec<_> = std::fs::read_dir(&dump)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        inside.sort();
+        assert_eq!(
+            inside,
+            vec!["0001.bson".to_string(), MANIFEST_FILE.to_string()]
+        );
+
+        // And the dump still round-trips.
+        let dst = mem_db();
+        let report = dst.import(&dump, ImportOptions::default()).unwrap();
+        assert_eq!(report.total_documents(), 1);
+    }
+
+    #[test]
+    fn export_names_streams_in_manifest_order() {
+        let src = populated();
+        let dir = tempfile::tempdir().unwrap();
+        src.export(dir.path(), ExportOptions::default()).unwrap();
+        let bytes = std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap();
+        let manifest: Manifest = bson::deserialize_from_slice(&bytes).unwrap();
+        assert_eq!(manifest.version, 3);
+        let files: Vec<&str> = manifest
+            .collections
+            .iter()
+            .map(|d| d.file.as_str())
+            .collect();
+        assert_eq!(files, vec!["0001.bson", "0002.bson"]);
+    }
+
+    #[test]
+    fn imports_a_version_2_dump_fixture() {
+        // Written by the version-2 exporter (before stream names were
+        // generated): `default_cf.users.bson` and `tenant.events.bson`.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/export_v2");
+        let bytes = std::fs::read(fixture.join(MANIFEST_FILE)).unwrap();
+        let probe: VersionProbe = bson::deserialize_from_slice(&bytes).unwrap();
+        assert_eq!(probe.version, 2);
+
+        let dst = mem_db();
+        let report = dst.import(&fixture, ImportOptions::default()).unwrap();
+        assert_eq!(report.total_documents(), 3);
+        assert_eq!(
+            dump_docs(&dst, DEFAULT_CF, "users", "_id"),
+            vec![
+                doc! { "_id": "1", "name": "ada", "city": "London", "email": "ada@x.io" },
+                doc! { "_id": "2", "name": "alan", "city": "York", "email": "alan@x.io" },
+            ]
+        );
+        assert_eq!(
+            dump_docs(&dst, "tenant", "events", "key"),
+            vec![doc! { "key": "e1", "kind": "click" }]
+        );
+
+        // The v2 definition came through: the unique `email` index is enforced.
+        let txn = dst.begin(false).unwrap();
+        let err = dst
+            .collection("users")
+            .insert_one(doc! { "_id": "3", "email": "ada@x.io" })
+            .execute(&txn);
+        assert!(
+            matches!(err, Err(DbError::UniqueViolation { .. })),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_version_2_manifest_whose_derived_names_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest_doc(
+            dir.path(),
+            &doc! { "version": 2, "collections": [v2_def("a.b", "c"), v2_def("a", "b.c")] },
+        );
+        write_stream(
+            &dir.path().join("a.b.c.bson"),
+            &[doc! { "_id": 1, "from": "a/b.c" }],
+        );
+        assert_refused_without_writes(&mem_db(), dir.path());
+    }
+
+    #[test]
+    fn refuses_a_version_2_manifest_whose_names_collide_only_in_case() {
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest_doc(
+            dir.path(),
+            &doc! { "version": 2, "collections": [v2_def("s", "Users"), v2_def("s", "users")] },
+        );
+        write_stream(&dir.path().join("s.users.bson"), &[doc! { "_id": 1 }]);
+        assert_refused_without_writes(&mem_db(), dir.path());
+    }
+
+    #[test]
+    fn refuses_a_version_2_manifest_whose_derived_name_escapes() {
+        let outer = tempfile::tempdir().unwrap();
+        let dump = outer.path().join("dump");
+        std::fs::create_dir(&dump).unwrap();
+        write_manifest_doc(
+            &dump,
+            &doc! { "version": 2, "collections": [v2_def(".", "/../escaped")] },
+        );
+        // The file the old rule points at exists, outside the dump directory.
+        write_stream(&outer.path().join("escaped.bson"), &[doc! { "_id": 1 }]);
+        assert_refused_without_writes(&mem_db(), &dump);
+    }
+
+    #[test]
+    fn refuses_a_version_1_manifest_whose_derived_names_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = |cf: &str, name: &str| {
+            doc! { "cf": cf, "name": name, "pk_path": "_id", "ttl_path": "ttl",
+            "indexes": ["ttl"], "unique_indexes": [] }
+        };
+        write_manifest_doc(
+            dir.path(),
+            &doc! { "version": 1, "collections": [v1("a.b", "c"), v1("a", "b.c")] },
+        );
+        write_stream(&dir.path().join("a.b.c.bson"), &[doc! { "_id": 1 }]);
+        assert_refused_without_writes(&mem_db(), dir.path());
+    }
+
+    #[test]
+    fn refuses_a_version_3_manifest_with_unsafe_or_shared_files() {
+        let def = |name: &str, file: &str| {
+            let mut d = v2_def(DEFAULT_CF, name);
+            d.insert("file", file);
+            d
+        };
+        let cases = [
+            vec![def("x", "../x.bson")],
+            vec![def("x", "sub/x.bson")],
+            vec![def("x", "..")],
+            vec![def("x", "")],
+            vec![def("x", MANIFEST_FILE)],
+            vec![def("x", "0001.bson"), def("y", "0001.bson")],
+        ];
+        for collections in cases {
+            let dir = tempfile::tempdir().unwrap();
+            write_manifest_doc(
+                dir.path(),
+                &doc! { "version": 3, "collections": collections },
+            );
+            write_stream(&dir.path().join("0001.bson"), &[doc! { "_id": 1 }]);
+            assert_refused_without_writes(&mem_db(), dir.path());
+        }
+    }
+
+    #[test]
+    fn plain_file_names() {
+        for ok in ["0001.bson", "a.b.c.bson", "..bson", "a..b"] {
+            assert!(is_plain_file_name(ok), "{ok}");
+        }
+        for bad in ["", ".", "..", "/abs", "a/b", "./a", "a\\b", "a\0b", "../a"] {
+            assert!(!is_plain_file_name(bad), "{bad:?}");
+        }
     }
 }
