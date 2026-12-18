@@ -13,6 +13,9 @@
 //! - **newer** on disk — refuse with [`EngineError::UnsupportedFormatVersion`],
 //!   naming both versions, never a silent mis-read.
 //!
+//! Every marker is checked for "newer" before any format migrates, so a
+//! refused open writes nothing.
+//!
 //! This generalises the original index-encoding precedent (see [`super::migrate`])
 //! — which versioned exactly one of the three formats — into one contract the
 //! catalog now follows too.
@@ -78,6 +81,9 @@ pub(crate) enum Format {
 }
 
 impl Format {
+    /// Every active format, in the order the open pass checks them.
+    pub(crate) const ALL: [Format; 2] = [Format::IndexEncoding, Format::Catalog];
+
     /// Human-readable name, used in [`EngineError::UnsupportedFormatVersion`].
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -124,12 +130,28 @@ impl<S: Store> KvEngine<S> {
     /// transactions. Refuses cleanly if any format on disk is newer than this
     /// binary; otherwise migrates each behind-format forward. Run on open, in
     /// place of the old index-encoding-only migration.
+    ///
+    /// Every format is checked before any is migrated, so a refused open
+    /// writes nothing: a store with an old index encoding and a too-new catalog
+    /// is not reindexed on its way to the refusal.
     pub fn check_and_migrate_formats(&self) -> Result<(), EngineError> {
+        self.refuse_any_too_new()?;
         // Index entries first: an un-migrated string index would silently
         // undercount, and the catalog stamp is cheap by comparison.
         self.migrate_index_encoding()?;
         self.migrate_catalog()?;
         Ok(())
+    }
+
+    /// Refuse, in one read-only transaction, if any active format on disk is
+    /// newer than this binary supports. Writes nothing.
+    fn refuse_any_too_new(&self) -> Result<(), EngineError> {
+        let txn = self.begin(true)?;
+        let checked = Format::ALL
+            .into_iter()
+            .try_for_each(|format| refuse_if_too_new(format, txn.format_version(format)?));
+        txn.rollback()?;
+        checked
     }
 
     /// Bring the catalog format up to [`CATALOG_VERSION`].
@@ -260,6 +282,45 @@ mod tests {
             }
             other => panic!("expected UnsupportedFormatVersion, got {other:?}"),
         }
+    }
+
+    /// A too-new catalog is refused before the index-encoding migration runs:
+    /// an old index marker beside it is left as it was, not reindexed and
+    /// stamped on the way to the refusal.
+    #[test]
+    fn newer_catalog_refuses_before_migrating_old_index_encoding() {
+        let engine = KvEngine::new(MemoryStore::new());
+        {
+            let tx = engine.begin(false).unwrap();
+            let sys = tx.sys_cf().unwrap();
+            tx.txn
+                .put(&sys, Format::IndexEncoding.sys_key(), &[1])
+                .unwrap();
+            tx.txn
+                .put(&sys, Format::Catalog.sys_key(), &[CATALOG_VERSION + 1])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let err = engine.check_and_migrate_formats().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::UnsupportedFormatVersion {
+                    format: "catalog",
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+
+        let tx = engine.begin(true).unwrap();
+        assert_eq!(tx.format_version(Format::IndexEncoding).unwrap(), 1);
+        assert_eq!(
+            tx.format_version(Format::Catalog).unwrap(),
+            CATALOG_VERSION + 1
+        );
+        tx.rollback().unwrap();
     }
 
     /// The same refuse-too-new gate applies to the index-encoding format — the

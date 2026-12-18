@@ -6,8 +6,11 @@
 
 use bson::{Bson, Document, doc};
 use slate_db::v2::IndexOptions;
-use slate_db::{Database, DatabaseBuilder, DatabaseTransaction, DbError};
-use slate_store::{MemoryStore, RedbStore, Store};
+use std::ops::RangeBounds;
+use std::sync::Arc;
+
+use slate_db::{DEFAULT_CF, Database, DatabaseBuilder, DatabaseTransaction, DbError};
+use slate_store::{Durability, MemoryStore, RedbStore, Store, StoreError, Transaction};
 use tempfile::TempDir;
 
 fn memory() -> (MemoryStore, Option<TempDir>) {
@@ -1159,38 +1162,108 @@ fn unique_index_rejects_numerically_equal_values() {
 
 // ── Store written by a newer Slate ──────────────────────────────
 
-/// Stamp the store's `catalog` format marker (in the reserved `_sys_` column
-/// family) at `version`, as a newer Slate would have left it. The key is the
-/// on-disk layout from `slate-engine`'s `kv/formats.rs`.
-fn stamp_catalog_version<S: Store>(store: &S, version: u8) {
-    use slate_store::Transaction;
-    store.create_cf("_sys_").unwrap();
+/// The `_sys_` format markers, as `slate-engine`'s `kv/formats.rs` lays them
+/// out on disk.
+const SYS_CF: &str = "_sys_";
+const CATALOG_MARKER: &[u8] = b"m\x00catalog_version";
+const INDEX_ENCODING_MARKER: &[u8] = b"m\x00index_encoding_version";
+
+/// A store shared through an `Arc`, so a test can read it back after a
+/// `DatabaseBuilder::open` that consumed (and, on failure, dropped) its handle.
+struct Shared<S>(Arc<S>);
+
+impl<S: Store> Store for Shared<S> {
+    type Txn<'a>
+        = S::Txn<'a>
+    where
+        Self: 'a;
+
+    fn begin(&self, read_only: bool) -> Result<Self::Txn<'_>, StoreError> {
+        self.0.begin(read_only)
+    }
+
+    fn begin_with_durability(&self, durability: Durability) -> Result<Self::Txn<'_>, StoreError> {
+        self.0.begin_with_durability(durability)
+    }
+
+    fn default_durability(&self) -> Durability {
+        self.0.default_durability()
+    }
+
+    fn create_cf(&self, name: &str) -> Result<(), StoreError> {
+        self.0.create_cf(name)
+    }
+
+    fn drop_cf(&self, name: &str) -> Result<(), StoreError> {
+        self.0.drop_cf(name)
+    }
+
+    fn delete_range(&self, cf: &str, range: impl RangeBounds<Vec<u8>>) -> Result<(), StoreError> {
+        self.0.delete_range(cf, range)
+    }
+}
+
+/// Set the given `_sys_` format markers, as a store written by another Slate
+/// would have them.
+fn stamp_markers<S: Store>(store: &S, markers: &[(&[u8], u8)]) {
+    store.create_cf(SYS_CF).unwrap();
     let txn = store.begin(false).unwrap();
-    let sys = txn.cf("_sys_").unwrap();
-    txn.put(&sys, b"m\x00catalog_version", &[version]).unwrap();
+    let sys = txn.cf(SYS_CF).unwrap();
+    for (key, version) in markers {
+        txn.put(&sys, key, &[*version]).unwrap();
+    }
     txn.commit().unwrap();
 }
 
-/// Opening a store whose catalog format is newer than this binary must fail
-/// with the typed `UnsupportedFormatVersion` (naming the format and both
-/// versions), not `InvalidQuery`, so a caller can tell "upgrade Slate" apart.
-fn check_newer_format_refuses_typed<S: Store + Send + Sync + 'static>(
-    make: fn() -> (S, Option<TempDir>),
+/// Every key and value in the `_sys_` and default column families.
+fn store_contents<S: Store>(store: &S) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    let txn = store.begin(true).unwrap();
+    let mut out = Vec::new();
+    for name in [SYS_CF, DEFAULT_CF] {
+        let cf = txn.cf(name).unwrap();
+        for entry in txn.scan_prefix(&cf, b"").unwrap() {
+            let (k, v) = entry.unwrap();
+            out.push((name, k, v));
+        }
+    }
+    txn.rollback().unwrap();
+    out
+}
+
+fn expect_unsupported<S: Store + Send + Sync + 'static>(
+    store: S,
+    want_format: &str,
+    want_found: u8,
 ) {
-    let (store, _dir) = make();
-    stamp_catalog_version(&store, u8::MAX);
     match DatabaseBuilder::new().open(store) {
         Err(DbError::UnsupportedFormatVersion {
             format,
             found,
             supported,
         }) => {
-            assert_eq!(format, "catalog");
-            assert_eq!(found, u8::MAX);
+            assert_eq!(format, want_format);
+            assert_eq!(found, want_found);
             assert!(supported < found, "supported {supported} >= found {found}");
         }
         Err(other) => panic!("expected UnsupportedFormatVersion, got {other:?}"),
-        Ok(_) => panic!("a store with a newer catalog format opened"),
+        Ok(_) => panic!("a store with a newer {want_format} format opened"),
+    }
+}
+
+/// Opening a store whose format is newer than this binary must fail with the
+/// typed `UnsupportedFormatVersion` (naming the format and both versions), not
+/// `InvalidQuery`, so a caller can tell "upgrade Slate" apart. Both active
+/// formats, each on a fresh store.
+fn check_newer_format_refuses_typed<S: Store + Send + Sync + 'static>(
+    make: fn() -> (S, Option<TempDir>),
+) {
+    for (marker, name) in [
+        (CATALOG_MARKER, "catalog"),
+        (INDEX_ENCODING_MARKER, "index_encoding"),
+    ] {
+        let (store, _dir) = make();
+        stamp_markers(&store, &[(marker, u8::MAX)]);
+        expect_unsupported(store, name, u8::MAX);
     }
 }
 
@@ -1202,4 +1275,43 @@ fn newer_format_refuses_with_typed_error_memory() {
 #[test]
 fn newer_format_refuses_with_typed_error_redb() {
     check_newer_format_refuses_typed(redb);
+}
+
+/// A refused open writes nothing. The store has data, unique and compound
+/// indexes, an old index encoding (v1, which on a normal open is migrated:
+/// array markers added, compound entries rebuilt, marker stamped) and a
+/// too-new catalog. Every format is checked before any is migrated, so the
+/// refusal leaves every key and value exactly as it was.
+fn check_refused_open_writes_nothing<S: Store + Send + Sync + 'static>(
+    make: fn() -> (S, Option<TempDir>),
+) {
+    let (store, _dir) = make();
+    let store = Arc::new(store);
+    drop(seeded(Shared(Arc::clone(&store))));
+    stamp_markers(
+        &*store,
+        &[(INDEX_ENCODING_MARKER, 1), (CATALOG_MARKER, u8::MAX)],
+    );
+    let before = store_contents(&*store);
+
+    expect_unsupported(Shared(Arc::clone(&store)), "catalog", u8::MAX);
+
+    let after = store_contents(&*store);
+    assert!(
+        after.iter().any(|(cf, k, v)| *cf == SYS_CF
+            && k.as_slice() == INDEX_ENCODING_MARKER
+            && v.as_slice() == [1]),
+        "index-encoding marker was re-stamped"
+    );
+    assert_eq!(before, after, "a refused open changed the store");
+}
+
+#[test]
+fn refused_open_writes_nothing_memory() {
+    check_refused_open_writes_nothing(memory);
+}
+
+#[test]
+fn refused_open_writes_nothing_redb() {
+    check_refused_open_writes_nothing(redb);
 }

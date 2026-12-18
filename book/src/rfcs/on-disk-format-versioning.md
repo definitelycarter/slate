@@ -4,7 +4,10 @@
 > small `_sys_` format registry (`kv/formats.rs`): a `Format` enum
 > (`index_encoding`, `catalog`), a shared `refuse_if_too_new` gate, and a
 > `check_and_migrate_formats` open pass that runs in place of the old
-> index-encoding-only migration. The catalog carries a version
+> index-encoding-only migration. The pass checks every marker for "too new" in
+> one read-only transaction before it migrates any format, so a refused open
+> writes nothing (a store with an old index encoding and a too-new catalog is
+> not reindexed on its way to the refusal). The catalog carries a version
 > (`CATALOG_VERSION`, now 2 — v2 added vector-index config — store-level marker + a `#[serde(default)]`
 > `CollectionMeta.version`); a too-new store on disk refuses cleanly with the
 > typed `EngineError::UnsupportedFormatVersion`, which at the `Database` API
@@ -107,6 +110,9 @@ format, the engine:
 - **newer on disk** — refuses cleanly with a typed error naming both versions
   (`store written by format v{N}; this binary supports v{M} — upgrade Slate`),
   never a silent mis-read.
+
+The "newer" check runs for every format before any format migrates, so a refused
+open leaves the store exactly as it found it.
 
 **One format registry.** Generalise the lone `INDEX_ENCODING_VERSION_KEY` into a
 small set of versioned markers in the existing `_sys_` `m\0…` meta keyspace — one
