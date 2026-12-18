@@ -74,7 +74,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use slate_engine::{Catalog, VectorIndexSpec};
+use slate_engine::{Catalog, EngineError, VectorIndexSpec};
 use slate_store::Store;
 
 use crate::Database;
@@ -93,19 +93,24 @@ const STREAM_EXTENSION: &str = "bson";
 /// multi-GB dump reloads without ever being fully resident.
 const IMPORT_BATCH: usize = 1000;
 
-/// How an import resolves a document whose `_id` already exists in the target
-/// collection. Defaults to [`Error`](OnCollision::Error), reusing the
-/// insert/upsert semantics already in the mutation API.
+/// How an import resolves a dumped document that collides with the target
+/// collection: its primary key is already there, or a unique index already
+/// holds one of its values for another document. Defaults to
+/// [`Error`](OnCollision::Error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnCollision {
     /// Abort the import (the whole transaction rolls back) on the first
-    /// pre-existing `_id`. The default: an import into a fresh database can only
-    /// hit this on a genuinely duplicated dump.
+    /// collision of either kind. The default: an import into a fresh database
+    /// can only hit this on a genuinely duplicated dump.
     #[default]
     Error,
-    /// Replace the existing document with the dumped one (`upsert`).
+    /// Replace the document with the same primary key (`upsert`). A unique
+    /// index value held by a *different* document is not replaced: it aborts
+    /// the import with [`DbError::UniqueViolation`], like `Error`.
     Overwrite,
-    /// Keep the existing document and skip the dumped one (insert-if-absent).
+    /// Keep what is there and skip the dumped document, on a primary-key or a
+    /// unique-index collision. A skipped document is checked before anything
+    /// runs for it, so it fires no trigger and writes nothing.
     Skip,
 }
 
@@ -119,13 +124,14 @@ pub struct ExportOptions {
 /// Options for [`Database::import`].
 ///
 /// The default imports every collection ([`only`](Self::only) `None`) and errors
-/// on the first `_id` collision ([`OnCollision::Error`]).
+/// on the first collision ([`OnCollision::Error`]).
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
     /// Import only this collection (by name); `None` imports every collection in
     /// the manifest.
     pub only: Option<String>,
-    /// Collision behavior when a document's `_id` already exists.
+    /// Collision behavior when a document's primary key or a unique-index
+    /// value is already taken.
     pub on_collision: OnCollision,
 }
 
@@ -507,20 +513,22 @@ impl<S: Store> Database<S> {
     ///
     /// Reads `manifest.bson` and checks the stream file it names for each
     /// collection (see the module docs); a bad name fails the import before
-    /// anything is written. Then recreates each collection with its full definition
-    /// (key paths, secondary / compound / unique indexes and vector indexes),
-    /// then streams the dumped documents back in — the engine rebuilds
-    /// correctly-encoded index entries for *this* backend as the documents land. The whole import runs in one
-    /// write transaction, so any failure (a malformed stream, a unique violation,
-    /// an unexpected collision) rolls the entire import back rather than leaving
-    /// it half-applied. Finally the collection's validator, trigger and UDF
+    /// anything is written. Then recreates each collection with its full
+    /// definition (key paths, secondary / compound / unique indexes and vector
+    /// indexes), then streams the dumped documents back in — the engine
+    /// rebuilds correctly-encoded index entries for *this* backend as the
+    /// documents land. The whole import runs in one write transaction, so any
+    /// failure (a malformed stream, a collision the [`OnCollision`] mode does
+    /// not skip) rolls the entire import back rather than leaving it
+    /// half-applied. Finally the collection's validator, trigger and UDF
     /// bindings are recreated by name; see the module docs for how an
     /// unregistered target behaves.
     ///
     /// A collection that already exists is reused (its definition is taken as
     /// given, the manifest's is not re-applied); [`ImportOptions::on_collision`]
-    /// then governs per-`_id` conflicts. Importing into a fresh database recreates
-    /// everything from the manifest.
+    /// then governs primary-key and unique-index collisions with its documents,
+    /// and its validators and triggers run for each document written. Importing
+    /// into a fresh database recreates everything from the manifest.
     pub fn import(
         &self,
         dir: impl AsRef<Path>,
@@ -773,23 +781,52 @@ fn flush_batch<S: Store>(
                 .execute(txn)?
                 .affected
         }
-        // Insert only those whose `_id` is absent. Done one at a time so a
-        // collision skips just that document instead of failing the batch — the
-        // duplicate-key error is returned (not committed) per document.
+        // Insert only the documents that collide with nothing: no live
+        // document with the same primary key, and no unique-index value
+        // another document holds. Each is checked before it is written, so a
+        // skipped document runs no trigger and writes nothing. One at a time,
+        // so a skipped document (or an earlier one in the batch whose value it
+        // repeats) is judged against everything inserted so far.
         OnCollision::Skip => {
             let coll = db.cf(cf).collection(collection);
+            let engine = txn.engine_txn();
+            let handle = engine.collection(cf, collection)?;
             let mut loaded = 0u64;
             for doc in batch.drain(..) {
-                match coll.insert_one(doc).execute(txn) {
-                    Ok(result) => loaded += result.affected,
-                    Err(DbError::DuplicateKey(_)) => {}
-                    Err(e) => return Err(e),
+                let doc = with_primary_key(doc, handle.pk_path())?;
+                match engine.check_insert(&handle, &doc) {
+                    Ok(()) => {}
+                    Err(EngineError::DuplicateKey(_) | EngineError::UniqueViolation { .. }) => {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
+                // Anything that fails now — a validator, a trigger, or a
+                // trigger's write that took the slot after the check — aborts
+                // the import, which rolls back with the transaction.
+                loaded += coll.insert_one(doc).execute(txn)?.affected;
             }
             loaded
         }
     };
     Ok(loaded)
+}
+
+/// `doc` with a primary key at `pk_path`: unchanged if it has one, otherwise
+/// with a new `ObjectId` appended, as an insert would add. Generating it here
+/// means the collision check and the insert see the same document. (A dumped
+/// document lacks the key only when the target collection already existed with
+/// a different primary-key path.)
+fn with_primary_key(
+    mut doc: bson::RawDocumentBuf,
+    pk_path: &str,
+) -> Result<bson::RawDocumentBuf, DbError> {
+    if doc.get(pk_path)?.is_none() {
+        let key = bson::raw::CString::try_from(pk_path)
+            .map_err(|e| DbError::InvalidDocument(format!("invalid pk path {pk_path:?}: {e}")))?;
+        doc.append(key, bson::oid::ObjectId::new());
+    }
+    Ok(doc)
 }
 
 /// A streaming reader over a concatenation of raw BSON documents.
@@ -1559,6 +1596,244 @@ mod tests {
         }
         for bad in ["", ".", "..", "/abs", "a/b", "./a", "a\\b", "a\0b", "../a"] {
             assert!(!is_plain_file_name(bad), "{bad:?}");
+        }
+    }
+
+    /// A dump of collection `u` (unique `email`) holding `{_id: 1, email: "a"}`
+    /// and `{_id: 2, email: "b"}` — the #97 repro.
+    fn unique_email_dump() -> tempfile::TempDir {
+        let src = mem_db();
+        let txn = src.begin(false).unwrap();
+        src.collections().create("u").execute(&txn).unwrap();
+        src.collection("u")
+            .indexes()
+            .create("email", IndexOptions::unique())
+            .execute(&txn)
+            .unwrap();
+        src.collection("u")
+            .insert_many(vec![
+                doc! { "_id": 1, "email": "a", "city": "Oslo" },
+                doc! { "_id": 2, "email": "b", "city": "Rome" },
+            ])
+            .execute(&txn)
+            .unwrap();
+        txn.commit().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        src.export(dir.path(), ExportOptions::default()).unwrap();
+        dir
+    }
+
+    /// A target whose `u` (unique `email`, unique `handle`, plain `city`
+    /// index) already holds `{_id: 99, email: "a", handle: "h"}`.
+    fn unique_email_target() -> Database<MemoryStore> {
+        let dst = mem_db();
+        let txn = dst.begin(false).unwrap();
+        dst.collections().create("u").execute(&txn).unwrap();
+        let u = dst.collection("u");
+        let indexes = u.indexes();
+        indexes
+            .create("email", IndexOptions::unique())
+            .execute(&txn)
+            .unwrap();
+        indexes
+            .create("handle", IndexOptions::unique())
+            .execute(&txn)
+            .unwrap();
+        indexes
+            .create("city", IndexOptions::default())
+            .execute(&txn)
+            .unwrap();
+        dst.collection("u")
+            .insert_one(doc! { "_id": 99, "email": "a", "handle": "h" })
+            .execute(&txn)
+            .unwrap();
+        txn.commit().unwrap();
+        dst
+    }
+
+    fn ids<S: Store>(db: &Database<S>, collection: &str) -> Vec<i32> {
+        let txn = db.begin(true).unwrap();
+        let mut ids: Vec<i32> = db
+            .collection(collection)
+            .find(doc! {})
+            .iter::<bson::Document>(&txn)
+            .unwrap()
+            .map(|d| d.unwrap().get_i32("_id").unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn import_u(
+        dst: &Database<MemoryStore>,
+        dir: &Path,
+        on_collision: OnCollision,
+    ) -> Result<ImportReport, DbError> {
+        dst.import(
+            dir,
+            ImportOptions {
+                only: Some("u".to_string()),
+                on_collision,
+            },
+        )
+    }
+
+    #[test]
+    fn import_skip_skips_a_unique_index_collision() {
+        let dump = unique_email_dump();
+        let dst = unique_email_target();
+        let report = import_u(&dst, dump.path(), OnCollision::Skip).unwrap();
+        // Document 2 is new; document 1's `email` belongs to 99.
+        assert_eq!(report.total_documents(), 1);
+        assert_eq!(ids(&dst, "u"), vec![2, 99]);
+        let report = dst.verify(DEFAULT_CF, "u").unwrap();
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn import_skip_leaves_nothing_of_a_skipped_document() {
+        // Dumped `{_id: 1, email: "fresh", handle: "h", city: "Paris"}`: its
+        // `email` is free but its `handle` belongs to 99. Skipping it must not
+        // leave its `email` slot or `city` entry behind.
+        let src = mem_db();
+        create_with(
+            &src,
+            DEFAULT_CF,
+            "u",
+            vec![doc! { "_id": 1, "email": "fresh", "handle": "h", "city": "Paris" }],
+        );
+        let dump = tempfile::tempdir().unwrap();
+        src.export(dump.path(), ExportOptions::default()).unwrap();
+
+        let dst = unique_email_target();
+        let report = import_u(&dst, dump.path(), OnCollision::Skip).unwrap();
+        assert_eq!(report.total_documents(), 0);
+        assert_eq!(ids(&dst, "u"), vec![99]);
+        let integrity = dst.verify(DEFAULT_CF, "u").unwrap();
+        assert!(integrity.issues.is_empty(), "{:?}", integrity.issues);
+
+        let txn = dst.begin(false).unwrap();
+        let paris: Vec<bson::Document> = dst
+            .collection("u")
+            .find(doc! { "city": "Paris" })
+            .iter::<bson::Document>(&txn)
+            .unwrap()
+            .map(|d| d.unwrap())
+            .collect();
+        assert!(paris.is_empty());
+        dst.collection("u")
+            .insert_one(doc! { "_id": 5, "email": "fresh" })
+            .execute(&txn)
+            .unwrap();
+        txn.rollback().unwrap();
+    }
+
+    #[test]
+    fn import_skip_fires_no_trigger_for_a_skipped_document() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fired);
+        let dst = DatabaseBuilder::new()
+            .with_trigger("count", move |_: &crate::TriggerCtx<'_>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .open(MemoryStore::new())
+            .unwrap();
+        {
+            let txn = dst.begin(false).unwrap();
+            dst.collections().create("u").execute(&txn).unwrap();
+            dst.collection("u")
+                .indexes()
+                .create("email", IndexOptions::unique())
+                .execute(&txn)
+                .unwrap();
+            dst.collection("u")
+                .insert_many(vec![
+                    doc! { "_id": 1, "email": "x" },
+                    doc! { "_id": 50, "email": "a" },
+                ])
+                .execute(&txn)
+                .unwrap();
+            dst.collection("u")
+                .triggers()
+                .create("audit", crate::v2::TriggerFunction::from_name("count"))
+                .execute(&txn)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+
+        // What one inserted document fires, as a baseline.
+        {
+            let txn = dst.begin(false).unwrap();
+            dst.collection("u")
+                .insert_one(doc! { "_id": 100, "email": "q" })
+                .execute(&txn)
+                .unwrap();
+            txn.rollback().unwrap();
+        }
+        let per_insert = fired.swap(0, Ordering::SeqCst);
+        assert!(per_insert > 0);
+
+        // Dumped 1 clashes by `_id`, 2 by `email`: both skipped. 3 is new.
+        let src = mem_db();
+        create_with(
+            &src,
+            DEFAULT_CF,
+            "u",
+            vec![
+                doc! { "_id": 1, "email": "z" },
+                doc! { "_id": 2, "email": "a" },
+                doc! { "_id": 3, "email": "new" },
+            ],
+        );
+        let dump = tempfile::tempdir().unwrap();
+        src.export(dump.path(), ExportOptions::default()).unwrap();
+
+        let report = import_u(&dst, dump.path(), OnCollision::Skip).unwrap();
+        assert_eq!(report.total_documents(), 1);
+        assert_eq!(fired.load(Ordering::SeqCst), per_insert);
+    }
+
+    #[test]
+    fn import_skip_skips_a_repeat_within_the_dump() {
+        // The source had no unique index on `email`; the target does. The
+        // first document with a value lands, the repeat is skipped.
+        let src = mem_db();
+        create_with(
+            &src,
+            DEFAULT_CF,
+            "u",
+            vec![
+                doc! { "_id": 1, "email": "same" },
+                doc! { "_id": 2, "email": "same" },
+            ],
+        );
+        let dump = tempfile::tempdir().unwrap();
+        src.export(dump.path(), ExportOptions::default()).unwrap();
+
+        let dst = unique_email_target();
+        let report = import_u(&dst, dump.path(), OnCollision::Skip).unwrap();
+        assert_eq!(report.total_documents(), 1);
+        assert_eq!(ids(&dst, "u"), vec![1, 99]);
+    }
+
+    #[test]
+    fn import_overwrite_and_error_abort_on_a_unique_index_collision() {
+        // Overwrite replaces by `_id` only: document 1's `email` belongs to a
+        // different document (99), which it does not replace.
+        for on_collision in [OnCollision::Overwrite, OnCollision::Error] {
+            let dump = unique_email_dump();
+            let dst = unique_email_target();
+            let err = import_u(&dst, dump.path(), on_collision);
+            assert!(
+                matches!(&err, Err(DbError::UniqueViolation { existing_id, .. }) if existing_id == "99"),
+                "{on_collision:?}: {err:?}"
+            );
+            // The whole import rolled back.
+            assert_eq!(ids(&dst, "u"), vec![99], "{on_collision:?}");
         }
     }
 }
