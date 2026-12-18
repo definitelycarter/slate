@@ -263,8 +263,22 @@ fn locate(bytes: &[u8], field: &str) -> Option<RawFieldLoc> {
 
 /// Read a little-endian `i32` at `at`, or `None` if out of bounds.
 fn read_i32_le(bytes: &[u8], at: usize) -> Option<i32> {
-    let slice = bytes.get(at..at + 4)?;
+    let slice = bytes.get(at..at.checked_add(4)?)?;
     Some(i32::from_le_bytes(<[u8; 4]>::try_from(slice).ok()?))
+}
+
+/// Read a BSON size header at `at` as a `usize`, or `None` if out of bounds or
+/// negative (a corrupted header), mirroring `slate_rawbson`'s `read_len`.
+fn read_size(bytes: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(read_i32_le(bytes, at)?).ok()
+}
+
+/// Overwrite the 4-byte size header at `at`. Callers have already read a header
+/// there, so it is in bounds; out of range is a no-op rather than a panic.
+fn write_size(bytes: &mut [u8], at: usize, size: i32) {
+    if let Some(header) = at.checked_add(4).and_then(|end| bytes.get_mut(at..end)) {
+        header.copy_from_slice(&size.to_le_bytes());
+    }
 }
 
 /// Set `field` to `(etype, value)`: overwrite in place when the slot keeps the
@@ -346,22 +360,27 @@ fn singleton(etype: ElementType, value: &[u8]) -> Vec<u8> {
 }
 
 /// Append `(etype, value)` to the array located at `loc`, keyed by its next
-/// index. Returns `false` (fall back) if the array bytes don't parse.
+/// index. Returns `false` (fall back), leaving `bytes` untouched, if the array
+/// bytes don't parse or the grown size wouldn't fit the `i32` header.
 fn array_append(bytes: &mut Vec<u8>, loc: RawFieldLoc, etype: ElementType, value: &[u8]) -> bool {
     let arr_start = loc.value_start();
     let Some(count) = array_len(bytes, arr_start) else {
         return false;
     };
-    let Some(arr_size) = read_i32_le(bytes, arr_start) else {
+    let Some(arr_size) = read_size(bytes, arr_start) else {
         return false;
     };
-    let arr_end = arr_start.saturating_add(arr_size as usize).min(bytes.len());
+    let arr_end = arr_start.saturating_add(arr_size).min(bytes.len());
     let elem = encode_element(&count.to_string(), etype, value);
-    let elem_len = elem.len();
+    let Some(new_size) = arr_size
+        .checked_add(elem.len())
+        .and_then(|n| i32::try_from(n).ok())
+    else {
+        return false;
+    };
     let insert = arr_end.saturating_sub(1); // before the array terminator
     bytes.splice(insert..insert, elem);
-    let new_size = (arr_size as usize + elem_len) as i32;
-    bytes[arr_start..arr_start + 4].copy_from_slice(&new_size.to_le_bytes());
+    write_size(bytes, arr_start, new_size);
     update_doc_length(bytes);
     true
 }
@@ -378,13 +397,14 @@ fn apply_pop(bytes: &mut Vec<u8>, a: &Assignment) -> ApplyResult<()> {
 }
 
 /// Drop the last element of the array at `loc`, shifting the array terminator
-/// left. A no-op for an empty array or unparsable bytes.
+/// left. A no-op for an empty array or unparsable bytes (including a negative
+/// or inconsistent size header).
 fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) {
     let arr_start = loc.value_start();
-    let Some(arr_size) = read_i32_le(bytes, arr_start) else {
+    let Some(arr_size) = read_size(bytes, arr_start) else {
         return;
     };
-    let arr_end = arr_start.saturating_add(arr_size as usize).min(bytes.len());
+    let arr_end = arr_start.saturating_add(arr_size).min(bytes.len());
     let Some(last_start) = last_element_start(bytes, arr_start, arr_end) else {
         return;
     };
@@ -393,19 +413,24 @@ fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) {
         return;
     }
     let removed = drain_end - last_start;
+    let Some(new_size) = arr_size
+        .checked_sub(removed)
+        .and_then(|n| i32::try_from(n).ok())
+    else {
+        return;
+    };
     bytes.drain(last_start..drain_end);
-    let new_size = (arr_size as usize - removed) as i32;
-    bytes[arr_start..arr_start + 4].copy_from_slice(&new_size.to_le_bytes());
+    write_size(bytes, arr_start, new_size);
     update_doc_length(bytes);
 }
 
 /// Count the elements of the array whose header begins at `arr_start`, or `None`
 /// if the bytes don't parse.
 fn array_len(bytes: &[u8], arr_start: usize) -> Option<usize> {
-    let arr_size = read_i32_le(bytes, arr_start)? as usize;
+    let arr_size = read_size(bytes, arr_start)?;
     let arr_end = arr_start.saturating_add(arr_size).min(bytes.len());
     let mut count = 0;
-    let mut pos = arr_start + 4;
+    let mut pos = arr_start.checked_add(4)?;
     while pos < arr_end {
         let tb = bytes[pos];
         if tb == 0x00 {
@@ -421,7 +446,7 @@ fn array_len(bytes: &[u8], arr_start: usize) -> Option<usize> {
 /// unparsable.
 fn last_element_start(bytes: &[u8], arr_start: usize, arr_end: usize) -> Option<usize> {
     let mut last = None;
-    let mut pos = arr_start + 4;
+    let mut pos = arr_start.checked_add(4)?;
     while pos < arr_end {
         let tb = bytes[pos];
         if tb == 0x00 {
@@ -571,6 +596,76 @@ mod tests {
         let loc = locate(&bytes, "tags").unwrap();
         drop_last(&mut bytes, loc);
         assert_eq!(bytes, before);
+    }
+
+    // ── corrupted array headers ───────────────────────────────────────────────
+
+    /// A `{ tags: ["a", "b"] }` document plus the location of `tags`, with the
+    /// array's size header overwritten by `size`.
+    fn corrupted_tags(size: i32) -> (Vec<u8>, RawFieldLoc) {
+        let raw = rawdoc! { "tags": ["a", "b"] };
+        let mut bytes = raw.as_bytes().to_vec();
+        let loc = locate(&bytes, "tags").unwrap();
+        let at = loc.value_start();
+        bytes[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        (bytes, loc)
+    }
+
+    #[test]
+    fn negative_array_size_is_unparsable() {
+        let (bytes, loc) = corrupted_tags(-1);
+        assert_eq!(read_size(&bytes, loc.value_start()), None);
+        assert_eq!(array_len(&bytes, loc.value_start()), None);
+    }
+
+    #[test]
+    fn append_with_negative_array_size_falls_back_untouched() {
+        for size in [-1, i32::MIN] {
+            let (mut bytes, loc) = corrupted_tags(size);
+            let before = bytes.clone();
+            assert!(!array_append(
+                &mut bytes,
+                loc,
+                ElementType::String,
+                &encode_string("c")
+            ));
+            assert_eq!(bytes, before, "size {size}");
+        }
+    }
+
+    #[test]
+    fn append_overflowing_i32_size_falls_back_untouched() {
+        let (mut bytes, loc) = corrupted_tags(i32::MAX);
+        let before = bytes.clone();
+        assert!(!array_append(
+            &mut bytes,
+            loc,
+            ElementType::String,
+            &encode_string("c")
+        ));
+        assert_eq!(bytes, before);
+    }
+
+    #[test]
+    fn drop_last_with_negative_array_size_is_noop() {
+        for size in [-1, i32::MIN] {
+            let (mut bytes, loc) = corrupted_tags(size);
+            let before = bytes.clone();
+            drop_last(&mut bytes, loc);
+            assert_eq!(bytes, before, "size {size}");
+        }
+    }
+
+    #[test]
+    fn drop_last_with_undersized_header_is_noop() {
+        // A header too small to cover even one element: the bounded scan finds
+        // nothing to drop, so the size is never reduced below zero.
+        for size in [0, 4] {
+            let (mut bytes, loc) = corrupted_tags(size);
+            let before = bytes.clone();
+            drop_last(&mut bytes, loc);
+            assert_eq!(bytes, before, "size {size}");
+        }
     }
 
     #[test]
