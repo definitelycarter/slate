@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ops::{Bound, RangeBounds};
 
 use redb::{Database, ReadableTable, TableDefinition};
@@ -48,6 +49,11 @@ pub struct RedbTransaction<'db> {
     #[allow(dead_code)]
     db: &'db Database,
     read_only: bool,
+    /// The level this transaction will commit with.
+    durability: Durability,
+    /// Set by the first read or write. After that `set_durability` refuses a
+    /// different level, as RocksDB must, so the backends agree (#96).
+    used: Cell<bool>,
 }
 
 impl<'db> RedbTransaction<'db> {
@@ -74,6 +80,8 @@ impl<'db> RedbTransaction<'db> {
             inner,
             db,
             read_only,
+            durability,
+            used: Cell::new(false),
         })
     }
 
@@ -164,6 +172,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
     }
 
     fn get(&self, cf: &Self::Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.used.set(true);
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
             Inner::Read(txn) => {
@@ -189,6 +198,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
     }
 
     fn multi_get(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        self.used.set(true);
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
             Inner::Read(txn) => {
@@ -227,6 +237,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>
     {
+        self.used.set(true);
         match &self.inner {
             Inner::Read(txn) => {
                 // ReadOnlyTable::range() returns Range<'static> — owned, ref-counted.
@@ -260,6 +271,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
     }
 
     fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError> {
+        self.used.set(true);
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
             Inner::Read(txn) => {
@@ -284,6 +296,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>
     {
+        self.used.set(true);
         match &self.inner {
             Inner::Read(txn) => {
                 let cf_str = cf.to_string();
@@ -318,6 +331,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
         reverse: bool,
     ) -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>
     {
+        self.used.set(true);
         match &self.inner {
             Inner::Read(txn) => {
                 let cf_str = cf.to_string();
@@ -352,6 +366,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
     }
 
     fn put(&self, cf: &Self::Cf, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        self.used.set(true);
         self.check_writable()?;
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
@@ -372,6 +387,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
     }
 
     fn put_batch(&self, cf: &Self::Cf, entries: &[(&[u8], &[u8])]) -> Result<(), StoreError> {
+        self.used.set(true);
         self.check_writable()?;
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
@@ -394,6 +410,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
     }
 
     fn delete(&self, cf: &Self::Cf, key: &[u8]) -> Result<(), StoreError> {
+        self.used.set(true);
         self.check_writable()?;
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
@@ -414,6 +431,7 @@ impl<'db> Transaction for RedbTransaction<'db> {
     }
 
     fn delete_batch(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<(), StoreError> {
+        self.used.set(true);
         self.check_writable()?;
         let def: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new(cf);
         match &self.inner {
@@ -469,11 +487,28 @@ impl<'db> Transaction for RedbTransaction<'db> {
         }
     }
 
-    fn set_durability(&mut self, durability: Durability) {
-        // redb applies the durability at commit, so re-set it on the live write
-        // transaction; read transactions make no durability promise (no-op).
-        if let Inner::Write(txn) = &mut self.inner {
-            txn.set_durability(redb_durability(durability));
+    fn set_durability(&mut self, durability: Durability) -> Result<(), StoreError> {
+        // redb applies the durability at commit, so it could re-set the level
+        // on the live write transaction at any time. It refuses a change after
+        // the first read or write anyway, so code written against redb behaves
+        // the same on RocksDB, which can't (#96). Read transactions make no
+        // durability promise (no-op). redb's own `set_durability` asserts only
+        // when persistent savepoints were created or deleted, which this store
+        // never does.
+        match &mut self.inner {
+            Inner::Write(txn) => {
+                if durability == self.durability {
+                    return Ok(());
+                }
+                if self.used.get() {
+                    return Err(StoreError::DurabilityAfterUse);
+                }
+                txn.set_durability(redb_durability(durability));
+                self.durability = durability;
+                Ok(())
+            }
+            Inner::Read(_) => Ok(()),
+            Inner::Consumed => Err(StoreError::TransactionConsumed),
         }
     }
 

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
@@ -30,8 +30,8 @@ fn write_options_for(durability: Durability) -> WriteOptions {
 }
 
 /// Begin a fresh inner rocksdb transaction with the given durability's
-/// `WriteOptions`. Used at construction and to re-create the (empty) inner txn
-/// when `set_durability` changes the level before any writes.
+/// `WriteOptions`. Used at construction and to re-create the inner txn when
+/// `set_durability` changes the level before the first read or write.
 fn begin_inner(db: &DB, durability: Durability) -> rocksdb::Transaction<'_, DB> {
     // `set_snapshot(true)` pins a snapshot at `begin`. Reads threaded through it
     // (see `RocksTransaction::read_options`) observe that one consistent view —
@@ -95,6 +95,10 @@ pub struct RocksTransaction<'db> {
     /// value), so they mint a fresh one via [`pinned_read_options`] — amortized
     /// over the whole scan, it's free.
     read_opts: ReadOptions,
+    /// Set the first time a read or write reaches the inner txn (every one goes
+    /// through [`Self::txn`]). Once set, `set_durability` can no longer swap the
+    /// inner txn: that would drop staged writes and move the read snapshot.
+    used: Cell<bool>,
     cf_cache: RefCell<HashMap<String, Arc<BoundColumnFamily<'db>>>>,
 }
 
@@ -108,12 +112,18 @@ impl<'db> RocksTransaction<'db> {
             read_only,
             durability,
             read_opts,
+            used: Cell::new(false),
             cf_cache: RefCell::new(HashMap::new()),
         })
     }
 
+    /// The inner txn, for a read or write. Every read and write reaches the
+    /// inner txn through here, so this is also where the transaction is marked
+    /// used (see `set_durability`).
     fn txn(&self) -> Result<&rocksdb::Transaction<'db, DB>, StoreError> {
-        self.txn.as_ref().ok_or(StoreError::TransactionConsumed)
+        let txn = self.txn.as_ref().ok_or(StoreError::TransactionConsumed)?;
+        self.used.set(true);
+        Ok(txn)
     }
 
     /// A freshly-allocated `ReadOptions` pinned to the begin snapshot, for the
@@ -385,25 +395,32 @@ impl<'db> Transaction for RocksTransaction<'db> {
             .map_err(|e| StoreError::Storage(e.to_string()))
     }
 
-    fn set_durability(&mut self, durability: Durability) {
+    fn set_durability(&mut self, durability: Durability) -> Result<(), StoreError> {
         // RocksDB fixes the flush policy in the transaction's WriteOptions at
-        // creation, so changing the level means re-creating the inner txn. This
-        // is intended to be called immediately after `begin` (before any
-        // writes), where the txn is empty and re-creating it is free of any
-        // staged changes; the level is otherwise inherited from the store.
+        // creation, so changing the level means re-creating the inner txn. That
+        // is only safe before the first read or write: afterwards it would drop
+        // the staged writes and move the read snapshot, so refuse and leave the
+        // transaction as it was.
+        if self.txn.is_none() {
+            return Err(StoreError::TransactionConsumed);
+        }
         if self.durability == durability {
-            return;
+            return Ok(());
+        }
+        if self.used.get() && !self.read_only {
+            return Err(StoreError::DurabilityAfterUse);
         }
         self.durability = durability;
         // A read-only txn makes no durability promise — keep its (empty) inner
         // txn untouched. Otherwise swap in a fresh inner txn with the new level,
         // and re-pin `read_opts` to the *new* txn's begin snapshot before the old
         // txn drops (releasing the old snapshot the stale options point at).
-        if !self.read_only && self.txn.is_some() {
+        if !self.read_only {
             let txn = begin_inner(self.db, durability);
             self.read_opts = pinned_read_options(&txn);
             self.txn = Some(txn);
         }
+        Ok(())
     }
 
     fn commit(mut self) -> Result<(), StoreError> {

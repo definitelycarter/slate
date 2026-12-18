@@ -882,7 +882,7 @@ fn snapshot_scan_still_sees_own_writes() {
 fn set_durability_after_begin_commits() {
     let (store, _dir) = temp_store();
     let mut txn = store.begin(false).unwrap();
-    txn.set_durability(Durability::Strict);
+    txn.set_durability(Durability::Strict).unwrap();
     let cf = txn.cf(CF).unwrap();
     txn.put(&cf, b"a", b"b").unwrap();
     txn.commit().unwrap();
@@ -893,6 +893,104 @@ fn set_durability_after_begin_commits() {
         txn.get(&cf, b"a").unwrap().as_deref(),
         Some(b"b".as_slice())
     );
+}
+
+/// Changing the level after a `put` would mean re-creating the inner txn and
+/// dropping the put (#96), so it errors instead, and the put still commits.
+#[test]
+fn set_durability_after_put_errors_and_keeps_write() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"a", b"b").unwrap();
+
+    let err = txn.set_durability(Durability::Strict).unwrap_err();
+    assert!(
+        matches!(err, StoreError::DurabilityAfterUse),
+        "expected StoreError::DurabilityAfterUse, got {err:?}"
+    );
+    // The transaction is untouched: it still sees its own write.
+    assert_eq!(
+        txn.get(&cf, b"a").unwrap().as_deref(),
+        Some(b"b".as_slice())
+    );
+    txn.commit().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(
+        txn.get(&cf, b"a").unwrap().as_deref(),
+        Some(b"b".as_slice())
+    );
+}
+
+/// A read pins the begin snapshot; re-creating the inner txn would move it, so
+/// changing the level after a read errors too, and the snapshot stays put.
+#[test]
+fn set_durability_after_read_errors_and_keeps_snapshot() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(txn.get(&cf, b"a").unwrap(), None);
+
+    // Another writer commits after this txn's snapshot was taken.
+    let other = store.begin(false).unwrap();
+    let other_cf = other.cf(CF).unwrap();
+    other.put(&other_cf, b"a", b"later").unwrap();
+    other.commit().unwrap();
+
+    let err = txn.set_durability(Durability::Strict).unwrap_err();
+    assert!(
+        matches!(err, StoreError::DurabilityAfterUse),
+        "expected StoreError::DurabilityAfterUse, got {err:?}"
+    );
+    assert_eq!(
+        txn.get(&cf, b"a").unwrap(),
+        None,
+        "the read snapshot must not move"
+    );
+    txn.rollback().unwrap();
+}
+
+/// Asking for the level the transaction already has is a no-op `Ok`, even
+/// after writes.
+#[test]
+fn set_durability_same_level_after_put_is_ok() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin_with_durability(Durability::Strict).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"a", b"b").unwrap();
+    txn.set_durability(Durability::Strict).unwrap();
+    txn.commit().unwrap();
+
+    let mut txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    txn.put(&cf, b"c", b"d").unwrap();
+    txn.set_durability(store.default_durability()).unwrap();
+    txn.commit().unwrap();
+
+    let txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(
+        txn.get(&cf, b"a").unwrap().as_deref(),
+        Some(b"b".as_slice())
+    );
+    assert_eq!(
+        txn.get(&cf, b"c").unwrap().as_deref(),
+        Some(b"d".as_slice())
+    );
+}
+
+/// A read-only transaction makes no durability promise, so the call stays a
+/// no-op `Ok` even after it has read.
+#[test]
+fn set_durability_on_read_only_after_read_is_ok() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin(true).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(txn.get(&cf, b"a").unwrap(), None);
+    txn.set_durability(Durability::Strict).unwrap();
+    assert_eq!(txn.get(&cf, b"a").unwrap(), None);
 }
 
 // ── has_prefix ──────────────────────────────────────────────

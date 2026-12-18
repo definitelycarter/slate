@@ -731,9 +731,11 @@ fn durability_is_inert_for_memory_store() {
     assert_eq!(store.default_durability(), Durability::Buffered);
 
     let mut txn = store.begin(false).unwrap();
-    txn.set_durability(Durability::Strict); // no-op, must not error
+    txn.set_durability(Durability::Strict).unwrap(); // no-op, must not error
     let cf = txn.cf(CF).unwrap();
     txn.put(&cf, b"k", b"v").unwrap();
+    // Still a no-op after a write: nothing staged is touched.
+    txn.set_durability(Durability::Relaxed).unwrap();
     txn.commit().unwrap();
 
     let txn = store.begin(true).unwrap();
