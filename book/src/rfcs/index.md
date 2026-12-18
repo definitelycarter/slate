@@ -39,7 +39,7 @@ status at a glance; this table is organised by theme.
 
 | RFC | Status | Summary |
 |-----|--------|---------|
-| [Decimal128 in Query Evaluation](./decimal128-evaluation.md) | ✅ Shipped | Decimal128 evaluates/compares in the f64 number tower; stored bytes untouched. |
+| [Decimal128 in Query Evaluation](./decimal128-evaluation.md) | ✅ Shipped | Decimal128 evaluates/compares in the f64 number tower; stored bytes untouched. Known gap: indexed queries miss Decimal128 values ([#65](https://github.com/definitelycarter/slate/issues/65)). |
 | [Execution Context](./execution-context.md) | ✅ Shipped | Bundle per-query capabilities (params/rand/clock/watch/UDF) into an env; steps 1–2 shipped, 3–4 landed with Native Functions. |
 | [Observability & Introspection](./observability-and-introspection.md) | 🟢 Mostly shipped | Tracing, `EXPLAIN ANALYZE`, and a stats API; A/B/C shipped, D (slow-query log) + on-disk size deferred ([#34](https://github.com/definitelycarter/slate/issues/34), [#35](https://github.com/definitelycarter/slate/issues/35)). |
 | [Resource Limits & Safety Valves](./resource-limits-and-safety-valves.md) | 🟢 Mostly shipped | Per-query deadline + materialization cap; A + B done, C (input-size) + D (rows-examined) deferred ([#36](https://github.com/definitelycarter/slate/issues/36), [#37](https://github.com/definitelycarter/slate/issues/37)). |
@@ -62,7 +62,7 @@ status at a glance; this table is organised by theme.
 
 | RFC | Status | Summary |
 |-----|--------|---------|
-| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs in ORDER BY / GROUP BY / UNWIND [#46](https://github.com/definitelycarter/slate/issues/46). |
+| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs in ORDER BY / GROUP BY / UNWIND deferred ([#46](https://github.com/definitelycarter/slate/issues/46)). |
 | [User-Defined Logic](./user-defined-logic.md) | 🟡 Partial | Umbrella for user-defined logic; triggers/validators/UDFs shipped native (via Native Functions); computed fields, key extractors, partial-index filters, and transform pipelines remain ([#47](https://github.com/definitelycarter/slate/issues/47); partial-index filters [#42](https://github.com/definitelycarter/slate/issues/42)). |
 
 ## Public API

@@ -7,6 +7,11 @@ exactly like the equivalent `WHERE`. This chapter is the operator reference; for
 the query model and plan shapes, see [Querying](./querying.md), and for the scalar
 functions some operators desugar to, see the [Function Reference](./functions.md).
 
+The `update_one`/`update_many`/`delete_one`/`delete_many` names used below are
+the binding (wasm, Swift/uniffi) methods. In Rust the same calls are
+`find(filter).update(u)` and `find(filter).delete()`, with `.one()` for the
+single-document form.
+
 Field names are **dot-notation paths** (`"address.city"`); an explicit array path
 uses `.[]` (`"tags.[]"`), described under [Array fields](#array-fields).
 
@@ -266,8 +271,8 @@ every field as it was — including the ones the other operators would have set.
 
 **`update_many` stops at the first failing document.** Documents it updated
 before that one keep their changes in the open transaction, and the documents
-after it are not attempted — as in MongoDB. That holds for `.iter()` and
-`.iter_raw()` too: a write stream ends at its first error. Roll the transaction back to undo
+after it are not attempted — as in MongoDB. That holds for the Rust builder's
+`.iter()` and `.iter_raw()` too: a write stream ends at its first error. Roll the transaction back to undo
 the earlier ones, or commit to keep them. Whether a failed write should undo its
 own earlier documents is an open decision ([#54](https://github.com/definitelycarter/slate/issues/54)).
 

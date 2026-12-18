@@ -1,8 +1,8 @@
 # Benchmarks
 
-Snapshot from the criterion benchmark suite (`cargo bench -p slate-db --features bench-internals`) — run on Apple Silicon (M-series) in release mode. Each record has 8 fields (6 required, 2 nullable). Two dataset sizes: 10k and 100k records.
+Snapshot from the criterion benchmark suite — run on Apple Silicon (M-series) in release mode. Each record has 9 fields (7 required, 2 nullable). The tables below come from an earlier suite (10k and 100k records); today's `cargo bench -p slate-db --features bench-internals` sweeps 1k and 10k.
 
-All benchmarks use the **embedded MemoryStore** backend — no persistence layer, no TCP overhead. This isolates query engine performance from storage-specific noise (RocksDB compaction, block cache warmup, etc.), making benchmark-to-benchmark comparisons reliable. For raw storage throughput across all three backends (MemoryStore, RocksDB, redb), see the `slate-store` benches (`cargo bench -p slate-store --bench memory`, or `--features redb --bench redb`).
+The read benchmarks use the **embedded MemoryStore** backend — no persistence layer, no TCP overhead. This isolates query engine performance from storage-specific noise (RocksDB compaction, block cache warmup, etc.), making benchmark-to-benchmark comparisons reliable. The `write` harness runs each operation on both MemoryStore and redb (ids `…/memory/<n>` and `…/redb/<n>`). For raw storage throughput across all three backends (MemoryStore, RocksDB, redb), see the `slate-store` benches (`cargo bench -p slate-store --bench memory`, or `--features redb --bench redb`).
 
 > **These numbers predate the current engine.** The 10k and 100k tables below were captured on an earlier engine (its `ReadRecord` / `Projection` plan tree, index-ordered sorts and `d:{_id}` record keys are gone). They need a re-run before they describe today's code. For how queries are planned and executed now, see [Plan Scenarios](./plan-scenarios.md) and [Architecture](./architecture.md).
 
@@ -199,7 +199,7 @@ Queries scale ~10x for 10x data — near-linear. Point lookups are nearly consta
 | 2 writers + 4 readers (10k, concurrent) | ~40ms, all complete successfully |
 | 2 writers + 4 readers (100k, concurrent) | ~47ms, all complete successfully |
 
-Writers are serialized (global write lock per store). Readers use snapshot isolation via lazy CF snapshots — reads never block on writes.
+Writers are serialized (one write lock per store). Readers take an O(1) snapshot of the whole committed state with a single lock-free load, so reads never block on writes and never see part of a commit.
 
 ## Vector search (kNN)
 

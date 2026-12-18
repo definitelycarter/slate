@@ -157,9 +157,11 @@ families
 
 Two SQL functions can't be answered from the data alone: `GETCURRENTTIMESTAMP()`
 needs a clock, and `RAND()` needs a random source. The native build supplies
-both from the OS, but those defaults sit behind slate-db's `runtime` feature,
-which is deliberately turned **off** in the wasm build so the `getrandom`/OS
-entropy machinery never reaches `wasm32-unknown-unknown`. Instead the wasm host
+both: the clock from the system time, and `RAND()` from a seeded PRNG behind
+slate-db's `runtime` feature. That feature is deliberately turned **off** in the
+wasm build so the `getrandom`/OS entropy machinery never reaches
+`wasm32-unknown-unknown`, and `SystemTime::now` isn't available there either.
+Instead the wasm host
 — exactly the one running this playground — injects both from JavaScript when it
 opens the database:
 
@@ -184,8 +186,8 @@ SELECT c.name, RAND() AS roll, GETCURRENTTIMESTAMP() AS asOf
 FROM products c
 ```
 
-`asOf` is identical down every row; `roll` is a different number each time. A
-bare `SELECT VALUE RAND()` works too — a single draw:
+`asOf` is identical down every row; `roll` is a different number each time.
+`SELECT VALUE RAND()` works too — one bare number per row, each a fresh draw:
 
 ```slate-sql
 SELECT VALUE RAND() FROM products c

@@ -5,7 +5,7 @@
 > (`index_encoding`, `catalog`), a shared `refuse_if_too_new` gate, and a
 > `check_and_migrate_formats` open pass that runs in place of the old
 > index-encoding-only migration. The catalog carries a version
-> (`CATALOG_VERSION = 1`, store-level marker + a `#[serde(default)]`
+> (`CATALOG_VERSION`, now 2 — v2 added vector-index config — store-level marker + a `#[serde(default)]`
 > `CollectionMeta.version`); a too-new store on disk refuses cleanly with the
 > typed `EngineError::UnsupportedFormatVersion`. The **record-format version is
 > design-reserved** (documented seam, no marker stamped — the tag byte stays the

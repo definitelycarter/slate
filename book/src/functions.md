@@ -40,7 +40,7 @@ SELECT VALUE UPPER("hello world")
 
 ### `ABS(num)`
 Absolute value of a numeric expression.
-- **Returns:** same numeric type as the input (`Int64` for integers, `Double` for doubles) — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined.
+- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined.
 - **Example:** `ABS(-5)` → `5`
 
 ```slate-sql
@@ -749,7 +749,7 @@ SELECT VALUE ARRAY_CONTAINS(["a", 7], 7)
 Tests whether an array contains every one of the given values.
 - **Returns:** Boolean; a missing defined value gives `false`, but if all defined values are present and any argument is `undefined` the result is undefined (requires at least 2 args).
 - **Example:** `ARRAY_CONTAINS_ALL([1, 2, 3, 4], 2, 3, 4, 5)` → `false`
-- **Index-accelerated** over a multikey (`.[]`) index when every needle is a scalar literal: it plans as an `IndexMerge(And)` of per-value element scans (the intersection of their doc-id sets). See [Plan Scenarios](./plan-scenarios.md).
+- **Index-accelerated** over a multikey (`.[]`) index when every needle is a scalar literal: it plans as an `IndexIntersect` of per-value element scans (the intersection of their doc-id sets). See [Plan Scenarios](./plan-scenarios.md).
 
 ```slate-sql
 SELECT VALUE ARRAY_CONTAINS_ALL([1, 2, 3, 4], 2, 3, 4, 5)
@@ -870,7 +870,7 @@ Cosmos models an instant three ways: a **DateTime** ISO 8601 string
 (`YYYY-MM-DDTHH:MM:SS.fffffffZ`, UTC, 7 fractional digits = 100ns precision), a
 **Timestamp** (Unix epoch milliseconds), and **Ticks** (100-nanosecond intervals
 since the Unix epoch). Part arguments use the abbreviations `yyyy`, `mm`, `dd`,
-`hh`, `mi`, `ss`, `ms`, `mcs`, `ns`.
+`hh`, `mi`, `ss`, `ms`, `mcs`; `DATETIMEPART` also accepts `ns`.
 
 ### `DATETIMEADD(part, amount, dateTime)`
 Adds an integer `amount` of the given date part to a DateTime string.
@@ -1011,7 +1011,7 @@ SELECT VALUE ST_INTERSECTS(
 ### `ST_DISTANCE(geometry1, geometry2)`
 Distance in **meters** between two geometries, on the WGS84 ellipsoid (Vincenty geodesic).
 - **Returns:** Double (meters); cross-type or invalid input → undefined.
-- **Example:** two points 0.1° of latitude apart → `11118.351044593872` (≈ 11.1 km)
+- **Example:** two points 0.1° of latitude apart → `≈ 11118.35` (≈ 11.1 km)
 
 ```slate-sql
 SELECT VALUE ST_DISTANCE(

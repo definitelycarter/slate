@@ -1,7 +1,9 @@
 # RFC: Decimal128 in Query Evaluation
 
 > **Status: implemented.** Extracted from the roadmap; the [roadmap](../roadmap.md)
-> tracks status at a glance.
+> tracks status at a glance. Known gap: an index on a field holding a Decimal128
+> misses those documents ([#65](https://github.com/definitelycarter/slate/issues/65)); the numeric model is under review
+> ([#55](https://github.com/definitelycarter/slate/issues/55)).
 
 A stored `Decimal128` (`$numberDecimal`) was correct in storage and visible to `find` (raw passthrough) but invisible to per-field evaluation: it projected as missing, never matched a comparison, and made aggregates return nothing. The data was always stored correctly — the gap was on the read/eval side. Surfaced by loading a real `mongoexport` (Atlas `sample_airbnb`, whose `price`/fees are all `$numberDecimal`) via `.seed`.
 

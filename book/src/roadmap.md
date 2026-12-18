@@ -26,7 +26,7 @@ and committed, so the oracle runs under `cargo test` without Docker.
 (`{f: v}`, `$eq`, each `$in` value) — the SQL `c.f = v OR ARRAY_CONTAINS(c.f, v)`
 idiom — used to be planned as a consumed `IndexScan Eq` whenever `f` had a scalar
 index. A scalar index has no entry for a document whose `f` is an array, so those
-documents were silently missed by `find` and by `update_many`/`delete_many`
+documents were silently missed by `find` and by update/delete
 filters. Now the engine keeps an **array marker** (`a\0{collection}\0{field}\0{doc_id}`)
 for each document whose single-field index path holds an array, maintained by the
 same index diff as the `i` entries (so it disappears when the field stops being an
@@ -125,9 +125,9 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   Follow-ups: unique-index numeric collapse *decided* (matches Cosmos; impl pending, [#20](https://github.com/definitelycarter/slate/issues/20));
   `into_index_value` micro-opt deferred.
 - **[Compound Indexes](./rfcs/compound-indexes.md)** — *done (Phase 1).* Multi-field
-  keys, leftmost-prefix rule, compound-unique. Programmatic-only:
-  `indexes().create(paths, …)` (unique via `IndexOptions::unique()`; no SQL
-  `CREATE INDEX` grammar). Identity = component field names joined by `\x01`; the key concatenates
+  keys, leftmost-prefix rule, compound-unique. Created with
+  `indexes().create(paths, …)` (unique via `IndexOptions::unique()`) or the CLI's
+  `.index a b` / `.unique-index a b`; no SQL `CREATE INDEX` grammar. Identity = component field names joined by `\x01`; the key concatenates
   per-component sortable values (component boundaries live in the metadata), so
   single-field is the byte-identical N=1 case. Every document gets one entry, with
   null and *undefined* markers for null and missing / array / sub-document
@@ -149,8 +149,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   `covering` flag and a conservative, two-phase planner pass (decide read-only, then
   rebuild only if coverable) drops the fetch when the query reads only the indexed
   field and the pk. Measured **−15 % (1k) / −21 % (10k)** on a covered string
-  projection, **−10 % / −27 %** on a covered numeric projection (`query_indexed_eq_proj`,
-  `_numeric_proj`), with a covered-≡-materialized differential test. Also covers
+  projection, **−10 % / −27 %** on a covered numeric projection (`find_indexed_eq_proj`,
+  `find_indexed_eq_numeric_proj`), with a covered-≡-materialized differential test. Also covers
   **dotted single-field paths** (`user.id`): an exact-path-match rule (a reference
   covers iff its reconstructed dotted path string-equals the index field or pk —
   parent/extension/sibling bail) plus nested synthesis (`{user: {id: value}}`),
@@ -163,7 +163,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   (headline number not yet captured). Phase 3 (covered aggregate) stays designed in
   the RFC, deferred ([#41](https://github.com/definitelycarter/slate/issues/41)).
 - **[Multikey (Array) Indexes](./rfcs/multikey-indexes.md)** — *proposed* ([#39](https://github.com/definitelycarter/slate/issues/39), [#40](https://github.com/definitelycarter/slate/issues/40)). Formalize
-  `[]` fan-out; the open work is multikey-unique.
+  `[]` fan-out; the open work is multikey-unique ([#40](https://github.com/definitelycarter/slate/issues/40)) and multikey
+  compound components ([#39](https://github.com/definitelycarter/slate/issues/39)).
 - **[Partial Indexes](./rfcs/partial-indexes.md)** — *proposed* ([#42](https://github.com/definitelycarter/slate/issues/42)). Index a subset of
   documents via a native filter predicate (a `Pure` function, same model as
   validators — the RFC was refreshed off the deleted Lua runtime).
@@ -267,7 +268,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 
 - **[Public API Ergonomics — the `Collection` handle](./rfcs/db-api-cleanup.md)** —
   *done; shipped and canonical.* The collection-scoped surface is now a `Collection`
-  handle off `db.collection(name)` / `txn.collection(name)` (with a `db.cf(…)` sub-scope)
+  handle off `db.collection(name)` (or `db.cf(cf).collection(name)`; the transaction is
+  passed to the terminal)
   on a **build-lazily / run-at-a-terminal** model: `find(f)` is Mongo-chainable, `query(sql)`
   is SQL, reads consume with `.iter_raw`/`.iter::<T>`, writes/commands finish with
   `.execute(&txn)` → `WriteResult`. Sub-handles group the schema surface — `indexes()`
@@ -330,8 +332,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   `.explain` / `.explain analyze`, `.stats`, multi-line statements,
   tab-completion, persistent history. Not yet: hook management, a `.plan`/`.ast`
   inspector, multi-statement transactions, and Mongo-style `.find` ([#52](https://github.com/definitelycarter/slate/issues/52)).
-- **Browser Playground** — *shipped.* A client-side `slate-wasm` single-page app
-  (create/insert/query/hooks/plans, no backend). See the live
+- **Browser Playground** — *shipped.* Runnable query cells in the book, running
+  `slate-wasm` client-side over a seeded sample dataset (no backend). See the live
   [Playground](./playground.md).
 
 ## Test Coverage

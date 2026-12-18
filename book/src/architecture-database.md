@@ -8,7 +8,7 @@ The database layer composes the query stack (Tier 2) over `slate-engine` and exp
 
 ### Document Model
 
-Records are `bson::Document` values. There is no custom `Cell` or `Value` type — BSON's native types (`String`, `Int64`, `Double`, `Boolean`, `DateTime`, `Array`, `Document`) are used directly. This means nested documents and arrays are first-class citizens.
+Records are `bson::Document` values. There is no custom `Cell` type for stored records — BSON's native types (`String`, `Int64`, `Double`, `Boolean`, `DateTime`, `Array`, `Document`) are used directly. (`Value` in `slate-value` is only the undefined-or-BSON domain that functions and UDFs evaluate over.) This means nested documents and arrays are first-class citizens.
 
 ```rust
 let doc = doc! {

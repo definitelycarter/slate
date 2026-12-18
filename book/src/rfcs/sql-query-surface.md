@@ -83,9 +83,7 @@ Newly shipped this slice:
 
 Remaining gaps:
 
-- `RAND()` is done — a fresh `[0, 1)` draw per call from an injected source (see
-  the [SQL Reference](../sql-support.md#non-deterministic-functions)).
 - **Full-text search** — `FULLTEXTCONTAINS`/`…ALL`/`…ANY`, `FULLTEXTSCORE`, `RRF`,
-  `ORDER BY RANK`: needs a full-text index + BM25 scoring.
+  `ORDER BY RANK`: needs a full-text index + BM25 scoring ([#44](https://github.com/definitelycarter/slate/issues/44)).
 - **Spatial index** — the `ST_*` functions are implemented; a spatial index is not
-  (see the [Spatial Index RFC](./spatial-index.md)).
+  (see the [Spatial Index RFC](./spatial-index.md), [#43](https://github.com/definitelycarter/slate/issues/43)).

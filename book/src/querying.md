@@ -299,7 +299,7 @@ db.collection("photos")
     .execute(&txn)?;
 ```
 
-The index is a derived `doc_id → packed-vector` copy of the field (the document's array stays canonical, full-precision; the stored copy is `float32`, or a narrower quantized width), maintained on every write. A kNN query is the CosmosDB shape — `VECTORDISTANCE` in `ORDER BY` with a `LIMIT`:
+The index is a derived `doc_id → packed-vector` copy of the field (the document's array stays canonical, full-precision; the stored copy is `float32`, or a narrower quantized width), maintained on every write. A kNN query orders by `VECTORDISTANCE` and caps the result with `TOP k` (the CosmosDB form) or a bare `LIMIT k`:
 
 ```text
 vector index on `embedding` (cosine):
@@ -310,7 +310,7 @@ vector index on `embedding` (cosine):
     → VectorTopK { source: tenant index } → KeyLookup    -- WHERE pre-filters first
 ```
 
-The planner seeks the index only when the call's **metric matches** the index's declared metric and the **`ORDER BY` direction is the metric's nearest-first sense** — `DESC` for the similarity metrics (`cosine` / `dotproduct`, higher is closer), `ASC` for `euclidean` (lower is closer). Any mismatch falls back to a correct full `Sort` + `Limit`.
+The planner seeks the index only when the call's **metric matches** the index's declared metric and the **`ORDER BY` direction is the metric's nearest-first sense** — `DESC` for the similarity metrics (`cosine` / `dotproduct`, higher is closer), `ASC` for `euclidean` (lower is closer). Any mismatch falls back to a correct full `Sort` + `Limit`. An `OFFSET` (even `OFFSET 0`) also falls back to a full `Sort` + `Limit`.
 
 The search is **exact** — a brute-force scan over the candidate vectors into a bounded top-k heap, not an approximate ANN graph — so it returns precisely the rows a full scan would. A `WHERE` is applied as a **pre-filter**: its matches constrain the candidate set *before* the top-k, so a filtered kNN never under-returns or silently loses recall (a guarantee approximate vector stores can't make).
 
@@ -332,7 +332,7 @@ To see what a run *actually did* — not just the plan shape — use `.explain a
 ```
 Project c.name rows=8 examined=8
   Filter c.age > 21 rows=8 examined=120
-    Scan default.users rows=120
+    Scan default_cf.users rows=120
 ```
 
 The gap between a node's `examined=` and `rows=` is exactly what it filtered out — so a `Filter` examining 120 to emit 8 (or an `IndexScan` that seeks instead of scanning) is visible at a glance, which is what makes this the instrument for debugging a slow query and for the bench loop's rows-scanned / index-hit-rate questions.
@@ -363,7 +363,7 @@ db.collection("people")
 Scan → [Filter] → Project(field) → Distinct → [Sort] → [Limit]
 ```
 
-`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates by hashing each raw BSON value and streams the first occurrence of each value as its own row. An array value is flattened one level, Mongo-style, so its elements are the distinct values (`["a","b"]` and `["b","c"]` yield `a`, `b`, `c`). `EXPLAIN` prints this node as `Distinct (flatten)`.
+`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates by hashing each raw BSON value and streams the first occurrence of each value as its own row. An array value is flattened one level, Mongo-style, so its elements are the distinct values (`["a","b"]` and `["b","c"]` yield `a`, `b`, `c`). The plan renderer labels this node `Distinct (flatten)`; SQL `SELECT DISTINCT` prints a plain `Distinct`.
 
 ### Plan Trees
 

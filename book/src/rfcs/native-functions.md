@@ -522,8 +522,8 @@ durable-binding model — but the spike itself is not shipped to `main`.
   (`slate-validator`, `slate-trigger`) carries its own context type, `Verdict`,
   and registry; a shared foundation is extracted only if a second role proves it
   earns its keep.
-- **`Send + Sync` under future wasm-threads** — the `slate-wasm` `unsafe` newtype
-  is sound only while `wasm32` is single-threaded; revisit if wasm-threads become
+- **`Send + Sync` under future wasm-threads** — the planned `slate-wasm` `unsafe impl Send/Sync` newtype
+  (`JsUdf`) would be sound only while `wasm32` is single-threaded; revisit if wasm-threads become
   a target.
 - **uniffi marshalling cost** — measure the per-call `Value ↔ Swift` overhead for
   a foreign `Udf`.

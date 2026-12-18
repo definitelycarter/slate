@@ -180,7 +180,8 @@ for doc-ids, fetch records, and return original BSON.
 - **Signed zero** — resolved: `-0.0` normalises to `+0.0` (and `Int(0)` shares it).
 - **Fixed vs variable encoding** — moot: scheme A is fixed 8 B.
 - **decimal128** — excluded for now; it already projects to f64 in `compare_bson`,
-  so it could join the index later with no new machinery.
+  so it could join the index later with no new machinery. Until then, indexed
+  queries miss Decimal128 values ([#65](https://github.com/definitelycarter/slate/issues/65)).
 - **DateTime** — stays on its own `i64` encoding (a timestamp, not a member of the
   numeric line). Do not fold it in.
 - **Unique index** — decided: unique (`u`) entries will **collapse** to the f64 key
@@ -191,7 +192,7 @@ for doc-ids, fetch records, and return original BSON.
   [Unique Indexes → Numeric uniqueness across types](./unique-indexes.md#numeric-uniqueness-across-types).
 - **Exact large-int covered reads** — open *only if* slate ever needs exact
   `Int64 > 2⁵³` in computed/covered positions; that's the engine-wide
-  exact-number project (rework `compare_bson` + arithmetic), not this index.
+  exact-number project (rework `compare_bson` + arithmetic; see [#55](https://github.com/definitelycarter/slate/issues/55)), not this index.
 
 **v1 scope:** `{Int32, Int64, Double}`; decimal128 excluded; key =
 `encode_f64_sortable(value as f64)`; retire the executor numeric special-case;

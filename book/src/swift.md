@@ -44,7 +44,7 @@ cargo build -p slate-uniffi --release --target aarch64-apple-ios-sim \
   --no-default-features --features redb
 ```
 
-This produces `libslate_uniffi.a` in `target/<target>/release/`.
+This produces `libslate_uniffi.a` in `target/<target>/release/` (`target/release/` for the host macOS build).
 
 ### 3. Generate Swift bindings
 

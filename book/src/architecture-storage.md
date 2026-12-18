@@ -161,7 +161,7 @@ The in-memory implementation (feature-gated behind `memory`) is designed for eph
 - Multiple concurrent readers never block each other or writers.
 - A reader that started before a commit continues seeing old data (snapshot isolation).
 
-**Memory footprint:** ~1.2 KB per record on disk/in-store (960 bytes BSON data + keys + index entries for a 50-field document). At 500k records, ~0.7 GB; at 1M records, ~1.4 GB including BTreeMap overhead — fits comfortably in a 2-4 GB container.
+**Memory footprint:** ~1.2 KB per record on disk/in-store (960 bytes BSON data + keys + index entries for a 50-field document). At 500k records, ~0.7 GB; at 1M records, ~1.4 GB including `OrdMap` overhead — fits comfortably in a 2-4 GB container.
 
 ## Durability & Integrity
 
@@ -213,7 +213,7 @@ if !report.ok() {
 }
 ```
 
-`verify()` is a pure read path — it opens its own read-only snapshot and is safe to run on a live database. `IntegrityReport` carries the counts walked (`records_checked`, `index_entries_checked`, `unique_slots_checked`, `array_markers_checked`) and an `issues` list; `report.ok()` is `true` when that list is empty. Each `IntegrityIssue` names the field and document involved and falls into one of:
+`verify()` is a pure read path — it opens its own read-only snapshot and is safe to run on a live database. `IntegrityReport` carries the counts walked (`records_checked`, `index_entries_checked`, `unique_slots_checked`, `array_markers_checked`) and an `issues` list; `report.ok()` is `true` when that list is empty. Each `IntegrityIssue` names the field and/or document involved and falls into one of:
 
 - an index entry that is **missing**, **orphaned**, or has **mismatched** metadata;
 - a unique slot that is **missing**, **orphaned**, or owned by the **wrong** document;
@@ -231,7 +231,7 @@ side here.
 **The guarantee.** Slate's supported at-rest protection is the **operating system /
 device's own full-disk or file-level encryption**, not application-level crypto.
 Slate itself ships **zero cipher code** — there is no encryption dependency in the
-tree, and the default pure-Rust backend (redb) has no native cipher. The on-disk
+tree, and the pure-Rust persistent backend (redb) has no native cipher. The on-disk
 file is protected exactly as well as the platform's encryption protects it:
 
 - **iOS / iPadOS** — files are protected by [iOS Data Protection](https://support.apple.com/guide/security/data-protection-overview-secf6276da8a/web),

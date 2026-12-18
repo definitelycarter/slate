@@ -120,7 +120,7 @@ Filter(status = "active" OR name = "test")
   └── Scan
 ```
 
-`name` is not indexed. If **any** OR branch lacks an indexed equality, the whole OR falls back to a full `Scan` — a disjunction needs every branch to contribute, so one unindexed branch forces scanning everything.
+`name` is not indexed. If **any** OR branch can't be served by an index (an equality, range, prefix or containment on an indexed field), the whole OR falls back to a full `Scan` — a disjunction needs every branch to contribute, so one unindexed branch forces scanning everything.
 
 ---
 
@@ -229,7 +229,7 @@ Filter((user_id = "abc" OR status = "active") OR (count > 5 OR name = "foo"))
   └── Scan
 ```
 
-The branch `(count > 5 OR name = "foo")` has no indexed equality. Any unindexed OR branch poisons the whole disjunction, so the query falls back to `Scan` with the full predicate as the residual filter.
+The branch `(count > 5 OR name = "foo")` has no index-servable predicate (`count` and `name` aren't indexed). Any unindexed OR branch poisons the whole disjunction, so the query falls back to `Scan` with the full predicate as the residual filter.
 
 ---
 
@@ -307,7 +307,7 @@ Filter(ARRAY_CONTAINS(tags, "renewal_due"))
   └── Scan
 ```
 
-`ARRAY_CONTAINS` tests whether an array holds a value. The evaluator iterates the array elements, delegating each to the shared scalar comparison (so cross-type coercion works within elements). With **no** `.[]` index on `tags`, this stays a `Scan`: a scalar index holds no array entries, so the containment can't be served from one — add a `tags.[]` multikey index to reach an `IndexScan` (scenario 20). The Mongo `find` form `{ "tags": "renewal_due" }` is equivalent, lowering to the implicit-equality idiom `tags = v OR ARRAY_CONTAINS(tags, v)` so it *also* matches a scalar `tags` — MongoDB's behavior without `$elemMatch`. Sorting on array fields has no meaningful scalar ordering and is unsupported.
+`ARRAY_CONTAINS` tests whether an array holds a value. The evaluator iterates the array elements, delegating each to the shared scalar comparison (so cross-type coercion works within elements). With **no** `.[]` index on `tags`, this stays a `Scan`: a scalar index holds no array entries, so the containment can't be served from one — add a `tags.[]` multikey index to reach an `IndexScan` (scenario 20). The Mongo `find` form `{ "tags": "renewal_due" }` is equivalent, lowering to the implicit-equality idiom `tags = v OR ARRAY_CONTAINS(tags, v)` so it *also* matches a scalar `tags` — MongoDB's behavior without `$elemMatch`. ORDER BY on an array field is accepted, but arrays don't yet sort among themselves: they compare equal and come back in read order ([#71](https://github.com/definitelycarter/slate/issues/71)).
 
 ---
 
