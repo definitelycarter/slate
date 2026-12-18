@@ -91,7 +91,11 @@ pub(crate) fn try_apply(
                     return Ok(Outcome::Fallback);
                 }
             }
-            Some(ArrayOp::Pop) => apply_pop(&mut bytes, a)?,
+            Some(ArrayOp::Pop) => {
+                if !apply_pop(&mut bytes, a)? {
+                    return Ok(Outcome::Fallback);
+                }
+            }
             // Tier 1: a scalar (or undefined) result edits/removes the slot.
             None => {
                 let val = raweval::eval(&a.value, &env)?;
@@ -263,8 +267,22 @@ fn locate(bytes: &[u8], field: &str) -> Option<RawFieldLoc> {
 
 /// Read a little-endian `i32` at `at`, or `None` if out of bounds.
 fn read_i32_le(bytes: &[u8], at: usize) -> Option<i32> {
-    let slice = bytes.get(at..at + 4)?;
+    let slice = bytes.get(at..at.checked_add(4)?)?;
     Some(i32::from_le_bytes(<[u8; 4]>::try_from(slice).ok()?))
+}
+
+/// Read a BSON size header at `at` as a `usize`, or `None` if out of bounds or
+/// negative (a corrupted header), mirroring `slate_rawbson`'s `read_len`.
+fn read_size(bytes: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(read_i32_le(bytes, at)?).ok()
+}
+
+/// Overwrite the 4-byte size header at `at`. Callers have already read a header
+/// there, so it is in bounds; out of range is a no-op rather than a panic.
+fn write_size(bytes: &mut [u8], at: usize, size: i32) {
+    if let Some(header) = at.checked_add(4).and_then(|end| bytes.get_mut(at..end)) {
+        header.copy_from_slice(&size.to_le_bytes());
+    }
 }
 
 /// Set `field` to `(etype, value)`: overwrite in place when the slot keeps the
@@ -346,91 +364,112 @@ fn singleton(etype: ElementType, value: &[u8]) -> Vec<u8> {
 }
 
 /// Append `(etype, value)` to the array located at `loc`, keyed by its next
-/// index. Returns `false` (fall back) if the array bytes don't parse.
+/// index. Returns `false` (fall back), leaving `bytes` untouched, if the array
+/// doesn't parse (see [`scan_array`]) or the grown size wouldn't fit the `i32`
+/// header.
 fn array_append(bytes: &mut Vec<u8>, loc: RawFieldLoc, etype: ElementType, value: &[u8]) -> bool {
     let arr_start = loc.value_start();
-    let Some(count) = array_len(bytes, arr_start) else {
+    let Some(scan) = scan_array(bytes, arr_start) else {
         return false;
     };
-    let Some(arr_size) = read_i32_le(bytes, arr_start) else {
+    let elem = encode_element(&scan.count.to_string(), etype, value);
+    let Some(new_size) = scan
+        .size
+        .checked_add(elem.len())
+        .and_then(|n| i32::try_from(n).ok())
+    else {
         return false;
     };
-    let arr_end = arr_start.saturating_add(arr_size as usize).min(bytes.len());
-    let elem = encode_element(&count.to_string(), etype, value);
-    let elem_len = elem.len();
-    let insert = arr_end.saturating_sub(1); // before the array terminator
+    let insert = scan.terminator;
     bytes.splice(insert..insert, elem);
-    let new_size = (arr_size as usize + elem_len) as i32;
-    bytes[arr_start..arr_start + 4].copy_from_slice(&new_size.to_le_bytes());
+    write_size(bytes, arr_start, new_size);
     update_doc_length(bytes);
     true
 }
 
 /// Apply `pop(c.field)`: array → drop the last element (empty array unchanged),
-/// non-array → a type mismatch error, missing → no-op.
-fn apply_pop(bytes: &mut Vec<u8>, a: &Assignment) -> ApplyResult<()> {
+/// non-array → a type mismatch error, missing → no-op. Returns `Ok(false)` (fall
+/// back, so the rebuild reports the corruption) only when the array doesn't
+/// parse, as [`apply_push`] does.
+fn apply_pop(bytes: &mut Vec<u8>, a: &Assignment) -> ApplyResult<bool> {
     match locate(bytes, &a.path[0]) {
-        Some(loc) if loc.element_type() == ElementType::Array => drop_last(bytes, loc),
-        Some(loc) => return Err(mismatch(a, 0, bson_type_name(loc.element_type()))),
-        None => {}
+        Some(loc) if loc.element_type() == ElementType::Array => Ok(drop_last(bytes, loc)),
+        Some(loc) => Err(mismatch(a, 0, bson_type_name(loc.element_type()))),
+        None => Ok(true),
     }
-    Ok(())
 }
 
 /// Drop the last element of the array at `loc`, shifting the array terminator
-/// left. A no-op for an empty array or unparsable bytes.
-fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) {
+/// left; an empty array is left unchanged. Returns `false` (fall back), leaving
+/// `bytes` untouched, if the array doesn't parse (see [`scan_array`]: a negative
+/// size header, or one that doesn't end exactly on the array's terminator).
+fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) -> bool {
     let arr_start = loc.value_start();
-    let Some(arr_size) = read_i32_le(bytes, arr_start) else {
-        return;
+    let Some(scan) = scan_array(bytes, arr_start) else {
+        return false;
     };
-    let arr_end = arr_start.saturating_add(arr_size as usize).min(bytes.len());
-    let Some(last_start) = last_element_start(bytes, arr_start, arr_end) else {
-        return;
+    let Some(last_start) = scan.last_start else {
+        return true;
     };
-    let drain_end = arr_end.saturating_sub(1); // before the array terminator
-    if last_start >= drain_end {
-        return;
-    }
-    let removed = drain_end - last_start;
-    bytes.drain(last_start..drain_end);
-    let new_size = (arr_size as usize - removed) as i32;
-    bytes[arr_start..arr_start + 4].copy_from_slice(&new_size.to_le_bytes());
+    let removed = scan.terminator - last_start;
+    let Some(new_size) = scan
+        .size
+        .checked_sub(removed)
+        .and_then(|n| i32::try_from(n).ok())
+    else {
+        return false;
+    };
+    bytes.drain(last_start..scan.terminator);
+    write_size(bytes, arr_start, new_size);
     update_doc_length(bytes);
+    true
 }
 
-/// Count the elements of the array whose header begins at `arr_start`, or `None`
-/// if the bytes don't parse.
-fn array_len(bytes: &[u8], arr_start: usize) -> Option<usize> {
-    let arr_size = read_i32_le(bytes, arr_start)? as usize;
-    let arr_end = arr_start.saturating_add(arr_size).min(bytes.len());
+/// The shape of a well-formed array, from [`scan_array`].
+struct ArrayScan {
+    /// The size header: the array's total byte length, header included.
+    size: usize,
+    /// Offset of the array's trailing `0x00` (`arr_start + size - 1`).
+    terminator: usize,
+    /// Number of elements.
+    count: usize,
+    /// Offset where the last element starts, or `None` for an empty array.
+    last_start: Option<usize>,
+}
+
+/// Scan the array whose header begins at `arr_start`, or `None` if it doesn't
+/// parse. Its size header must be non-negative, cover at least the header and
+/// terminator, and lie within `bytes`, and its elements must end exactly on a
+/// `0x00` at `arr_start + size - 1`. Every valid BSON array satisfies this, so a
+/// header that disagrees with the elements (which would make an edit splice
+/// into, or drain, the bytes after the array) is rejected.
+fn scan_array(bytes: &[u8], arr_start: usize) -> Option<ArrayScan> {
+    let size = read_size(bytes, arr_start)?;
+    if size < 5 {
+        return None;
+    }
+    let arr_end = arr_start.checked_add(size)?;
+    if arr_end > bytes.len() {
+        return None;
+    }
+    let terminator = arr_end - 1;
     let mut count = 0;
+    let mut last_start = None;
     let mut pos = arr_start + 4;
-    while pos < arr_end {
-        let tb = bytes[pos];
-        if tb == 0x00 {
-            break;
-        }
-        pos = skip_element(bytes, pos, arr_end)?;
+    while pos < terminator {
+        last_start = Some(pos);
+        pos = skip_element(bytes, pos, terminator)?;
         count += 1;
     }
-    Some(count)
-}
-
-/// The byte offset where the array's last element starts, or `None` if empty /
-/// unparsable.
-fn last_element_start(bytes: &[u8], arr_start: usize, arr_end: usize) -> Option<usize> {
-    let mut last = None;
-    let mut pos = arr_start + 4;
-    while pos < arr_end {
-        let tb = bytes[pos];
-        if tb == 0x00 {
-            break;
-        }
-        last = Some(pos);
-        pos = skip_element(bytes, pos, arr_end)?;
+    if pos != terminator || bytes.get(terminator) != Some(&0x00) {
+        return None;
     }
-    last
+    Some(ArrayScan {
+        size,
+        terminator,
+        count,
+        last_start,
+    })
 }
 
 /// Advance past one `[type][name\0][value]` element starting at `pos` (bounded
@@ -556,7 +595,7 @@ mod tests {
         let raw = rawdoc! { "tags": ["a", "b", "c"] };
         let mut bytes = raw.as_bytes().to_vec();
         let loc = locate(&bytes, "tags").unwrap();
-        drop_last(&mut bytes, loc);
+        assert!(drop_last(&mut bytes, loc));
         let got = to_doc(&bytes);
         let arr = got.get_array("tags").unwrap();
         assert_eq!(arr.len(), 2);
@@ -569,8 +608,159 @@ mod tests {
         let mut bytes = raw.as_bytes().to_vec();
         let before = bytes.clone();
         let loc = locate(&bytes, "tags").unwrap();
-        drop_last(&mut bytes, loc);
+        assert!(
+            drop_last(&mut bytes, loc),
+            "an empty array is not a fallback"
+        );
         assert_eq!(bytes, before);
+    }
+
+    // ── corrupted array headers ───────────────────────────────────────────────
+
+    /// `{ tags: ["a", "b"], x: 1, y: "hello" }`: siblings after the array, so a
+    /// header that overstates the array's size points into `x`.
+    fn tags_doc() -> RawDocumentBuf {
+        rawdoc! { "tags": ["a", "b"], "x": 1_i32, "y": "hello" }
+    }
+
+    /// The real size header of [`tags_doc`]'s `tags` array.
+    fn real_tags_size() -> i32 {
+        let bytes = tags_doc().as_bytes().to_vec();
+        let loc = locate(&bytes, "tags").unwrap();
+        read_i32_le(&bytes, loc.value_start()).unwrap()
+    }
+
+    /// [`tags_doc`]'s bytes and the location of `tags`, with the array's size
+    /// header overwritten by `size`.
+    fn corrupted_tags(size: i32) -> (Vec<u8>, RawFieldLoc) {
+        let mut bytes = tags_doc().as_bytes().to_vec();
+        let loc = locate(&bytes, "tags").unwrap();
+        let at = loc.value_start();
+        bytes[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        (bytes, loc)
+    }
+
+    /// Headers that disagree with the array's elements: negative, too small
+    /// for the header and terminator, short or long by a little (still inside
+    /// the buffer, ending inside `x`), and far past the buffer.
+    fn bad_sizes() -> [i32; 9] {
+        let real = real_tags_size();
+        [
+            -1,
+            i32::MIN,
+            0,
+            4,
+            5,
+            real - 1,
+            real + 1,
+            real + 7,
+            i32::MAX,
+        ]
+    }
+
+    #[test]
+    fn valid_array_scans() {
+        let bytes = tags_doc().as_bytes().to_vec();
+        let loc = locate(&bytes, "tags").unwrap();
+        let scan = scan_array(&bytes, loc.value_start()).unwrap();
+        assert_eq!(scan.count, 2);
+        assert_eq!(scan.terminator, loc.element_end() - 1);
+        assert!(scan.last_start.is_some());
+    }
+
+    #[test]
+    fn negative_array_size_is_unparsable() {
+        let (bytes, loc) = corrupted_tags(-1);
+        assert_eq!(read_size(&bytes, loc.value_start()), None);
+    }
+
+    #[test]
+    fn inconsistent_array_size_is_unparsable() {
+        for size in bad_sizes() {
+            let (bytes, loc) = corrupted_tags(size);
+            assert!(
+                scan_array(&bytes, loc.value_start()).is_none(),
+                "size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_with_inconsistent_array_size_falls_back_untouched() {
+        for size in bad_sizes() {
+            let (mut bytes, loc) = corrupted_tags(size);
+            let before = bytes.clone();
+            assert!(
+                !array_append(&mut bytes, loc, ElementType::String, &encode_string("c")),
+                "size {size}"
+            );
+            assert_eq!(bytes, before, "size {size}");
+        }
+    }
+
+    #[test]
+    fn drop_last_with_inconsistent_array_size_falls_back_untouched() {
+        for size in bad_sizes() {
+            let (mut bytes, loc) = corrupted_tags(size);
+            let before = bytes.clone();
+            assert!(!drop_last(&mut bytes, loc), "size {size}");
+            assert_eq!(bytes, before, "size {size}");
+        }
+    }
+
+    /// A document whose `tags` header overstates its size by 7 bytes (still
+    /// inside the buffer), for `pop(c.tags)` / `rpush(c.tags, "c")` through the
+    /// public entry point. Neither may drop or overwrite the sibling `x`.
+    fn oversized_tags_doc() -> Vec<u8> {
+        corrupted_tags(real_tags_size() + 7).0
+    }
+
+    fn array_op(name: &str, extra: Vec<Expression>) -> Assignment {
+        let mut args = vec![Expression::Member {
+            base: Box::new(Expression::Identifier("c".into())),
+            field: "tags".into(),
+        }];
+        args.extend(extra);
+        Assignment {
+            path: vec!["tags".into()],
+            value: Expression::Function {
+                name: name.into(),
+                args,
+            },
+            op: UpdateOp::Set,
+        }
+    }
+
+    #[test]
+    fn pop_on_oversized_array_header_falls_back() {
+        let bytes = oversized_tags_doc();
+        let old = RawDocument::from_bytes(&bytes).unwrap();
+        let pop = array_op("pop", vec![]);
+        assert!(is_fallback(old, std::slice::from_ref(&pop)));
+        let got = crate::apply_assignments(old, "c", &[pop], &Document::new());
+        // The rebuild then rejects the malformed bytes instead of returning a
+        // document with `x` dropped, or reporting it unchanged.
+        assert!(matches!(got, Err(ApplyError::Eval(_))), "{got:?}");
+    }
+
+    #[test]
+    fn pop_on_empty_array_is_unchanged() {
+        let raw = rawdoc! { "tags": [], "x": 1_i32 };
+        assert_eq!(done(&raw, &[array_op("pop", vec![])]), None);
+        let got = crate::apply_assignments(&raw, "c", &[array_op("pop", vec![])], &Document::new());
+        assert!(matches!(got, Ok(None)), "{got:?}");
+    }
+
+    #[test]
+    fn rpush_on_oversized_array_header_falls_back() {
+        let bytes = oversized_tags_doc();
+        let old = RawDocument::from_bytes(&bytes).unwrap();
+        let push = array_op("rpush", vec![Expression::Value(Bson::String("c".into()))]);
+        assert!(is_fallback(old, std::slice::from_ref(&push)));
+        let got = crate::apply_assignments(old, "c", &[push], &Document::new());
+        // The rebuild then rejects the malformed bytes instead of returning a
+        // document with `x` overwritten.
+        assert!(matches!(got, Err(ApplyError::Eval(_))), "{got:?}");
     }
 
     #[test]
