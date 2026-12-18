@@ -229,9 +229,6 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **[Decimal128 in Query Evaluation](./rfcs/decimal128-evaluation.md)** — *done.*
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes
   untouched.
-- **`OR` of `AND` branches** — *planned* ([#74](https://github.com/definitelycarter/slate/issues/74)). An `OR` whose branches are
-  `AND`s always scans, even when every branch has an indexed equality; see
-  [plan scenario 13](./plan-scenarios.md).
 - **Array-element update paths** — *planned* ([#53](https://github.com/definitelycarter/slate/issues/53)). `$set`/`$inc`/`$unset` on
   `"tags.0"` (set the element, pad past the end with nulls, `$unset` to null, as
   MongoDB does). Until then an update path into an array is a
