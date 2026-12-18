@@ -14,17 +14,19 @@
 //! shared definition in [`crate::eval`], reused here verbatim. A differential
 //! test (`raw_matches_owned`) pins this down.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bson::raw::{BindRawBsonRef, CString, RawArrayBuf, RawBsonRef, RawDocument, RawDocumentBuf};
+use bson::spec::ElementType;
 use bson::{Bson, RawBson};
 
 use crate::error::{EvalError, Result};
 use crate::eval::{
     Num, Scalar, and3, arith, as_number, cmp_pred, compare_scalar, decimal_to_f64, or3,
-    scalar_of_bson,
+    scalar_of_bson, values_equal,
 };
 use crate::functions::InvalidRegex;
 use crate::value::Value;
@@ -226,7 +228,7 @@ pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> 
                 get_path(eval(base, env)?, &segments)?
             };
             let needle = eval(value, env)?;
-            Ok(array_contains(&resolved, &needle))
+            array_contains_value(resolved, needle)
         }
     }
 }
@@ -324,9 +326,11 @@ fn array_contains<'a>(arr: &RawValue, needle: &RawValue) -> RawValue<'a> {
     bool_value(found)
 }
 
-/// `ARRAY_CONTAINS(array, needle)` dispatch: a scalar (or undefined) needle uses
-/// the zero-alloc raw fast path above; an object/array needle needs structural
-/// (deep) equality, so it defers to the owned [`crate::functions`] implementation.
+/// `ARRAY_CONTAINS(array, needle)` dispatch, also used for the Mongo multikey
+/// equality (`MultikeyEq`): a scalar (or undefined) needle uses the zero-alloc
+/// raw fast path above; any other needle (an object, array, `ObjectId`, …)
+/// needs value equality ([`crate::eval::values_equal`]), so it defers to the
+/// owned [`crate::functions`] implementation.
 fn array_contains_value<'a>(arr: RawValue<'a>, needle: RawValue<'a>) -> Result<RawValue<'a>> {
     if needle.is_undefined() || value_scalar(&needle).is_some() {
         return Ok(array_contains(&arr, &needle));
@@ -517,17 +521,17 @@ fn eval_binary<'a>(
             let r = eval(rhs, env)?.as_bool();
             Ok(RawValue::from_value(or3(l, r)))
         }
-        _ => Ok(eval_binop(op, eval(lhs, env)?, eval(rhs, env)?)),
+        _ => eval_binop(op, eval(lhs, env)?, eval(rhs, env)?),
     }
 }
 
-fn eval_binop<'a>(op: BinOp, l: RawValue<'a>, r: RawValue<'a>) -> RawValue<'a> {
+fn eval_binop<'a>(op: BinOp, l: RawValue<'a>, r: RawValue<'a>) -> Result<RawValue<'a>> {
     if l.is_undefined() || r.is_undefined() {
-        return RawValue::Undefined;
+        return Ok(RawValue::Undefined);
     }
-    match op {
-        BinOp::Eq => bool_value(compare(&l, &r) == Some(Ordering::Equal)),
-        BinOp::Neq => bool_value(compare(&l, &r) != Some(Ordering::Equal)),
+    Ok(match op {
+        BinOp::Eq => bool_value(raw_values_equal(&l, &r)?),
+        BinOp::Neq => bool_value(!raw_values_equal(&l, &r)?),
         BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => match compare(&l, &r) {
             Some(o) => bool_value(cmp_pred(op, o)),
             None => RawValue::Undefined,
@@ -540,7 +544,49 @@ fn eval_binop<'a>(op: BinOp, l: RawValue<'a>, r: RawValue<'a>) -> RawValue<'a> {
         }
         // And/Or are short-circuited in `eval_binary`; reached only defensively.
         BinOp::And | BinOp::Or => RawValue::Undefined,
+    })
+}
+
+/// `l = r` over two defined raw values, with the shared [`values_equal`] rule.
+/// Two scalars compare in place (the common case, no allocation); a scalar
+/// never equals a non-scalar, nor two non-scalars of different BSON types (an
+/// array and an `ObjectId`, say). Two non-scalars of one type (arrays,
+/// documents, `ObjectId`s, …) are decoded and compared deeply by the owned
+/// definition, so the raw and owned evaluators can't disagree on what equal
+/// means.
+fn raw_values_equal(l: &RawValue, r: &RawValue) -> Result<bool> {
+    match (value_scalar(l), value_scalar(r)) {
+        (Some(x), Some(y)) => Ok(compare_scalar(&x, &y) == Some(Ordering::Equal)),
+        (Some(_), None) | (None, Some(_)) => Ok(false),
+        (None, None) if element_type(l) != element_type(r) => Ok(false),
+        (None, None) => match (owned_bson(l)?, owned_bson(r)?) {
+            (Some(x), Some(y)) => Ok(values_equal(&x, &y)),
+            _ => Ok(false),
+        },
     }
+}
+
+/// The BSON type of a defined raw value, `None` for undefined.
+fn element_type(v: &RawValue) -> Option<ElementType> {
+    match v {
+        RawValue::Undefined => None,
+        RawValue::Ref(r) => Some(r.element_type()),
+        RawValue::Owned(b) => Some(b.element_type()),
+        RawValue::OwnedRaw(rb) => Some(rb.element_type()),
+    }
+}
+
+/// An owned-`Bson` view of a defined raw value: borrowed when it is already
+/// owned, decoded otherwise. `None` for undefined.
+fn owned_bson<'v>(v: &'v RawValue) -> Result<Option<Cow<'v, Bson>>> {
+    Ok(match v {
+        RawValue::Undefined => None,
+        RawValue::Owned(b) => Some(Cow::Borrowed(b)),
+        RawValue::Ref(r) => Some(Cow::Owned(Bson::try_from(*r).map_err(decode_err)?)),
+        RawValue::OwnedRaw(rb) => Some(Cow::Owned(
+            Bson::try_from(rb.as_raw_bson_ref()).map_err(decode_err)?,
+        )),
+    })
 }
 
 // ── Object / array construction ─────────────────────────────────
@@ -1061,7 +1107,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
         Compiled::MultikeyEq { base, path, value } => {
             let resolved = get_path(eval_compiled(base, env)?, path)?;
             let needle = eval_compiled(value, env)?;
-            Ok(array_contains(&resolved, &needle))
+            array_contains_value(resolved, needle)
         }
 
         Compiled::IsDefined(e) => Ok(bool_value(!eval_compiled(e, env)?.is_undefined())),
@@ -1078,11 +1124,11 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             let b = eval_compiled(base, env)?;
             let needle = eval_compiled(value, env)?;
             // `base = needle` as a 3-valued bool, matching `eval_binop(Eq)`:
-            // undefined if either side is undefined, else scalar equality.
+            // undefined if either side is undefined, else value equality.
             let eq = if b.is_undefined() || needle.is_undefined() {
                 None
             } else {
-                Some(compare(&b, &needle) == Some(Ordering::Equal))
+                Some(raw_values_equal(&b, &needle)?)
             };
             if eq == Some(true) {
                 return Ok(bool_value(true));
@@ -1190,11 +1236,7 @@ fn eval_compiled_binary<'a>(
             let r = eval_compiled(rhs, env)?.as_bool();
             Ok(RawValue::from_value(or3(l, r)))
         }
-        _ => Ok(eval_binop(
-            op,
-            eval_compiled(lhs, env)?,
-            eval_compiled(rhs, env)?,
-        )),
+        _ => eval_binop(op, eval_compiled(lhs, env)?, eval_compiled(rhs, env)?),
     }
 }
 
@@ -1261,6 +1303,8 @@ mod tests {
             "m": { "k": 9_i32 },
             "objs": [{ "x": 1_i32 }, { "x": 2_i32 }],
             "arrs": [[1_i32, 2_i32], [3_i32]],
+            "oid": bson::oid::ObjectId::from_bytes([1; 12]),
+            "oid2": bson::oid::ObjectId::from_bytes([2; 12]),
         });
 
         for src in [
@@ -1326,9 +1370,37 @@ mod tests {
             "c.arrs = [9] OR ARRAY_CONTAINS(c.arrs, [9])",
             r#"c.m = { "k": 9 } OR ARRAY_CONTAINS(c.m, { "k": 9 })"#,
             r#"ARRAY_CONTAINS(c.objs, { "x": 2 })"#,
+            // `=` / `!=` on arrays, documents and ObjectIds compare by value
+            // (#70): deeply, numbers coercing, document keys in any order.
+            "c.arrs = [[1, 2], [3]]",
+            "c.arrs = [[1.0, 2], [3]]",
+            "c.arrs = [[2, 1], [3]]",
+            "c.arrs != [[1, 2]]",
+            "c.tags = c.tags",
+            "c.objs = c.arrs",
+            r#"c.m = { "k": 9.0 }"#,
+            r#"c.address = { "zip": "78701", "city": "Austin" }"#,
+            r#"c.address != { "city": "Austin" }"#,
+            "c.address = c.address",
+            "c.age = [30]",
+            "c.m != 9",
+            "c.oid = c.oid",
+            "c.oid = c.oid2",
+            "c.oid != c.oid2",
+            "c.oid = c.name",
+            "c.tags = c.oid",
+            "c.address != c.tags",
+            // Ordering comparisons on them stay undefined.
+            "c.arrs < [[9]]",
+            "c.oid < c.oid2",
         ] {
             assert_agree(src, &doc);
         }
+        // `NaN` inside an array still equals nothing under `=`. (Its own
+        // document: a `NaN` in the one above would make `c` unequal to itself.)
+        let nans = bson!({ "nans": [f64::NAN] });
+        assert_agree("c.nans = c.nans", &nans);
+        assert_agree("c.nans != c.nans", &nans);
     }
 
     /// Integer `%` and unary minus at `i64::MIN` (#86): the raw interpreter and

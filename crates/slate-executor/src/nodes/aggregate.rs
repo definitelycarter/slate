@@ -9,7 +9,7 @@
 
 use bson::{Document, RawBson, RawDocumentBuf};
 use slate_eval::agg::{Accumulator, AggFunc};
-use slate_eval::eval::order_values;
+use slate_eval::eval::group_values_equal;
 use slate_eval::raweval::{self, Compiled};
 use slate_eval::{EvalError, Value};
 use slate_planner::{AggregateExpr, GroupKey, RowBinding};
@@ -116,11 +116,10 @@ pub(crate) fn execute<'a>(
     Ok(Box::new(out.into_iter().map(|v| Ok(Some(v)))))
 }
 
-/// Two group-key tuples are equal when each pair compares equal under the shared
-/// total order (so numeric types coerce and undefined groups with undefined).
+/// Two group-key tuples are equal when each pair holds the same value (see
+/// [`group_values_equal`]): numbers coerce (`1` groups with `1.0`), `NaN` groups
+/// with `NaN`, undefined with undefined, and arrays, documents and `ObjectId`s
+/// group by value rather than by type.
 fn keys_eq(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| order_values(x, y) == std::cmp::Ordering::Equal)
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| group_values_equal(x, y))
 }

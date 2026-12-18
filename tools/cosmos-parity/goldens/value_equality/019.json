@@ -1,0 +1,7 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE {'a': 1, 'b': 2} = {'b': 2, 'a': 1}",
+  "result": [
+    true
+  ]
+}

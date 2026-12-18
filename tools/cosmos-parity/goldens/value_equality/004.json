@@ -1,0 +1,8 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE c.id FROM c WHERE c.v = [1.0]",
+  "result": [
+    "1",
+    "3"
+  ]
+}

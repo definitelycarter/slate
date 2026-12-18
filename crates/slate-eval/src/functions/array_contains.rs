@@ -1,11 +1,10 @@
 //! `ARRAY_CONTAINS(arr, value [, partial])` — whether an array contains a value.
 //!
-//! Elements are compared with the shared comparator, so numeric types coerce
-//! like `=`. With a third argument of `true`, objects match partially: an array
+//! Elements are compared by value, exactly like `=` (see
+//! [`crate::eval::values_equal`]): numeric types coerce, arrays and objects
+//! compare deeply. With a third argument of `true`, objects match partially: an array
 //! element matches when it contains all of `value`'s fields (recursively). A
 //! non-array first argument yields `Undefined`.
-
-use std::cmp::Ordering;
 
 use bson::Bson;
 
@@ -27,7 +26,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
                 if partial {
                     contains_subset(e, needle)
                 } else {
-                    deep_equal(e, needle)
+                    crate::eval::values_equal(e, needle)
                 }
             });
             Value::Defined(Bson::Boolean(found))
@@ -43,23 +42,7 @@ fn contains_subset(elem: &Bson, needle: &Bson) -> bool {
         (Bson::Document(e), Bson::Document(n)) => n
             .iter()
             .all(|(k, v)| e.get(k).is_some_and(|ev| contains_subset(ev, v))),
-        _ => crate::eval::compare_values(elem, needle) == Some(Ordering::Equal),
-    }
-}
-
-/// Full (exact) match. The shared comparator doesn't order documents, so compare
-/// objects/arrays structurally and fall back to it for scalars (numeric coercion).
-fn deep_equal(a: &Bson, b: &Bson) -> bool {
-    match (a, b) {
-        (Bson::Document(x), Bson::Document(y)) => {
-            x.len() == y.len()
-                && y.iter()
-                    .all(|(k, v)| x.get(k).is_some_and(|xv| deep_equal(xv, v)))
-        }
-        (Bson::Array(x), Bson::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| deep_equal(p, q))
-        }
-        _ => crate::eval::compare_values(a, b) == Some(Ordering::Equal),
+        _ => crate::eval::values_equal(elem, needle),
     }
 }
 

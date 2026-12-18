@@ -28,6 +28,11 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 
 - **Type-identity tests** (`IS_STRING`, …) are strict by BSON type; `IS_INTEGER`
   is a value/range test (Cosmos semantics); comparison coerces numerics by value.
+- **Equality is by value**: `=`, `!=`, `IN` and `GROUP BY` compare arrays and
+  objects deeply (object fields in any order, numbers by value), as Cosmos does,
+  and other BSON values such as `ObjectId`s by value. Ordering comparisons on
+  arrays and objects are undefined. See
+  [Numbers and comparison](./querying.md#numbers-and-comparison).
 - **Number model:** every number is a 64-bit double, so math functions return a
   `Double` (`CEILING(0)` → `0.0`). The exceptions: `ABS` returns `Int64` for
   integer input (an `Int32` widens to `Int64`; `ABS(i64::MIN)` doesn't fit, so it
@@ -60,7 +65,7 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 - **`FROM` is optional** (matching Cosmos): a FROM-less query (`SELECT VALUE 1`, `SELECT 1 AS a, 2 AS b`) evaluates the `SELECT` once over a single implicit row. Only `SELECT *` requires a `FROM`.
 - **`JOIN <a> IN <array-expr>`** — cross-joins each document with the elements of one of its in-document arrays (it does not join another container).
 - **`WHERE` / `ORDER BY` / `OFFSET … LIMIT`** — standard; `ORDER BY` takes multiple keys with per-key `ASC`/`DESC`.
-- **`GROUP BY <expr>, …`** — one row per distinct group (an array, document or ObjectId key currently lands in one group with every other value of that type, [#70](https://github.com/definitelycarter/slate/issues/70)); `SELECT`, `HAVING`, and `ORDER BY` may reference only the group-key expressions or aggregates (`ORDER BY` sorts the resulting group rows). An ungrouped non-aggregate column — or `SELECT *` — is rejected, matching Cosmos.
+- **`GROUP BY <expr>, …`** — one row per distinct group, comparing keys by value (arrays, documents and ObjectIds included; see *Equality is by value* above); `SELECT`, `HAVING`, and `ORDER BY` may reference only the group-key expressions or aggregates (`ORDER BY` sorts the resulting group rows). An ungrouped non-aggregate column — or `SELECT *` — is rejected, matching Cosmos.
 - **`HAVING <expr>`** — a post-aggregation filter over the group rows (runs after `GROUP BY`, before `ORDER BY`). Unlike `WHERE` (which filters input rows before grouping), `HAVING` is grounded against the group keys and aggregates, exactly like the projection — a bare ungrouped column is rejected. Any `HAVING` implies grouping: with no `GROUP BY`, the whole input is one group (standard SQL; Cosmos has no `HAVING`). So `SELECT VALUE COUNT(1) FROM c HAVING COUNT(1) > 0` is valid, `SELECT VALUE 1 FROM c HAVING false` returns no rows, and `SELECT VALUE 1 FROM c HAVING true` returns one row, even over an empty collection. An aggregate used only in `HAVING` is still computed.
 - **Subqueries** range over an *in-document array* (`FROM x IN <array>`), never another container. Three forms: a scalar `(SELECT …)`, `EXISTS (…)`, and `ARRAY (…)`. They appear in `SELECT`, `WHERE`, and as a `JOIN` source; may be **correlated** (referencing the outer row) or uncorrelated, and may nest to any depth. A subquery whose `FROM` names an outer alias is item-scoped (iterates that single bound value), matching Cosmos. A subquery follows the same `GROUP BY`/aggregate column rule as a top-level query, so `ARRAY(SELECT VALUE t FROM t IN c.tags HAVING t > 1)` is rejected (`t` is neither grouped nor aggregated).
 - **Subroot `FROM <base>.<path> [AS] <alias>`** — scopes iteration to a sub-path of each document; the alias binds to the whole sub-value (no unwinding), dropping documents where the path is undefined. The alias is optional (defaults to the last path segment).

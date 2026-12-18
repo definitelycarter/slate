@@ -1,0 +1,5 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE c.id FROM c WHERE c.v < [2]",
+  "result": []
+}

@@ -63,7 +63,7 @@ values (geodesic distance within ~cm, ellipsoidal area within ~1 ppm) that don't
 bit-reproduce Cosmos's proprietary spatial library to the 10-decimal comparison —
 a numeric gap, not a slate bug. The other four spatial functions (`ST_ISVALID`,
 `ST_ISVALIDDETAILED`, `ST_WITHIN`, `ST_INTERSECTS`) match exactly. Slate-matrix
-replay `226/228 match` (2 known gaps: `1/0`, `5%0`). If a change drops either
+replay `252/254 match` (2 known gaps: `1/0`, `5%0`). If a change drops either
 count, you introduced a regression; if it raises one, note the new number here and
 in `tools/cosmos-parity/README.md`.
 
@@ -212,9 +212,9 @@ For each committed golden it loads the dataset into a fresh in-memory slate DB
 with the one Rust normalizer in that file** — the single source of truth for the §4
 rules (strip `_`-system fields, sort unless `ORDER BY`, whole-floats == ints). The
 Python runners' `numify`/`strip`/`norm` mirror it for the live/corpus paths, but
-the §4 contract is enforced once, in Rust. **Current baseline: `226/228` curated
+the §4 contract is enforced once, in Rust. **Current baseline: `252/254` curated
 queries matched, 2 reported as known slate gaps (`1/0`, `5%0` — Cosmos errors,
-slate drops the row), 0 emulator-bug exclusions.** If your change drops below 226 or
+slate drops the row), 0 emulator-bug exclusions.** If your change drops below 252 or
 adds a failure (a divergence not on a sidecar list), you introduced a regression or
 a new triage case; if it raises the match count (e.g. a known gap now matches), the
 test prints a nudge to promote it out of `_known_gaps.json` — do so and update the
@@ -258,7 +258,7 @@ Parity is a **result-equivalence** check on the query/CRUD surface, nothing more
 - Reading a divergence as a real disagreement when it's just **float-vs-int or
   unsorted output** — that's what normalization (§4) handles.
 - Running only `run.py` and skipping the **hermetic** replays — `cargo test -p
-  slate-db --test cosmos_golden` (226/228) and `run_samples.py` (111/117) are the
+  slate-db --test cosmos_golden` (252/254) and `run_samples.py` (111/117) are the
   ones that run without Docker and should stay green.
 - **Capturing a golden against an already-seeded emulator** — re-seeding errors on
   duplicate ids. `capture_goldens.py` recreates the emulator by default for a clean
