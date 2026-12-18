@@ -10,9 +10,9 @@
 //! Each ordering query filters on a scalar field `g` (`WHERE c.g = 'a'`), so it
 //! runs both as a full `Scan` and, with an index on `g`, through an
 //! `IndexScan`; [`plan_check`] asserts which one the planner chose. A NaN can't
-//! be a filter on `v` itself without excluding the NaN rows. The compound
-//! `[g, v]` variant is ignored until #18 / PR #60: the compound index has no
-//! entry for a NaN component, so those rows drop out.
+//! be a filter on `v` itself without excluding the NaN rows. A compound
+//! `[g, v]` index runs the same checks; since #18 / PR #60 a NaN component gets
+//! an (undefined) entry, so those rows no longer drop out.
 //!
 //! `WHERE` is deliberately *not* changed: a NaN operand stays incomparable
 //! (`NaN = NaN` is false). The last section pins that behaviour as it was
@@ -32,7 +32,7 @@ enum Setup {
     NoIndex,
     /// A single-field index on the filter field `g`.
     G,
-    /// A compound `[g, v]` index (ignored until #18 / PR #60).
+    /// A compound `[g, v]` index.
     GV,
 }
 
@@ -563,10 +563,9 @@ fn distinct_keeps_nan_payloads_and_widths_apart() {
     }
 }
 
-// ── Compound [g, v] index: blocked on #18 ───────────────────────
+// ── Compound [g, v] index ───────────────────────────────────────
 
 #[test]
-#[ignore = "issue #18 / PR #60: compound index has no entry for a NaN component"]
 fn compound_g_v_index_orders_nan_like_a_scan() {
     check_issue_table(Setup::GV);
     check_mixed_sort(Setup::GV);
