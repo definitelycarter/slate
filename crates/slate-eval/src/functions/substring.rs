@@ -22,11 +22,15 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
         return Ok(Value::Defined(Bson::String(String::new())));
     }
     let chars: Vec<char> = s.chars().collect();
-    let start = start.max(0) as usize;
+    // `try_from` + saturating, not `as usize`: on 32-bit targets (wasm32) a
+    // cast would truncate a large start or length, and `start + len` could
+    // overflow and panic.
+    let start = usize::try_from(start.max(0)).unwrap_or(usize::MAX);
+    let len = usize::try_from(len).unwrap_or(usize::MAX);
     let out: String = if start >= chars.len() {
         String::new()
     } else {
-        let end = (start + len as usize).min(chars.len());
+        let end = start.saturating_add(len).min(chars.len());
         chars[start..end].iter().collect()
     };
     Ok(Value::Defined(Bson::String(out)))
@@ -35,6 +39,27 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::super::{call, def};
+
+    #[test]
+    fn huge_start_and_length_do_not_overflow() {
+        let s = "AdventureWorks";
+        assert_eq!(
+            call("SUBSTRING", vec![def(s), def(9), def(i64::MAX)]).unwrap(),
+            def("Works")
+        );
+        assert_eq!(
+            call("SUBSTRING", vec![def(s), def(i64::MAX), def(i64::MAX)]).unwrap(),
+            def("")
+        );
+        assert_eq!(
+            call(
+                "SUBSTRING",
+                vec![def(s), def(i64::from(u32::MAX) + 2), def(3)]
+            )
+            .unwrap(),
+            def("")
+        );
+    }
 
     #[test]
     fn cosmos_examples() {
