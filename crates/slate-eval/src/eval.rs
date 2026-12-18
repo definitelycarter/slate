@@ -256,12 +256,8 @@ fn eval_binop(op: BinOp, l: Value, r: Value) -> Value {
     };
 
     match op {
-        BinOp::Eq => Value::Defined(Bson::Boolean(
-            compare_values(&lb, &rb) == Some(Ordering::Equal),
-        )),
-        BinOp::Neq => Value::Defined(Bson::Boolean(
-            compare_values(&lb, &rb) != Some(Ordering::Equal),
-        )),
+        BinOp::Eq => Value::Defined(Bson::Boolean(values_equal(&lb, &rb))),
+        BinOp::Neq => Value::Defined(Bson::Boolean(!values_equal(&lb, &rb))),
         BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => match compare_values(&lb, &rb) {
             Some(o) => Value::Defined(Bson::Boolean(cmp_pred(op, o))),
             None => Value::Undefined,
@@ -291,6 +287,64 @@ pub(crate) fn cmp_pred(op: BinOp, o: Ordering) -> bool {
 /// order-comparable (different domains), which callers map to undefined.
 pub fn compare_values(a: &Bson, b: &Bson) -> Option<Ordering> {
     compare_scalar(&scalar_of_bson(a)?, &scalar_of_bson(b)?)
+}
+
+/// Value equality for `=` / `!=`: two defined values are equal when they hold
+/// the same value.
+///
+/// - Scalars compare by the shared [`compare_scalar`] rule, so numbers coerce
+///   (`1 = 1.0`), and `NaN` equals nothing, itself included.
+/// - Arrays are equal when they have the same length and equal elements in the
+///   same order.
+/// - Documents are equal when they have the same keys with equal values; key
+///   order doesn't matter (JSON objects are unordered, as in Cosmos).
+/// - Other BSON types (`ObjectId`, binary, timestamp, regex, …) are equal when
+///   they are the same BSON value.
+///
+/// Values of different types are never equal. This is equality only: `<`, `>`
+/// and the sort order are unchanged (arrays and documents still aren't
+/// order-comparable in `WHERE`).
+pub fn values_equal(a: &Bson, b: &Bson) -> bool {
+    deep_equal(a, b, false)
+}
+
+/// Value equality for `GROUP BY` keys: [`values_equal`], except that `NaN`
+/// equals `NaN` (all `NaN`s form one group, matching the sort order) and
+/// undefined equals undefined.
+pub fn group_values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Undefined, Value::Undefined) => true,
+        (Value::Defined(x), Value::Defined(y)) => deep_equal(x, y, true),
+        _ => false,
+    }
+}
+
+/// The deep equality behind [`values_equal`] and [`group_values_equal`].
+/// `nan_equal` says whether `NaN` equals `NaN` (grouping) or nothing (`=`).
+fn deep_equal(a: &Bson, b: &Bson, nan_equal: bool) -> bool {
+    match (a, b) {
+        (Bson::Array(x), Bson::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| deep_equal(p, q, nan_equal))
+        }
+        (Bson::Document(x), Bson::Document(y)) => {
+            x.len() == y.len()
+                && y.iter()
+                    .all(|(k, v)| x.get(k).is_some_and(|xv| deep_equal(xv, v, nan_equal)))
+        }
+        _ => match (scalar_of_bson(a), scalar_of_bson(b)) {
+            (Some(Scalar::Num(x)), Some(Scalar::Num(y))) if nan_equal => {
+                order_f64(num_f64(&x), num_f64(&y)) == Ordering::Equal
+            }
+            (Some(x), Some(y)) => compare_scalar(&x, &y) == Some(Ordering::Equal),
+            // Neither is a scalar, array or document pair: an `ObjectId`,
+            // binary, timestamp, … — equal when it's the same BSON value. A
+            // mismatched pair (array vs document, `ObjectId` vs binary) is
+            // unequal here too.
+            (None, None) => a == b,
+            // A scalar never equals a non-scalar.
+            _ => false,
+        },
+    }
 }
 
 /// A comparable, borrowing view of a scalar value. This is the neutral domain
@@ -345,8 +399,10 @@ pub fn compare_bson(a: &Bson, b: &Bson) -> Option<Ordering> {
 
 /// Total order over two defined BSON values: the numeric/lexicographic rule
 /// where they're comparable, else a stable cross-domain type ranking. Shared by
-/// [`order_values`] (`ORDER BY`, `GROUP BY` key equality) and the `MIN`/`MAX`
-/// aggregates so all of them agree on ordering.
+/// [`order_values`] (`ORDER BY`) and the `MIN`/`MAX` aggregates so all of them
+/// agree on ordering. It is not an equality test: two different arrays (or
+/// documents, or `ObjectId`s) sort as equal here, so `GROUP BY` and `=` use
+/// [`group_values_equal`] and [`values_equal`] instead.
 ///
 /// Numbers follow MongoDB: `NaN` equals `NaN` and sorts below every other
 /// number, `-Infinity` included. This is ordering only — `WHERE` comparisons go
@@ -512,7 +568,7 @@ pub(crate) fn or3(l: Option<bool>, r: Option<bool>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bson::bson;
+    use bson::{bson, doc};
 
     /// Evaluate `expr` against a single binding `c -> doc`.
     fn eval_with(expr: &Expression, alias: &str, doc: &Bson) -> Value {
@@ -755,6 +811,123 @@ mod tests {
         vals.sort_by(order_bson);
         let shown: Vec<String> = vals.iter().map(|v| format!("{v}")).collect();
         assert_eq!(shown, ["NaN", "NaN", "-inf", "1", "5"]);
+    }
+
+    // ── values_equal / group_values_equal: equality by value (#70) ──
+
+    #[test]
+    fn eq_compares_arrays_and_documents_by_value() {
+        let doc = bson!({
+            "a1": [1, 2],
+            "a1f": [1.0, 2_i64],
+            "a2": [2, 1],
+            "a3": [1, 2, 3],
+            "nested": [[1], { "a": 1 }],
+            "d1": { "a": 1, "b": [2] },
+            "d1r": { "b": [2.0], "a": 1 },
+            "d2": { "a": 1 },
+            "empty_a": [],
+            "empty_d": {},
+            "n": 1,
+        });
+        let eval_src = |src: &str| eval_with(&parse_expr(src), "c", &doc);
+        for (src, want) in [
+            ("c.a1 = c.a1f", true),
+            ("c.a1 = [1, 2]", true),
+            ("c.a1 = c.a2", false),
+            ("c.a1 = c.a3", false),
+            ("c.nested = [[1.0], { \"a\": 1 }]", true),
+            ("c.nested = [[1], { \"a\": 2 }]", false),
+            ("c.d1 = c.d1r", true),
+            ("c.d1 = c.d2", false),
+            ("c.d2 = { \"a\": 1 }", true),
+            ("c.empty_a = []", true),
+            ("c.empty_d = {}", true),
+            ("c.empty_a = c.empty_d", false),
+            ("c.a1 = c.n", false),
+            ("c.d2 = c.n", false),
+        ] {
+            assert_eq!(eval_src(src), Value::defined(want), "{src}");
+            let neq = src.replacen(" = ", " != ", 1);
+            assert_eq!(eval_src(&neq), Value::defined(!want), "{neq}");
+        }
+        // Ordering comparisons on arrays and documents stay undefined.
+        assert!(eval_src("c.a1 < c.a3").is_undefined());
+        assert!(eval_src("c.d1 >= c.d2").is_undefined());
+    }
+
+    #[test]
+    fn eq_compares_object_ids_and_other_bson_types_by_value() {
+        let oid = |b: u8| Bson::ObjectId(bson::oid::ObjectId::from_bytes([b; 12]));
+        let bin = |b: u8| {
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![b],
+            })
+        };
+        assert!(values_equal(&oid(1), &oid(1)));
+        assert!(!values_equal(&oid(1), &oid(2)));
+        assert!(values_equal(&bin(1), &bin(1)));
+        assert!(!values_equal(&bin(1), &bin(2)));
+        assert!(!values_equal(&oid(1), &bin(1)));
+        assert!(!values_equal(&oid(1), &Bson::String("x".into())));
+        assert!(values_equal(
+            &Bson::Array(vec![oid(1)]),
+            &Bson::Array(vec![oid(1)])
+        ));
+        // Still not order-comparable.
+        assert_eq!(compare_values(&oid(1), &oid(1)), None);
+    }
+
+    #[test]
+    fn eq_keeps_nan_unequal_inside_arrays() {
+        let nans = Bson::Array(vec![Bson::Double(f64::NAN)]);
+        assert!(!values_equal(&nans, &nans));
+    }
+
+    #[test]
+    fn group_equality_is_by_value() {
+        fn d(b: impl Into<Bson>) -> Value {
+            Value::defined(b)
+        }
+        let arr = |v: Vec<Bson>| Value::Defined(Bson::Array(v));
+        // Distinct arrays, documents and ObjectIds are different groups.
+        assert!(!group_values_equal(
+            &arr(vec![Bson::Int32(1)]),
+            &arr(vec![Bson::Int32(2)])
+        ));
+        assert!(!group_values_equal(
+            &Value::Defined(Bson::Document(doc! { "a": 1 })),
+            &Value::Defined(Bson::Document(doc! { "a": 2 }))
+        ));
+        let oid = |b: u8| Value::Defined(Bson::ObjectId(bson::oid::ObjectId::from_bytes([b; 12])));
+        assert!(!group_values_equal(&oid(1), &oid(2)));
+        assert!(group_values_equal(&oid(3), &oid(3)));
+        // Equal values group, numbers coercing at any depth.
+        assert!(group_values_equal(&d(1_i32), &d(1.0)));
+        assert!(group_values_equal(
+            &arr(vec![Bson::Int32(1)]),
+            &arr(vec![Bson::Double(1.0)])
+        ));
+        assert!(group_values_equal(
+            &Value::Defined(Bson::Document(doc! { "a": 1, "b": 2 })),
+            &Value::Defined(Bson::Document(doc! { "b": 2_i64, "a": 1.0 }))
+        ));
+        // NaN groups with NaN (unlike `=`), at any depth; undefined with undefined.
+        assert!(group_values_equal(&d(f64::NAN), &d(-f64::NAN)));
+        assert!(group_values_equal(
+            &arr(vec![Bson::Double(f64::NAN)]),
+            &arr(vec![Bson::Double(f64::NAN)])
+        ));
+        assert!(!group_values_equal(&d(f64::NAN), &d(0.0)));
+        assert!(group_values_equal(&Value::Undefined, &Value::Undefined));
+        assert!(!group_values_equal(&Value::Undefined, &d(Bson::Null)));
+        // Different types never group.
+        assert!(!group_values_equal(&d(1), &d("1")));
+        assert!(!group_values_equal(
+            &arr(vec![]),
+            &Value::Defined(Bson::Document(doc! {}))
+        ));
     }
 
     /// `WHERE` comparisons keep NaN incomparable: the ordering rule above must

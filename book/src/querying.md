@@ -145,6 +145,8 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable: across domains `=` is false and `!=` is true, while `<`, `>`, `<=` and `>=` are undefined, so a `WHERE` with an ordering comparison across domains matches nothing (even under `NOT`). One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
+**Arrays and objects compare by value with `=` and `!=`**, as in Cosmos. Two arrays are equal when they hold equal elements in the same order; two objects are equal when they have the same fields with equal values, in any order. Numbers inside them compare by value too: `c.v = [1]` matches `[1.0]`, and `{a: 1, b: 2}` equals `{b: 2, a: 1}`. Other BSON values, such as an `ObjectId`, are equal when they are the same value. `<`, `>`, `<=` and `>=` on arrays and objects are undefined. `GROUP BY` uses the same equality, so each distinct array, object or `ObjectId` forms its own group.
+
 #### NaN
 
 Sorting and filtering treat `NaN` differently, on purpose:

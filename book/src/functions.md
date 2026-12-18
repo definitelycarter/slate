@@ -751,7 +751,7 @@ SELECT VALUE ARRAY_CONCAT(["backpacks", "daypacks"], ["hippacks"])
 ```
 
 ### `ARRAY_CONTAINS(arr, value[, partial])`
-Tests whether an array contains a value, comparing elements with numeric coercion and optionally matching objects by subset.
+Tests whether an array contains a value, comparing elements as `=` does (numbers by value, arrays and objects deeply) and optionally matching objects by subset.
 - **Returns:** Boolean; with a third argument of `true`, objects match partially (an element matches when it contains all of `value`'s fields, recursively).
 - **Example:** `ARRAY_CONTAINS(["a", 7], 7)` → `true`
 - **Index-accelerated** when the array argument is a field path with a multikey (`.[]`) index and the needle is a scalar literal: `ARRAY_CONTAINS(c.tags, "x")` over a `tags.[]` index plans as a multikey `IndexScan`, not a full scan. The 3-arg `partial` form is not accelerated (it matches more than the indexed elements). See [Plan Scenarios](./plan-scenarios.md).

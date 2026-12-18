@@ -1299,7 +1299,8 @@ fn from_container_alias_form() {
 fn implicit_equality_matches_documents_and_arrays_inside_arrays() {
     // `x = v OR ARRAY_CONTAINS(x, v)` (the Mongo implicit-equality idiom) is
     // fused into one compiled node; with a document or array `v` it must still
-    // compare array elements deeply, exactly as `ARRAY_CONTAINS` does.
+    // compare array elements deeply, exactly as `ARRAY_CONTAINS` does, and the
+    // `=` arm compares a document or array `x` deeply too (#70).
     let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
     let txn = db.begin(false).unwrap();
     db.collections().create("m").execute(&txn).unwrap();
@@ -1324,15 +1325,15 @@ fn implicit_equality_matches_documents_and_arrays_inside_arrays() {
     };
     assert_eq!(
         ids(r#"SELECT VALUE c._id FROM c WHERE c.a = {"x": 1} OR ARRAY_CONTAINS(c.a, {"x": 1})"#),
-        vec!["1"]
+        vec!["1", "3"]
     );
     assert_eq!(
         ids("SELECT VALUE c._id FROM c WHERE c.b = [3] OR ARRAY_CONTAINS(c.b, [3])"),
         vec!["2"]
     );
 
-    // The same predicate as a GROUP BY key (the third document's key is
-    // undefined: not an array, and documents don't compare equal with `=`).
+    // The same predicate as a GROUP BY key: the first document matches through
+    // `ARRAY_CONTAINS`, the third through `=`.
     let mut groups: Vec<Document> = db
         .collection("m")
         .query(
@@ -1347,9 +1348,8 @@ fn implicit_equality_matches_documents_and_arrays_inside_arrays() {
     assert_eq!(
         groups,
         vec![
-            doc! { "n": 1_i64 },
             doc! { "k": false, "n": 1_i64 },
-            doc! { "k": true, "n": 1_i64 },
+            doc! { "k": true, "n": 2_i64 },
         ]
     );
 }

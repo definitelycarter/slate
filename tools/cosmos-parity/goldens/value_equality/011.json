@@ -1,0 +1,8 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE c.id FROM c WHERE c.v = [{'a': 1, 'b': 2}]",
+  "result": [
+    "12",
+    "13"
+  ]
+}

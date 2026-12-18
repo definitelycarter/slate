@@ -28,6 +28,11 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 
 - **Type-identity tests** (`IS_STRING`, …) are strict by BSON type; `IS_INTEGER`
   is a value/range test (Cosmos semantics); comparison coerces numerics by value.
+- **Equality is by value**: `=`, `!=`, `IN` and `GROUP BY` compare arrays and
+  objects deeply (object fields in any order, numbers by value), as Cosmos does,
+  and other BSON values such as `ObjectId`s by value. Ordering comparisons on
+  arrays and objects are undefined. See
+  [Numbers and comparison](./querying.md#numbers-and-comparison).
 - **Number model:** every number is a 64-bit double, so math functions return a
   `Double` (`CEILING(0)` → `0.0`). The exceptions: `ABS` returns `Int64` for
   integer input (an `Int32` widens to `Int64`); `+`, `-`, `*` and `%` on two

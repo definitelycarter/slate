@@ -1,0 +1,7 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE [1] = [1.0]",
+  "result": [
+    true
+  ]
+}
