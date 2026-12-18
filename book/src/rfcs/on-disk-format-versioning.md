@@ -8,8 +8,8 @@
 > (`CATALOG_VERSION`, now 2 — v2 added vector-index config — store-level marker + a `#[serde(default)]`
 > `CollectionMeta.version`); a too-new store on disk refuses cleanly with the
 > typed `EngineError::UnsupportedFormatVersion`, which at the `Database` API
-> currently surfaces as `DbError::InvalidQuery` carrying its message
-> ([#77](https://github.com/definitelycarter/slate/issues/77)). The **record-format version is
+> surfaces as the matching `DbError::UnsupportedFormatVersion { format, found,
+> supported }` ([#77](https://github.com/definitelycarter/slate/issues/77)). The **record-format version is
 > design-reserved** (documented seam, no marker stamped — the tag byte stays the
 > backstop), per the scope discipline below. Surfaced in the same "what's missing
 > for a *proper embedded database*" survey as the

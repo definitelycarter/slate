@@ -57,6 +57,20 @@ pub enum DbError {
         /// (`"string"`, `"null"`, `"array"`, …).
         found: String,
     },
+    /// The store was written by a newer Slate: a persisted on-disk format is at
+    /// a version this binary doesn't understand, so
+    /// [`DatabaseBuilder::open`](crate::DatabaseBuilder::open) refuses it rather
+    /// than risk mis-reading it. Not retryable; open the store with a Slate
+    /// build that supports `found`. Nothing on disk was changed.
+    UnsupportedFormatVersion {
+        /// The format that is too new, by its registry name (`"catalog"`,
+        /// `"index_encoding"`).
+        format: &'static str,
+        /// The version recorded on disk.
+        found: u8,
+        /// The newest version of `format` this binary supports.
+        supported: u8,
+    },
 }
 
 impl fmt::Display for DbError {
@@ -113,6 +127,14 @@ impl fmt::Display for DbError {
                     Ok(())
                 }
             }
+            DbError::UnsupportedFormatVersion {
+                format,
+                found,
+                supported,
+            } => write!(
+                f,
+                "unsupported format version: the store's {format} format is version {found}, but this binary supports up to version {supported}; upgrade Slate to open this store"
+            ),
         }
     }
 }
@@ -195,6 +217,17 @@ impl From<slate_engine::EngineError> for DbError {
                 value,
                 existing_id,
             },
+            // A store written by a newer Slate is refused on open; callers
+            // need to tell "upgrade the binary" apart from a bad query.
+            slate_engine::EngineError::UnsupportedFormatVersion {
+                format,
+                found,
+                supported,
+            } => DbError::UnsupportedFormatVersion {
+                format,
+                found,
+                supported,
+            },
             other => DbError::InvalidQuery(other.to_string()),
         }
     }
@@ -263,6 +296,31 @@ mod tests {
             }
             other => panic!("expected InvalidDocument, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unsupported_format_version_maps_to_its_own_variant() {
+        // A too-new on-disk format must surface as its own typed variant, not
+        // fall through the wildcard to `InvalidQuery`.
+        let err = slate_engine::EngineError::UnsupportedFormatVersion {
+            format: "catalog",
+            found: 3,
+            supported: 2,
+        };
+        let mapped: DbError = err.into();
+        match &mapped {
+            DbError::UnsupportedFormatVersion {
+                format,
+                found,
+                supported,
+            } => assert_eq!((*format, *found, *supported), ("catalog", 3, 2)),
+            other => panic!("expected UnsupportedFormatVersion, got {other:?}"),
+        }
+        assert_eq!(
+            mapped.to_string(),
+            "unsupported format version: the store's catalog format is version 3, but this binary supports up to version 2; upgrade Slate to open this store"
+        );
+        assert!(!mapped.is_conflict());
     }
 
     #[test]

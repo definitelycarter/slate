@@ -1156,3 +1156,50 @@ fn unique_index_rejects_numerically_equal_values() {
         txn.rollback().unwrap();
     }
 }
+
+// ── Store written by a newer Slate ──────────────────────────────
+
+/// Stamp the store's `catalog` format marker (in the reserved `_sys_` column
+/// family) at `version`, as a newer Slate would have left it. The key is the
+/// on-disk layout from `slate-engine`'s `kv/formats.rs`.
+fn stamp_catalog_version<S: Store>(store: &S, version: u8) {
+    use slate_store::Transaction;
+    store.create_cf("_sys_").unwrap();
+    let txn = store.begin(false).unwrap();
+    let sys = txn.cf("_sys_").unwrap();
+    txn.put(&sys, b"m\x00catalog_version", &[version]).unwrap();
+    txn.commit().unwrap();
+}
+
+/// Opening a store whose catalog format is newer than this binary must fail
+/// with the typed `UnsupportedFormatVersion` (naming the format and both
+/// versions), not `InvalidQuery`, so a caller can tell "upgrade Slate" apart.
+fn check_newer_format_refuses_typed<S: Store + Send + Sync + 'static>(
+    make: fn() -> (S, Option<TempDir>),
+) {
+    let (store, _dir) = make();
+    stamp_catalog_version(&store, u8::MAX);
+    match DatabaseBuilder::new().open(store) {
+        Err(DbError::UnsupportedFormatVersion {
+            format,
+            found,
+            supported,
+        }) => {
+            assert_eq!(format, "catalog");
+            assert_eq!(found, u8::MAX);
+            assert!(supported < found, "supported {supported} >= found {found}");
+        }
+        Err(other) => panic!("expected UnsupportedFormatVersion, got {other:?}"),
+        Ok(_) => panic!("a store with a newer catalog format opened"),
+    }
+}
+
+#[test]
+fn newer_format_refuses_with_typed_error_memory() {
+    check_newer_format_refuses_typed(memory);
+}
+
+#[test]
+fn newer_format_refuses_with_typed_error_redb() {
+    check_newer_format_refuses_typed(redb);
+}

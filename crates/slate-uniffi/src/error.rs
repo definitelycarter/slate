@@ -44,6 +44,13 @@ pub enum SlateError {
     TypeMismatch {
         message: String,
     },
+    /// The store was written by a newer Slate: an on-disk format is at a version
+    /// this binary doesn't support, so opening it was refused and nothing was
+    /// changed. Upgrade to a Slate build that supports it. The message names the
+    /// format and both versions.
+    UnsupportedFormatVersion {
+        message: String,
+    },
 }
 
 impl fmt::Display for SlateError {
@@ -60,6 +67,7 @@ impl fmt::Display for SlateError {
                 write!(f, "resource limit exceeded: {message}")
             }
             SlateError::TypeMismatch { message } => write!(f, "{message}"),
+            SlateError::UnsupportedFormatVersion { message } => write!(f, "{message}"),
         }
     }
 }
@@ -101,6 +109,11 @@ impl From<DbError> for SlateError {
             err @ DbError::TypeMismatch { .. } => SlateError::TypeMismatch {
                 message: err.to_string(),
             },
+            err @ DbError::UnsupportedFormatVersion { .. } => {
+                SlateError::UnsupportedFormatVersion {
+                    message: err.to_string(),
+                }
+            }
         }
     }
 }
@@ -121,6 +134,20 @@ mod tests {
         match SlateError::from(err) {
             SlateError::TypeMismatch { message } => assert_eq!(message, want),
             other => panic!("expected TypeMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unsupported_format_version_keeps_its_own_variant_and_message() {
+        let err = DbError::UnsupportedFormatVersion {
+            format: "catalog",
+            found: 3,
+            supported: 2,
+        };
+        let want = err.to_string();
+        match SlateError::from(err) {
+            SlateError::UnsupportedFormatVersion { message } => assert_eq!(message, want),
+            other => panic!("expected UnsupportedFormatVersion, got {other:?}"),
         }
     }
 }

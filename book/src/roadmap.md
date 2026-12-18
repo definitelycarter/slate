@@ -63,7 +63,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **[On-Disk Format Versioning](./rfcs/on-disk-format-versioning.md)** — *v1 done.*
   The index-encoding version marker is generalised into a `_sys_` format registry
   (`index_encoding` + `catalog`); the catalog now carries a version with a
-  refuse-too-new gate and the typed `EngineError::UnsupportedFormatVersion` (which `Database` open currently surfaces as `DbError::InvalidQuery` with its message, [#77](https://github.com/definitelycarter/slate/issues/77)), so a newer
+  refuse-too-new gate and the typed `EngineError::UnsupportedFormatVersion` (which `Database` open surfaces as `DbError::UnsupportedFormatVersion { format, found, supported }`, and Swift as `SlateError.UnsupportedFormatVersion`), so a newer
   binary migrates an older store forward or refuses cleanly — never silently
   mis-reads. The record-blob version is design-reserved (seam in place, the tag
   byte stays the backstop) until a second record format needs it.
