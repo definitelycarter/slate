@@ -258,9 +258,10 @@ an index) so it streams instead of materializing.
 **Scope.** A per-query override (`.deadline(..)` / `.materialization_cap(..)`) exists
 only on the read builders. Writes have no override but inherit the database-wide
 limits, so a default deadline still bounds an update or delete over a full scan. The
-store-level `delete_range` is not deadline-checked, and on redb neither limit covers
-the copy a scan makes inside a write transaction (see
-[Storage](./architecture-storage.md#implementation-redb-redbstore)). Input-size limits (max document / key /
+store-level `delete_range` is not deadline-checked. Reads a query makes inside a
+write transaction are covered on every backend: redb reads those scans in chunks
+(see [Storage](./architecture-storage.md#implementation-redb-redbstore)), so
+`LIMIT`, the deadline and the cap see them as they go. Input-size limits (max document / key /
 value size → `DbError::TooLarge`, [#36](https://github.com/definitelycarter/slate/issues/36))
 and a rows-*examined* cap ([#37](https://github.com/definitelycarter/slate/issues/37))
 are designed in the [Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md)
