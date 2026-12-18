@@ -207,8 +207,8 @@ element to null, which Slate can't do yet ([#53](https://github.com/definitelyca
 ```
 Type-preserving numeric increment — desugars to [`INC(c.field, delta)`](./functions.md#inccurrent-delta).
 Unlike SQL `+` (which widens to double), `$inc` keeps the field's integer type, and
-a missing field starts from zero. The amount must be a number, and so must the
-stored value: `$inc` on a string, bool, null or any other non-number is a type
+a missing field starts from zero. The amount must be an int, long or double (a
+Decimal128 amount is rejected), and the stored value must be a number: `$inc` on a string, bool, null or any other non-number is a type
 mismatch. Overflowing an Int64 isn't handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
 
 ### `$push` / `$lpush`
@@ -281,8 +281,10 @@ mismatch; MongoDB supports it (`1.5` → `2.5`). Slate's `INC` handles int, long
 and double only.
 
 **Known difference:** an update whose operators touch the same field, or a field and
-a path inside it (`{ "$set": { "d": 5 }, "$inc": { "d.e": 1 } }`), is accepted, and
-the result depends on operator order; MongoDB rejects it as a conflict
+a path inside it, is not rejected as a conflict the way MongoDB rejects it. The
+operators are applied in order, so the result depends on that order, and a later
+operator can fail on the value an earlier one wrote:
+`{ "$set": { "d": 5 }, "$inc": { "d.e": 1 } }` is a type mismatch on `d`
 ([#64](https://github.com/definitelycarter/slate/issues/64)).
 
 The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still

@@ -5,12 +5,12 @@
 > trigger resolvers landing on the bundle) shipped with the
 > [Native Functions RFC](./native-functions.md) (see Migration / sequencing).
 > Extracted from the design discussion around the
-> [Native Functions RFC](./native-functions.md). On `main`, each per-query
+> [Native Functions RFC](./native-functions.md). Before this RFC, each per-query
 > capability — SQL `@`-params, the `RAND()` source, the injected `$now` clock, the
-> watch-capture sink — is threaded **individually** through the execution stack.
-> This RFC bundles them so the *next* scoped capability (a UDF resolver, then
-> Lua-UDF context, triggers, validators) is a one-field change rather than a
-> re-thread, and sources a query's collection **scope** from the plan (which
+> watch-capture sink — was threaded **individually** through the execution stack.
+> This RFC bundled them into `ExecEnv`, so each later scoped capability (a UDF
+> resolver, triggers, validators) was a one-field change rather than a
+> re-thread, and sourced a query's collection **scope** from the plan (which
 > already encodes it) instead of from the call site.
 >
 > **This landed first — before the native-function work.** The native-UDF spike

@@ -20,7 +20,7 @@
 > It never answered *is my data protected if someone reads the file*. For a database
 > that embeds in a native app on a user's device, the on-disk file is exactly what
 > an attacker with device or backup access reads. There was zero coverage before this
-> RFC, and the default backend (redb) has no native cipher. This RFC's job was to
+> RFC, and the pure-Rust on-disk backend (redb) has no native cipher. This RFC's job was to
 > **decide the layer and document the guarantee** before writing any crypto — the
 > right answer for an *indexed* store is not the obvious one.
 

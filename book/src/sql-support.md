@@ -74,8 +74,9 @@ and `RAND()` can't be answered from the row data, so they read from sources the
 host injects when it opens the database — there is no syscall in the evaluator,
 which keeps the query path wasm-clean. They differ in shape:
 
-- **The clock** is a *static* value: captured once per transaction and threaded
-  through as the `$now` parameter, so every `GETCURRENT*` call in a query agrees.
+- **The clock** is a *static* value: read once when the transaction begins and
+  carried to the evaluator in the execution environment (not as a query
+  parameter), so every `GETCURRENT*` call in a transaction agrees.
   Injected via `DatabaseBuilder::with_clock` (native default: `SystemTime::now()`).
 - **`RAND()`** returns a *fresh* `Double` in `[0, 1)` on every call — it takes a
   *callable*, not a value — so two `RAND()`s in one query need not agree. Injected

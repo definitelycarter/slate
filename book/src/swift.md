@@ -70,7 +70,8 @@ Generated bindings are gitignored — regenerate them after building with your c
 
 ### 4. Create an XCFramework
 
-Bundle the static libraries for each target into an XCFramework:
+Bundle the two iOS static libraries (device and simulator) into an XCFramework.
+This builds an iOS-only framework; the macOS library from step 2 is not included:
 
 ```bash
 xcodebuild -create-xcframework \

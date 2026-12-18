@@ -72,7 +72,8 @@ Phase 1 is the scalar-component case of the design below:
 ### Remaining
 
 - **Multikey components.** Phase 1 rejects `[]` components at creation; compound
-  multikey fan-out is future work (see the [Multikey RFC](./multikey-indexes.md)).
+  multikey fan-out is future work (see the [Multikey RFC](./multikey-indexes.md),
+  [#39](https://github.com/definitelycarter/slate/issues/39)).
 - **SQL `CREATE INDEX` grammar.** Indexes stay programmatic; a SQL surface for
   index creation is not planned for now.
 

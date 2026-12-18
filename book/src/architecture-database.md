@@ -313,12 +313,14 @@ metric, element width), and the validator / trigger / UDF bindings as
 `BindingDef { name, func }` pairs. Native code is never dumped: the importing
 process registers the same functions, and a binding whose target is missing is
 recreated anyway and reported by `dangling_bindings()` (a dangling validator or
-trigger blocks writes, as for any unresolved binding). Bindings are recreated after
-the documents load, so dumped documents are not re-validated and triggers do not
-re-fire. Version-1 dumps (index identities + unique subset only) still import.
+trigger blocks writes, as for any unresolved binding). For a collection the import
+creates, bindings are recreated after its documents load, so those documents are
+not re-validated and triggers do not re-fire. An existing target collection is
+reused as is: the manifest's definition and bindings are not applied, and the
+collection's own validators and triggers run on the imported documents. Version-1 dumps (index identities + unique subset only) still import.
 
-Scope is whole-DB or per-collection in both directions. Collision behavior on an
-existing target is `OnCollision::Error` (default) / `Overwrite` / `Skip`. The BSON
+Scope is whole-DB or per-collection in both directions. `OnCollision::Error` (default) /
+`Overwrite` / `Skip` decides what happens to a document whose `_id` already exists. The BSON
 canonical format is lossless — ObjectId, DateTime, and Decimal128 survive a
 round-trip. Public types (`Manifest`, `CollectionDef`, `IndexDef`, `BindingDef`, `ExportOptions`,
 `ImportOptions`, `ExportReport`, `ImportReport`, `OnCollision`) are re-exported
@@ -351,5 +353,5 @@ const docs = db.find("users", { name: "Alice" });
 - **JS-native interface** — `JsValue` in/out via `serde-wasm-bindgen`. No `Uint8Array` encoding required.
 - **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count.
 - **MemoryStore only** — no filesystem access on wasm32. Persistent storage (OPFS, IndexedDB) is future work.
-- **Clock injection** — uses `Date.now()` via `js_sys` since `SystemTime::now()` panics on wasm32. Injected through `DatabaseBuilder::with_clock()`.
-- **No native runtime deps** — `slate-db` is pulled with `default-features = false`, excluding the native PRNG/TTL pieces (`rand`/`getrandom`, which don't target wasm32). Triggers, validators, and UDFs are native Rust functions with no embedded VM, so they cross to wasm with no extra wiring — the host registers closures via `with_trigger` / `with_validator` / `with_udf` like any other build. The `wasm32-unknown-unknown` build of this crate is guarded in CI.
+- **Clock injection** — uses `Date.now()` via `js_sys` since `SystemTime::now()` panics on wasm32. Injected through `DatabaseBuilder::with_clock()`; `RAND()` likewise gets `Math.random` through `with_rand()`.
+- **No native runtime deps** — `slate-db` is pulled with `default-features = false`, excluding the native PRNG/TTL pieces (`rand`/`getrandom`, which don't target wasm32). Triggers, validators, and UDFs are native Rust functions with no embedded VM, so `slate-db` compiles to wasm32 with them intact — a Rust crate built for wasm registers them via `with_trigger` / `with_validator` / `with_udf` like any other build. The `SlateDb` JS binding doesn't expose hook registration yet. The `wasm32-unknown-unknown` build of this crate is guarded in CI.

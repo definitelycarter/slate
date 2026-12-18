@@ -214,7 +214,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   aggregates (incl. `ARRAY_AGG`/`COLLECT`), `DOCUMENTID`, and subqueries shipped.
   Vector search shipped (flat index — see Indexing); full-text remains (needs its index).
 - **[Collect Node](./rfcs/collect-node.md)** — *proposed* ([#45](https://github.com/definitelycarter/slate/issues/45)). Make plan materialization
-  points explicit; asymmetric `IndexMerge(And)`.
+  points explicit (a `Collect` node that shows where `Sort`/`IndexMerge`/`Distinct` buffer).
 - **Plan Inspection (EXPLAIN / EXPLAIN ANALYZE)** — *done.* `Plan::explain()` /
   the `.explain(&txn)` terminal render the logical operator tree; REPL `.explain`. Runtime
   stats now ship too: the `.analyze(&txn)` terminal (REPL `.explain analyze`)
