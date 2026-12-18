@@ -133,86 +133,96 @@ fn check_expr(expr: &Expression, scope: &[&str]) -> Result<(), PlanError> {
 /// the same point triggers/validators resolve. The native name itself is looked
 /// up later, in the executor's bag.
 pub fn validate_udfs(query: &Query, udfs: &HashMap<String, String>) -> Result<(), PlanError> {
-    check_query_udfs(query, udfs)
+    check_query_udfs(query, &|name| udfs.contains_key(name)).map_err(|name| PlanError {
+        message: format!("user-defined function `udf.{name}` is not bound on this collection"),
+    })
 }
 
-fn check_query_udfs(query: &Query, udfs: &HashMap<String, String>) -> Result<(), PlanError> {
+/// The name of the first `udf.NAME` call anywhere in `expr` (including inside
+/// function arguments and subqueries), or `None` if it calls no UDF. For
+/// surfaces that cannot resolve UDFs at all, such as a watch filter.
+pub fn find_udf(expr: &Expression) -> Option<&str> {
+    check_expr_udfs(expr, &|_| false).err()
+}
+
+/// The UDF walker shared by [`validate_udfs`] and [`find_udf`]: fails with the
+/// name of the first `udf.NAME` reference for which `is_bound` is false.
+fn check_query_udfs<'a>(query: &'a Query, is_bound: &dyn Fn(&str) -> bool) -> Result<(), &'a str> {
     if let Some(from) = &query.from {
         if let FromSource::Array { array, .. } = &from.source {
-            check_expr_udfs(array, udfs)?;
+            check_expr_udfs(array, is_bound)?;
         }
         for join in &from.joins {
-            check_expr_udfs(&join.array, udfs)?;
+            check_expr_udfs(&join.array, is_bound)?;
         }
     }
     match &query.select {
         SelectClause::Star => {}
-        SelectClause::Value(e) => check_expr_udfs(e, udfs)?,
+        SelectClause::Value(e) => check_expr_udfs(e, is_bound)?,
         SelectClause::Projections(items) => {
             for it in items {
-                check_expr_udfs(&it.expr, udfs)?;
+                check_expr_udfs(&it.expr, is_bound)?;
             }
         }
     }
     if let Some(f) = &query.filter {
-        check_expr_udfs(f, udfs)?;
+        check_expr_udfs(f, is_bound)?;
     }
     for k in &query.group_by {
-        check_expr_udfs(k, udfs)?;
+        check_expr_udfs(k, is_bound)?;
     }
     if let Some(having) = &query.having {
-        check_expr_udfs(having, udfs)?;
+        check_expr_udfs(having, is_bound)?;
     }
     for o in &query.order_by {
-        check_expr_udfs(&o.expr, udfs)?;
+        check_expr_udfs(&o.expr, is_bound)?;
     }
     Ok(())
 }
 
-fn check_expr_udfs(expr: &Expression, udfs: &HashMap<String, String>) -> Result<(), PlanError> {
+fn check_expr_udfs<'a>(
+    expr: &'a Expression,
+    is_bound: &dyn Fn(&str) -> bool,
+) -> Result<(), &'a str> {
     match expr {
         Expression::Udf { name, args } => {
-            if !udfs.contains_key(name) {
-                return Err(PlanError {
-                    message: format!(
-                        "user-defined function `udf.{name}` is not bound on this collection"
-                    ),
-                });
+            if !is_bound(name) {
+                return Err(name);
             }
             for a in args {
-                check_expr_udfs(a, udfs)?;
+                check_expr_udfs(a, is_bound)?;
             }
             Ok(())
         }
         Expression::Function { args, .. } | Expression::Array(args) => {
             for a in args {
-                check_expr_udfs(a, udfs)?;
+                check_expr_udfs(a, is_bound)?;
             }
             Ok(())
         }
         Expression::Member { base, .. } | Expression::PathGet { base, .. } => {
-            check_expr_udfs(base, udfs)
+            check_expr_udfs(base, is_bound)
         }
         Expression::Index { base, index } => {
-            check_expr_udfs(base, udfs)?;
-            check_expr_udfs(index, udfs)
+            check_expr_udfs(base, is_bound)?;
+            check_expr_udfs(index, is_bound)
         }
-        Expression::Unary { expr, .. } => check_expr_udfs(expr, udfs),
+        Expression::Unary { expr, .. } => check_expr_udfs(expr, is_bound),
         Expression::Binary { lhs, rhs, .. } => {
-            check_expr_udfs(lhs, udfs)?;
-            check_expr_udfs(rhs, udfs)
+            check_expr_udfs(lhs, is_bound)?;
+            check_expr_udfs(rhs, is_bound)
         }
         Expression::MultikeyEq { base, value, .. } => {
-            check_expr_udfs(base, udfs)?;
-            check_expr_udfs(value, udfs)
+            check_expr_udfs(base, is_bound)?;
+            check_expr_udfs(value, is_bound)
         }
         Expression::Object(fields) => {
             for (_, v) in fields {
-                check_expr_udfs(v, udfs)?;
+                check_expr_udfs(v, is_bound)?;
             }
             Ok(())
         }
-        Expression::Subquery { query, .. } => check_query_udfs(query, udfs),
+        Expression::Subquery { query, .. } => check_query_udfs(query, is_bound),
         Expression::Literal(_)
         | Expression::Value(_)
         | Expression::Identifier(_)
@@ -364,5 +374,46 @@ pub(crate) fn contains_aggregate(expr: &Expression) -> bool {
         Expression::Object(fields) => fields.iter().any(|(_, v)| contains_aggregate(v)),
         Expression::Array(items) => items.iter().any(contains_aggregate),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filter(sql: &str) -> Expression {
+        slate_sql::parse(sql).unwrap().filter.unwrap()
+    }
+
+    #[test]
+    fn find_udf_reports_the_first_call_anywhere_in_the_tree() {
+        assert_eq!(
+            find_udf(&filter("SELECT * FROM c WHERE udf.f(c.x) = 1")),
+            Some("f")
+        );
+        assert_eq!(
+            find_udf(&filter("SELECT * FROM c WHERE ABS(udf.g(c.x)) = 1")),
+            Some("g")
+        );
+        assert_eq!(
+            find_udf(&filter(
+                "SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags WHERE udf.h(t))"
+            )),
+            Some("h")
+        );
+        assert_eq!(
+            find_udf(&filter(
+                "SELECT * FROM c WHERE c.a > 1 AND [1, udf.k(c.b)][1] = 2"
+            )),
+            Some("k")
+        );
+    }
+
+    #[test]
+    fn find_udf_is_none_without_a_udf_call() {
+        assert_eq!(
+            find_udf(&filter("SELECT * FROM c WHERE ABS(c.x) = 1 AND c.udf = 2")),
+            None
+        );
     }
 }

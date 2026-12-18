@@ -23,9 +23,10 @@
 > function)**.
 >
 > UDFs run in every query position, including `ORDER BY`, `GROUP BY`, aggregates and
-> `UNWIND` ([#46](https://github.com/definitelycarter/slate/issues/46), done). Still open: a `udf.*` call in a watch filter never
-> resolves, because watch filters compile without the collection's bindings
-> ([#87](https://github.com/definitelycarter/slate/issues/87)).
+> `UNWIND` ([#46](https://github.com/definitelycarter/slate/issues/46), done). A `udf.*` call in a watch filter is rejected at
+> registration, because watch filters compile without the collection's bindings
+> ([#87](https://github.com/definitelycarter/slate/issues/87)); running UDFs in
+> watches is a follow-up.
 
 ## Summary
 

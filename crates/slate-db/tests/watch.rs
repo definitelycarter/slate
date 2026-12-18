@@ -10,7 +10,8 @@ use common::*;
 use std::sync::{Arc, Mutex};
 
 use bson::{Bson, doc};
-use slate_db::{ChangeEvent, Database, WatchStream};
+use slate_db::v2::UdfFunction;
+use slate_db::{ChangeEvent, Database, DatabaseBuilder, DbError, UdfError, Value, WatchStream};
 use slate_store::MemoryStore;
 
 const SENSORS: &str = "sensors";
@@ -431,6 +432,135 @@ fn rejected_clauses_are_errors_at_registration() {
             .watch(noop)
             .is_ok()
     );
+}
+
+// ── UDFs in a watch filter ───────────────────────────────────
+//
+// A watch compiles its filter without the UDF bag or the collection's
+// bindings, so a `udf.*` call could never resolve and the watch would silently
+// never fire. Registration rejects it instead, even when the UDF is registered
+// and bound on the collection.
+
+/// `ident(x)` = `x`, unchanged.
+fn ident(args: &[Value]) -> Result<Value, UdfError> {
+    Ok(args.first().cloned().unwrap_or(Value::Undefined))
+}
+
+/// A database with `ident` registered and bound on `SENSORS`.
+fn db_with_bound_udf() -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new()
+        .with_udf("ident", ident)
+        .open(MemoryStore::new())
+        .unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create(SENSORS).execute(&txn).unwrap();
+    db.collection(SENSORS)
+        .functions()
+        .create("ident", UdfFunction::from_name("ident"))
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+fn assert_udf_rejected<T>(result: Result<T, DbError>, name: &str) {
+    match result {
+        Err(DbError::InvalidQuery(msg)) => assert!(
+            msg.contains(&format!("udf.{name}")) && msg.contains("watch filter"),
+            "unexpected message: {msg}"
+        ),
+        Err(other) => panic!("expected an InvalidQuery error, got {other:?}"),
+        Ok(_) => panic!("expected registration to fail for udf.{name}"),
+    }
+}
+
+#[test]
+fn watch_with_udf_in_where_is_rejected_at_registration() {
+    let db = db_with_bound_udf();
+    // The same query runs fine as a normal query, so the UDF is usable here.
+    let txn = db.begin(false).unwrap();
+    db.collection(SENSORS)
+        .insert_one(doc! { "_id": "a", "g": 5 })
+        .execute(&txn)
+        .unwrap();
+    let rows: Vec<bson::Document> = db
+        .collection(SENSORS)
+        .query("SELECT * FROM c WHERE udf.ident(c.g) = 5")
+        .iter(&txn)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    txn.commit().unwrap();
+
+    let noop = |_: &[ChangeEvent]| {};
+    assert_udf_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE udf.ident(c.g) = 5")
+            .watch(noop),
+        "ident",
+    );
+}
+
+#[test]
+fn watch_with_nested_udf_is_rejected_at_registration() {
+    let db = db_with_bound_udf();
+    let noop = |_: &[ChangeEvent]| {};
+    // Inside a built-in function's arguments.
+    assert_udf_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE ABS(udf.ident(c.g)) = 5")
+            .watch(noop),
+        "ident",
+    );
+    // Deeper in a boolean tree.
+    assert_udf_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE c.g > 0 AND NOT (udf.ident(c.g) < 3)")
+            .watch(noop),
+        "ident",
+    );
+    // Inside a subquery.
+    assert_udf_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags WHERE udf.ident(t) = 1)")
+            .watch(noop),
+        "ident",
+    );
+    // An unbound name is rejected the same way.
+    assert_udf_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE udf.missing(c.g) = 5")
+            .watch(noop),
+        "missing",
+    );
+}
+
+#[test]
+fn stream_with_udf_is_rejected_at_registration() {
+    let db = db_with_bound_udf();
+    assert_udf_rejected(
+        db.collection(SENSORS)
+            .query("SELECT * FROM c WHERE ABS(udf.ident(c.g)) = 5")
+            .stream(),
+        "ident",
+    );
+}
+
+#[test]
+fn watch_without_udf_still_fires_on_a_udf_database() {
+    let db = db_with_bound_udf();
+    let (batches, cb) = collector();
+    let _handle = db
+        .collection(SENSORS)
+        .query("SELECT * FROM c WHERE ABS(c.g) = 5")
+        .watch(cb)
+        .unwrap();
+    insert(&db, doc! { "_id": "a", "g": -5 });
+    match only_event(&batches) {
+        ChangeEvent::Insert { doc } => assert_eq!(doc.get_i32("g").unwrap(), -5),
+        other => panic!("expected Insert, got {other:?}"),
+    }
 }
 
 // ── BSON-filter watch (`db.watch`) ───────────────────────────
