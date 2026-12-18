@@ -238,7 +238,8 @@ fn eval_unary(op: UnaryOp, v: Value) -> Value {
     match (op, v) {
         (UnaryOp::Not, Value::Defined(Bson::Boolean(b))) => Value::Defined(Bson::Boolean(!b)),
         (UnaryOp::Neg, Value::Defined(b)) => match as_number(&b) {
-            Some(Num::Int(i)) => Value::Defined(Bson::Int64(-i)),
+            // `-i64::MIN` overflows; undefined, like the checked `+`/`-`/`*`.
+            Some(Num::Int(i)) => int_or_undef(i.checked_neg()),
             Some(Num::Float(f)) => Value::Defined(Bson::Double(-f)),
             None => Value::Undefined,
         },
@@ -456,7 +457,9 @@ pub(crate) fn arith(op: BinOp, a: Num, b: Num) -> Value {
             if *y == 0 {
                 Value::Undefined
             } else {
-                Value::Defined(Bson::Int64(x % y))
+                // `i64::MIN % -1` overflows in Rust but is mathematically 0,
+                // and `wrapping_rem` returns exactly that.
+                Value::Defined(Bson::Int64(x.wrapping_rem(*y)))
             }
         }
         (BinOp::Add, _, _) => Value::Defined(Bson::Double(num_f64(&a) + num_f64(&b))),
@@ -621,6 +624,35 @@ mod tests {
             eval_with(&parse_expr("-c.n"), "c", &doc),
             Value::defined(-5_i64)
         );
+    }
+
+    /// `i64::MIN % -1` overflows in Rust; SQL `%` must return the exact
+    /// result, 0, not panic (#86). Run as a debug test so a panic fails it.
+    #[test]
+    fn integer_mod_does_not_overflow() {
+        let doc = bson!({ "min": i64::MIN });
+        let eval_src = |src: &str| eval_with(&parse_expr(src), "c", &doc);
+        assert_eq!(eval_src("c.min % -1"), Value::defined(0_i64));
+        assert_eq!(
+            eval_src("(-9223372036854775807 - 1) % -1"),
+            Value::defined(0_i64)
+        );
+        assert_eq!(eval_src("c.min % 1"), Value::defined(0_i64));
+        assert_eq!(eval_src("c.min % 10"), Value::defined(-8_i64));
+        assert_eq!(eval_src("7 % -1"), Value::defined(0_i64));
+        assert_eq!(eval_src("-7 % 3"), Value::defined(-1_i64));
+        assert!(eval_src("7 % 0").is_undefined());
+        assert!(eval_src("c.min % 0").is_undefined());
+    }
+
+    /// `-i64::MIN` overflows; undefined, like integer `+`/`-`/`*` overflow.
+    #[test]
+    fn integer_negation_overflow_is_undefined() {
+        let doc = bson!({ "min": i64::MIN, "max": i64::MAX });
+        let eval_src = |src: &str| eval_with(&parse_expr(src), "c", &doc);
+        assert!(eval_src("-c.min").is_undefined());
+        assert!(eval_src("-(-9223372036854775807 - 1)").is_undefined());
+        assert_eq!(eval_src("-c.max"), Value::defined(-i64::MAX));
     }
 
     // ── order_bson: a total order, NaN lowest among numbers (#67) ──
