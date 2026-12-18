@@ -1,25 +1,33 @@
 # RFC: Execution Context (env bundle & plan-derived scope)
 
-> **Status: shipped — all steps landed.** Steps 1–2 (the env bundle +
-> plan-derived scope) are on `main`; steps 3–4 (the per-query udf / validator /
-> trigger resolvers landing on the bundle) shipped with the
-> [Native Functions RFC](./native-functions.md) (see Migration / sequencing).
+> **Status: steps 1–2 shipped; steps 3–4 not done.** Steps 1–2 (the `ExecEnv`
+> bundle; nodes take `ExecEnv`) are on `main`, and the udf / validator / trigger
+> capabilities then landed on the bundle with the
+> [Native Functions RFC](./native-functions.md). Step 3 (`plan.container()`,
+> executor-derived scope) and the optional step 4 (`TxnEnv` on the `Transaction`)
+> were not done: `Plan::Query` carries no container, and slate-db still passes
+> `udf_bindings(cf, collection)` into the env.
 > Extracted from the design discussion around the
-> [Native Functions RFC](./native-functions.md). On `main`, each per-query
+> [Native Functions RFC](./native-functions.md). Before this RFC, each per-query
 > capability — SQL `@`-params, the `RAND()` source, the injected `$now` clock, the
-> watch-capture sink — is threaded **individually** through the execution stack.
-> This RFC bundles them so the *next* scoped capability (a UDF resolver, then
-> Lua-UDF context, triggers, validators) is a one-field change rather than a
-> re-thread, and sources a query's collection **scope** from the plan (which
-> already encodes it) instead of from the call site.
+> watch-capture sink — was threaded **individually** through the execution stack.
+> This RFC bundled them into `ExecEnv`, so each later scoped capability (a UDF
+> resolver, triggers, validators) was a one-field change rather than a
+> re-thread. It also proposed sourcing a query's collection **scope** from the plan
+> instead of the call site (step 3, not done).
 >
 > **This landed first — before the native-function work.** The native-UDF spike
 > (which threaded a UDF resolver, used as the running example below) was set aside
 > as a reference donor, *not* shipped to `main`; so the bundle was built on the
 > four capabilities that were already on `main`, and the native-function
 > capabilities (udf, validator, trigger) then landed **on** it — one field each —
-> resolving at plan-build. The udf-resolver examples below show the shape udf
-> takes on the bundle.
+> with their bindings resolved at plan-build and the native code looked up when
+> the query runs (for a UDF, each time a node compiles its expressions).
+>
+> **The sections below are the original design, kept as history.** Where they
+> differ from the code (a `pool`/`VmPool` field, `ResolvedHook` lists, a resolver
+> seam), the code wins: see `crates/slate-executor/src/env.rs` for today's
+> `ExecEnv`.
 
 ## Summary
 
@@ -43,7 +51,7 @@ Two moves remove the tax:
    beside the plan. It should come *from* the plan, so `cf/collection` never
    crosses the `db → executor` handoff.
 
-## The layers today
+## The layers before this RFC (historical)
 
 The UDF resolver travels this chain (every other per-query capability travels a
 parallel one):
@@ -142,7 +150,7 @@ That translation is exactly the work the `Cursor` does today across four
 `.with_*` calls — collected into one constructor:
 
 ```rust
-// today, at each cursor build:
+// before this RFC, at each cursor build:
 Executor::with_pool_and_params(txn.engine_txn(), txn.pool(), params)
     .with_rand(txn.exec_rand())
     .with_watch(txn.watch_sink().cloned())
@@ -291,10 +299,12 @@ which we don't. Each registry picks live vs snapshot; the env is agnostic.
 
 Each step is independently shippable and green; land them **first**, before the
 native-function work, so those capabilities land on the bundle instead of
-re-threading — step 3 is also what lets UDF resolution resolve at plan-build:
+re-threading (step 3 is what would let UDF scoping come from the plan rather than the
+call site):
 
-1. **`ExecEnv` in slate-executor. ✅ shipped.** Introduce the struct; make
-   `.with_*` delegate to it (`Executor::with_env(txn, env)` + builders as sugar).
+1. **`ExecEnv` in slate-executor. ✅ shipped.** Introduce the struct, with
+   the `.with_*` builders on `ExecEnv` itself (`Executor::with_env(txn, env)`;
+   `Executor::new(txn)` is an empty env).
    Mechanical, no behavior change. The transaction stays a **peer** field on the
    `Executor`, not inside `ExecEnv` (so the bundle needs no engine type
    parameter); `container` is deferred to step 3.
@@ -304,16 +314,16 @@ re-threading — step 3 is also what lets UDF resolution resolve at plan-build:
    build a `RowEnv` from it — **no separate node-env type**. Node/bench call
    sites switch from `None, None` to `ExecEnv::new()`. Net simplification (−61
    lines); `udf` later is one bundle field, not a node-signature change.
-3. **`plan.container()` + executor-derived scope.** Stamp the container at
-   lowering; change the resolver seam to unscoped; move UDF scoping into the
-   executor using `plan.container()`. Removes `cf/collection` from the db→executor
+3. **`plan.container()` + executor-derived scope. Not done.** Stamp the container at
+   lowering and have the executor derive the collection's UDF bindings from
+   `plan.container()`, so slate-db stops passing `udf_bindings(cf, collection)`. Removes `cf/collection` from the db→executor
    handoff. (Touches the `raw_matches_owned` differential test in slate-eval.)
-4. **`Services`/`TxnEnv` on the `Transaction`** (optional, last). Bundle the
+4. **`Services`/`TxnEnv` on the `Transaction`** (optional, last). **Not done.** Bundle the
    txn's capability fields; `wrap_txn` clones one value. Highest payoff once the
    txn carries many capabilities (post triggers/validators).
 
-The `Cursor` holding `&Transaction` + scope (rather than the engine txn +
-pre-extracted fields) is the enabling change for steps 1 and 3.
+Step 1 shipped with the `Cursor` holding the engine txn plus a prebuilt `ExecEnv`
+(built by `Transaction::exec_env`); step 3 would still need the scope taken from the plan.
 
 ## Alternatives considered
 
@@ -333,12 +343,15 @@ pre-extracted fields) is the enabling change for steps 1 and 3.
 
 ## Open questions
 
+> **Resolved by the shipped implementation** (kept for history): `ExecEnv`
+> lives in `crates/slate-executor/src/env.rs`, and `VmPool` went away with
+> `slate-vm`.
+
 - Does `container` live as a field on `Plan::Query` or on a thin `Plan` wrapper
   struct so all variants expose `container()` uniformly (writes already carry
   one)?
-- Resolver-seam change (`resolve` gains `cf, collection`) touches `slate-value`
-  and the `slate-eval` owned/raw differential — confirm both evaluators and the
-  mock resolver in tests move together.
+- ~~Resolver-seam change~~ — obsolete: there is no resolver seam; UDF lookup is the
+  collection's bindings, then the database-scoped `UdfBag`.
 - `ExecEnv<'txn>` borrows `pool: &VmPool` and holds `Rc` capabilities; confirm
   the single lifetime parameter is enough (it should be — everything else is
   owned/shared).

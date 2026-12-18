@@ -2,8 +2,10 @@
 
 > **Status: implemented.** Extracted from the roadmap; the [roadmap](../roadmap.md)
 > tracks status at a glance.
+>
+> **Remaining work is tracked in** [#20](https://github.com/definitelycarter/slate/issues/20), [#40](https://github.com/definitelycarter/slate/issues/40).
 
-Single-field unique indexes enforce that no two live documents share the same value for a field. Created via `create_unique_index(cf, collection, field)` (or `create_index_with_options` with `IndexOptions { unique: true }`); violations surface as `UniqueViolation { index, value, existing_id }`.
+Single-field unique indexes enforce that no two live documents share the same value for a field. Created via `collection(..).indexes().create(path, IndexOptions::unique())`; violations surface as `UniqueViolation { index, value, existing_id }`.
 
 ## Design: dual index format
 
@@ -56,5 +58,5 @@ A unique value owned by a document that has expired via TTL but not yet been pur
 ## Follow-ups
 
 - **Planner point-get** — equality on a unique field has at most one match. The planner can read the `u` key directly (one point-get, doc_id straight from the entry value) instead of a prefix scan over the `i` keyspace, then a single `ReadRecord`. Purely additive; the `i` scan path stays the fallback. An expired owner's `u` entry resolves to a doc_id whose record `ReadRecord` filters out, so the lookup correctly returns no row. **Gated on the numeric collapse above:** while the `u` key is still per-`(type, value)` and the `i` index collapses numerics to f64, switching an equality plan from the `i` scan to the `u` point-get would change which rows match across numeric types. This optimization lands with (or after) the [numeric collapse](#numeric-uniqueness-across-types), which removes the divergence; it must not ship before then, or equality on a unique numeric field becomes path-dependent.
-- **Compound unique** — uniqueness over a *combination* of paths (e.g. `(org_id, email)`); see [Compound Indexes](./compound-indexes.md).
-- **Multikey unique** — uniqueness across array elements; see [Multikey (Array) Indexes](./multikey-indexes.md).
+- ~~**Compound unique**~~ — *shipped*: uniqueness over a combination of paths (e.g. `(org_id, email)`); see [Compound Indexes](./compound-indexes.md).
+- **Multikey unique** ([#40](https://github.com/definitelycarter/slate/issues/40)) — uniqueness across array elements; see [Multikey (Array) Indexes](./multikey-indexes.md).

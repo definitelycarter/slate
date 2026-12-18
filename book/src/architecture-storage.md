@@ -4,7 +4,7 @@
 
 ### Overview
 
-The store is a dumb, schema-unaware key-value storage layer. It stores and retrieves raw bytes within column-family-scoped transactions. It knows nothing about records, collections, or query optimization — those are higher-level concerns handled by `slate-db`.
+The store is a dumb, schema-unaware key-value storage layer. It stores and retrieves raw bytes within column-family-scoped transactions. It knows nothing about records, collections, or query optimization — those are higher-level concerns handled by `slate-engine` (records, indexes, the collection catalog) and the query stack above it.
 
 ### Store Trait
 
@@ -15,6 +15,11 @@ pub trait Store {
     type Txn<'a>: Transaction where Self: 'a;
 
     fn begin(&self, read_only: bool) -> Result<Self::Txn<'_>, StoreError>;
+    /// A write transaction at an explicit durability level. Defaults to
+    /// `begin(false)` + `set_durability`.
+    fn begin_with_durability(&self, durability: Durability) -> Result<Self::Txn<'_>, StoreError>;
+    /// The store-wide default level. Defaults to `Durability::Buffered`.
+    fn default_durability(&self) -> Durability;
     fn create_cf(&self, name: &str) -> Result<(), StoreError>;
     fn drop_cf(&self, name: &str) -> Result<(), StoreError>;
     fn delete_range(&self, cf: &str, range: impl RangeBounds<Vec<u8>>) -> Result<(), StoreError>;
@@ -41,15 +46,24 @@ pub trait Transaction {
     /// Any key under `prefix`? One seek, no value read, nothing copied.
     /// Defaults to `scan_prefix`; every backend overrides it.
     fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError>;
+    /// Every key in `range`, ascending or (`reverse`) descending.
+    fn scan_range<'a, R: RangeBounds<Vec<u8>>>(&'a self, cf: &Self::Cf, range: R, reverse: bool)
+        -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>;
 
     // Writes
     fn put(&self, cf: &Self::Cf, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
     fn put_batch(&self, cf: &Self::Cf, entries: &[(&[u8], &[u8])]) -> Result<(), StoreError>;
     fn delete(&self, cf: &Self::Cf, key: &[u8]) -> Result<(), StoreError>;
+    fn delete_batch(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<(), StoreError>;
 
     // Schema
-    fn create_cf(&mut self, name: &str) -> Result<(), StoreError>;
-    fn drop_cf(&mut self, name: &str) -> Result<(), StoreError>;
+    fn create_cf(&self, name: &str) -> Result<(), StoreError>;
+    fn drop_cf(&self, name: &str) -> Result<(), StoreError>;
+
+    // Durability
+    /// Override the store default for this transaction's commit. Defaults to a
+    /// no-op (right for `MemoryStore`); persistent backends override it.
+    fn set_durability(&mut self, durability: Durability);
 
     // Lifecycle
     fn commit(self) -> Result<(), StoreError>;
@@ -57,11 +71,16 @@ pub trait Transaction {
 }
 ```
 
+Call `set_durability` right after `begin`, before any read or write, or use
+`Store::begin_with_durability`. On RocksDB, changing the level re-creates the
+inner transaction, so anything already staged is discarded and the read snapshot
+moves ([#96](https://github.com/definitelycarter/slate/issues/96)).
+
 ### BackupStore Trait
 
 The `BackupStore` trait extends `Store` with a single `backup()` method for online
-snapshots. It is a separate trait so that backends without meaningful backup support
-(e.g. `MemoryStore`) can still implement `Store` without providing a no-op.
+snapshots. It is a separate trait so that a `Store` need not support backup;
+`MemoryStore` implements it only to return an error (see below).
 
 ```rust
 pub trait BackupStore: Store {
@@ -94,11 +113,11 @@ index entries from the dumped records, so it round-trips *across* backends
 
 ### Error Type
 
-Custom `StoreError` enum with variants: `TransactionConsumed`, `ReadOnly`, `Storage`.
+Custom `StoreError` enum with variants: `TransactionConsumed`, `ReadOnly`, `Conflict` (an optimistic write-write conflict at commit; only RocksDB raises it today, and the transaction may be retried), `Storage`.
 
 ### Implementation: RocksDB
 
-The default implementation uses RocksDB (feature-gated). RocksDB provides:
+The RocksDB implementation is opt-in behind the `rocksdb` feature (the crate's default feature is `memory`). RocksDB provides:
 
 - Embedded storage, no separate server process
 - Native transaction support (`OptimisticTransactionDB`) with begin/commit/rollback
@@ -121,7 +140,7 @@ The redb implementation (feature-gated behind `redb`) is a pure-Rust embedded ke
 **Key differences from RocksDB:**
 
 - **No native `delete_range`** — implemented via iterate-and-delete within a write transaction.
-- **Eager scan collection** — redb iterators borrow the table handle and can't outlive the method. Prefix scans collect results into a `Vec` before returning. Acceptable because prefix scans in slate are bounded by collection size.
+- **Eager scans in write transactions** — a write transaction's table handle borrows the transaction and can't outlive the method, so scans there collect results into a `Vec` before returning. Read transactions iterate lazily (their range is owned and ref-counted). So a query run inside a redb write transaction, even one with `LIMIT 1`, copies its whole scan range into memory first, and the query deadline and materialization cap don't apply to that copy. Run large reads in a read-only transaction ([#95](https://github.com/definitelycarter/slate/issues/95)).
 - **Returns owned data** — like RocksDB, values must be copied out of redb's `AccessGuard`. No zero-copy borrows across the transaction boundary.
 
 ### Implementation: In-Memory (`MemoryStore`)
@@ -147,7 +166,7 @@ The in-memory implementation (feature-gated behind `memory`) is designed for eph
 - Multiple concurrent readers never block each other or writers.
 - A reader that started before a commit continues seeing old data (snapshot isolation).
 
-**Memory footprint:** ~1.2 KB per record on disk/in-store (960 bytes BSON data + keys + index entries for a 50-field document). At 500k records, ~0.7 GB; at 1M records, ~1.4 GB including BTreeMap overhead — fits comfortably in a 2-4 GB container.
+**Memory footprint:** ~1.2 KB per record on disk/in-store (960 bytes BSON data + keys + index entries for a 50-field document). At 500k records, ~0.7 GB; at 1M records, ~1.4 GB including `OrdMap` overhead — fits comfortably in a 2-4 GB container.
 
 ## Durability & Integrity
 
@@ -199,7 +218,7 @@ if !report.ok() {
 }
 ```
 
-`verify()` is a pure read path — it opens its own read-only snapshot and is safe to run on a live database. `IntegrityReport` carries the counts walked (`records_checked`, `index_entries_checked`, `unique_slots_checked`, `array_markers_checked`) and an `issues` list; `report.ok()` is `true` when that list is empty. Each `IntegrityIssue` names the field and document involved and falls into one of:
+`verify()` is a pure read path — it opens its own read-only snapshot and is safe to run on a live database. `IntegrityReport` carries the counts walked (`records_checked`, `index_entries_checked`, `unique_slots_checked`, `array_markers_checked`) and an `issues` list; `report.ok()` is `true` when that list is empty. Each `IntegrityIssue` names the field and/or document involved and falls into one of:
 
 - an index entry that is **missing**, **orphaned**, or has **mismatched** metadata;
 - a unique slot that is **missing**, **orphaned**, or owned by the **wrong** document;
@@ -217,7 +236,7 @@ side here.
 **The guarantee.** Slate's supported at-rest protection is the **operating system /
 device's own full-disk or file-level encryption**, not application-level crypto.
 Slate itself ships **zero cipher code** — there is no encryption dependency in the
-tree, and the default pure-Rust backend (redb) has no native cipher. The on-disk
+tree, and the pure-Rust persistent backend (redb) has no native cipher. The on-disk
 file is protected exactly as well as the platform's encryption protects it:
 
 - **iOS / iPadOS** — files are protected by [iOS Data Protection](https://support.apple.com/guide/security/data-protection-overview-secf6276da8a/web),
@@ -238,7 +257,7 @@ file is protected exactly as well as the platform's encryption protects it:
 
 Because protection lives **below** the key/value layer, it covers *everything* on
 disk uniformly — record values, the index keyspace, the `_id`s embedded in record
-keys, the WAL, and the redb backup file alike.
+keys, RocksDB's WAL, and the redb backup file alike.
 
 **Why below the keyspace, and why not value-only encryption.** Slate is an *indexed*
 store, and that rules out the obvious application-level approach. Index entries are

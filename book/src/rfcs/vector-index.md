@@ -1,7 +1,7 @@
 # RFC: Vector Index & `VECTORDISTANCE`
 
 > **Status: Phase 1 (`VECTORDISTANCE` + flat index) and Phase 2 (`float16` /
-> `int8` quantization) shipped; ANN (Phase 3) deferred.** The scalar
+> `int8` quantization) shipped; ANN (Phase 3) not planned.** The scalar
 > `VECTORDISTANCE(a, b, metric?)` (cosine / dotproduct / euclidean) and a flat
 > (exact, brute-force) vector index ship: `ORDER BY VECTORDISTANCE(…) … LIMIT k`
 > seeks a per-field index instead of scanning. **Phase 2** adds quantized storage
@@ -11,7 +11,7 @@
 > so the returned ranking stays effectively exact (measured recall@k ≈ 1.0 with a
 > bounded rescore window). `binary` (sign-bit Hamming) was prototyped and
 > **descoped** — recall@10 ≈ 0.5 even at a 16× rescore window on clustered data, a
-> silently-lossy index. ANN (Phase 3) remains deferred; this RFC does **not**
+> silently-lossy index. ANN (Phase 3) is not planned; this RFC does **not**
 > commit to it. The evidence behind every claim — how Cosmos / MongoDB / pgvector /
 > embedded stores lay vectors out on disk, the ANN algorithm families, and the use
 > cases — lives in the companion [research notes](./vector-index-research-notes.md)

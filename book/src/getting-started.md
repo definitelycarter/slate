@@ -17,12 +17,13 @@ Slate is a Rust workspace; add the database crate plus a storage backend:
 slate-db = { path = "…/crates/slate-db" }
 slate-store = { path = "…/crates/slate-store" }   # backends
 bson = "3"
+serde_json = "1"                                   # used by the examples below
 ```
 
 Pick a backend via `slate-store`'s features:
 
 - `memory` (default) — in-process, ephemeral. Great for tests.
-- `redb` — persistent, **pure Rust** (no C dependencies; the choice for `wasm32`).
+- `redb` — persistent, **pure Rust** (no C dependencies). `wasm32` builds use `memory`.
 - `rocksdb` — persistent, RocksDB-backed.
 
 ## Open a database
@@ -76,7 +77,10 @@ concurrently depends on the [store](#choosing-a-store).
 ## Collections and the primary key
 
 Documents live in **collections**. A collection has a **primary key path**
-(default `_id`) and an optional TTL path. Create one through the `collections()`
+(default `_id`) and a TTL path (default `ttl`, always indexed). A document whose
+TTL field holds a BSON DateTime in the past is treated as expired and hidden;
+choose another path with `.ttl_path(..)` if your documents use a field named
+`ttl` for something else. Create a collection through the `collections()`
 namespace:
 
 ```rust
@@ -145,7 +149,7 @@ for SQL).
 
 ## Indexes
 
-Indexes are per-field and speed up equality, range, and sort. A unique index also
+Indexes cover one field or several (compound, leftmost-prefix) and speed up equality, range, and sort. A unique index also
 enforces a constraint:
 
 ```rust
@@ -186,7 +190,7 @@ commands (`.help` lists them); everything else is SQL terminated by `;`:
 
 ```bash
 cargo run -p slate-cli            # in-memory
-cargo run -p slate-cli -- --rocksdb /tmp/slate   # or persist
+cargo run -p slate-cli --features redb -- --redb /tmp/slate   # or persist
 ```
 
 ```
@@ -195,10 +199,15 @@ slate(sample)> SELECT c.city, COUNT(1) AS n
           ...> FROM c GROUP BY c.city;
 slate(sample)> .explain SELECT VALUE c.name FROM c WHERE c.city = 'London'
 slate(sample)> .schema sample
-slate(sample)> .backup /tmp/snapshot      # physical snapshot; rocksdb/redb only
-slate(sample)> .export /tmp/dump          # logical dump; any backend
-slate(sample)> .import /tmp/dump          # reload a dump (errors on collision)
+slate(sample)> .backup /tmp/snapshot
+slate(sample)> .export /tmp/dump
+slate(sample)> .import /tmp/dump
 ```
+
+`.backup` takes a physical snapshot (rocksdb/redb only); `.export` writes a
+logical dump on any backend; `.import` reloads one and errors if an `_id`
+already exists. The shell has no comment syntax, so these commands take the
+whole rest of the line as the path.
 
 ## Loading data
 
@@ -206,13 +215,16 @@ slate(sample)> .import /tmp/dump          # reload a dump (errors on collision)
 realistic data, point `.seed` at a file:
 
 ```
-slate> .seed movies.jsonl          # JSONL: one JSON document per line
-slate(movies)> .seed cities.json   # or a single [ … ] array of documents
+slate> .seed movies.jsonl
+slate(movies)> .seed cities.json
 ```
 
+`movies.jsonl` holds one JSON document per line; `cities.json` holds a single
+`[ … ]` array of documents.
+
 The format is auto-detected: a leading `[` is read as one JSON array of
-documents, anything else is treated as **JSONL/NDJSON** (one document per line —
-`mongoexport`'s default output). The collection name defaults to the file's stem
+documents, a leading `{` as **JSONL/NDJSON** (one document per line —
+`mongoexport`'s default output), and anything else is rejected. The collection name defaults to the file's stem
 (`movies.jsonl` → `movies`) and becomes the active collection, so you can query
 it right away:
 
@@ -246,7 +258,7 @@ slate(movies)> SELECT c.title, c.year FROM c WHERE c.year > 2000 ORDER BY c.year
 ```
 
 To keep the loaded data, open a persistent backend first
-(`cargo run -p slate-cli -- --rocksdb /tmp/slate`); the import survives across
+(`cargo run -p slate-cli --features redb -- --redb /tmp/slate`); the import survives across
 sessions.
 
 ### Export & import (logical dump)
@@ -256,15 +268,21 @@ database** — every collection, with its indexes, `pk_path`, and `ttl_path` —
 `.export` / `.import`:
 
 ```
-slate> .export /tmp/dump      # write a portable dump directory
-slate> .import /tmp/dump      # reload it (errors if a collection collides)
+slate> .export /tmp/dump
+slate> .import /tmp/dump
 ```
+
+`.export` writes a portable dump directory; `.import` reloads it and errors if a
+document's `_id` already exists.
 
 A dump is a directory holding a `manifest.bson` (the collection definitions) plus
 one `<cf>.<collection>.bson` document-stream file per collection. The format is
 **BSON canonical and lossless** — ObjectId, DateTime, and Decimal128 all survive a
-round-trip, unlike the JSON/JSONL `.seed` path, which is lossy on those
-BSON-specific types (the same `$oid` / `$date` caveats noted above). Indexes are
+round-trip whatever the source looked like (but see
+[#85](https://github.com/definitelycarter/slate/issues/85): a `.` in a column-family
+or collection name can make two collections share a dump file). The JSON/JSONL `.seed` path keeps them
+only when the input uses MongoDB extended JSON (`$oid`, `$date`,
+`$numberDecimal`); plain JSON has no way to express them. Indexes are
 not stored in the dump; `.import` **rebuilds them from the records**, so the
 imported database always has correctly-encoded indexes for its backend. That is
 what makes a dump portable **across backends** — export from a redb database,
@@ -274,7 +292,7 @@ import into a RocksDB one. This is distinct from `.backup`, which is a fast
 (At the API level these are `Database::export` / `Database::import`, which also
 support per-collection scope and `Overwrite` / `Skip` collision modes; the CLI
 commands are whole-database and error on collision. A JSONL interop *export* is
-not yet available — use `mongoexport` / `.seed` for the lossy JSONL path.)
+not yet available ([#38](https://github.com/definitelycarter/slate/issues/38)) — use `mongoexport` / `.seed` for the JSONL path.)
 
 ## Where next
 

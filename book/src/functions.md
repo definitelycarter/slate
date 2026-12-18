@@ -7,7 +7,10 @@ catalog; for the grammar that calls them, see [Querying](./querying.md).
 Slate is embedded in this page as WebAssembly, so the examples are **live** —
 every function below carries a `Run ▸` cell you can execute and edit, seeded with
 the playground's `products` and `families` collections (see the
-[Playground](./playground.md) for the data). Here's one to start:
+[Playground](./playground.md) for the data). The playground currently runs an
+older build of the engine ([#90](https://github.com/definitelycarter/slate/issues/90)), so a few cells (`ARRAY_AGG`/`COLLECT`,
+`DOCUMENTID`, `VECTORDISTANCE`) may fail or differ from the results shown here.
+Here's one to start:
 
 ```slate-sql
 SELECT VALUE UPPER("hello world")
@@ -18,7 +21,8 @@ SELECT VALUE UPPER("hello world")
 - **Case-insensitive.** `ABS(x)`, `abs(x)`, and `Abs(x)` are identical — names are
   upper-cased before dispatch.
 - **Two failure modes.** A call with the *wrong number of arguments* is a **query
-  error**. A call with the *wrong argument type* returns **`undefined`** — and an
+  error**, raised when a row reaches the call, so on an empty collection the query
+  succeeds with no rows (like an unknown function name, [#21](https://github.com/definitelycarter/slate/issues/21)). A call with the *wrong argument type* returns **`undefined`** — and an
   `undefined` value is omitted from its document (in a projection) or excludes the
   row (in a `WHERE`), matching CosmosDB. So `UPPER(123)` doesn't error; it simply
   yields nothing.
@@ -27,8 +31,17 @@ SELECT VALUE UPPER("hello world")
   functions treat `null` as a non-matching type (→ `undefined`).
 - **Number model.** CosmosDB treats every number as a 64-bit double, so most math
   functions **widen integer inputs and return `Double`** (`CEILING(3)` → `3.0`).
-  The exceptions are called out below: `ABS` preserves the input integer type, the
-  `INT*` integer/bitwise functions return `Int64`, and `INC` is type-preserving.
+  The exceptions are called out below: `ABS` keeps integers as integers (returning
+  `Int64`; an `Int32` widens), the `INT*` integer/bitwise functions return `Int64`,
+  and `INC` is type-preserving.
+  A stored `Decimal128` counts as a number for comparison, arithmetic operators,
+  `SUM`/`AVG`, and `IS_NUMBER`/`IS_INTEGER`/`IS_FINITE_NUMBER`, but the scalar math
+  functions, `ABS`, and `TOSTRING` don't accept it yet (they return undefined), and
+  `IS_PRIMITIVE` returns `false` for it ([#80](https://github.com/definitelycarter/slate/issues/80)).
+- **Fractional counts and indexes are truncated.** `ARRAY_SLICE`, `CHOOSE`,
+  `SUBSTRING`, `LEFT`, `RIGHT`, `INDEX_OF` and `REPLICATE` currently truncate a
+  fractional number argument (`CHOOSE(1.9, "a", "b")` → `"a"`) rather than
+  returning undefined ([#82](https://github.com/definitelycarter/slate/issues/82)).
 
 **Categories:** [Math](#math) · [Integer & bitwise](#integer--bitwise) ·
 [Type checking](#type-checking) · [String](#string) · [Array](#array) ·
@@ -40,7 +53,7 @@ SELECT VALUE UPPER("hello world")
 
 ### `ABS(num)`
 Absolute value of a numeric expression.
-- **Returns:** same numeric type as the input (`Int64` for integers, `Double` for doubles) — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined.
+- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined. `ABS` of the minimum `Int64` overflows ([#78](https://github.com/definitelycarter/slate/issues/78)).
 - **Example:** `ABS(-5)` → `5`
 
 ```slate-sql
@@ -182,6 +195,15 @@ Converts `num` degrees to radians.
 SELECT VALUE RADIANS(180)
 ```
 
+### `RAND()`
+A random number, drawn fresh on every call — so two `RAND()`s in one query need not agree. A deliberate non-Cosmos extension; see [Non-deterministic functions](./sql-support.md#non-deterministic-functions) for where the random source comes from.
+- **Returns:** `Double` in `[0, 1)`; undefined only when no random source exists (native builds default to a seeded PRNG; wasm hosts inject one with `with_rand`).
+- **Example:** `RAND()` → `0.7275636800328681` (varies)
+
+```slate-sql
+SELECT VALUE RAND()
+```
+
 ### `ROUND(num)`
 `num` rounded to the closest integer, using midpoint rounding away from zero.
 - **Returns:** `Double` (integer inputs widen); undefined on non-numeric input.
@@ -247,8 +269,9 @@ SELECT VALUE TRUNC(2.37)
 
 ## Integer & bitwise
 
-These operate on integers and return `Int64`. A fractional or non-numeric argument
-yields `undefined`.
+The `INT*` functions operate on integers and return `Int64`; a fractional or
+non-numeric argument yields `undefined`. `NUMBERBIN` and `INC` are listed here too
+but follow their own rules below.
 
 ### `INTADD(num1, num2)`
 Integer sum of two integers (wrapping).
@@ -359,8 +382,8 @@ SELECT VALUE NUMBERBIN(37.752, 10)
 ```
 
 ### `INC(current, delta)`
-Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which widens to double per Cosmos's model).
-- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error).
+Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which returns `Int64` for any two integers, so an `Int32` would become `Int64`).
+- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). Int64 overflow is not handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
 - **Example:** `INC(6, 1)` → `7`
 
 ```slate-sql
@@ -541,7 +564,7 @@ SELECT VALUE LTRIM("AdventureWorks", "Adventure")
 ### `REGEXMATCH(str, pattern[, modifiers])`
 Reports whether a string matches a regular expression.
 - **Returns:** Boolean; undefined for an unknown modifier or invalid pattern. The optional modifiers string accepts `i`, `m`, `s`, and `x`.
-- **Compiled once per query** in `WHERE` filters and projections (and other expressions the executor compiles ahead of time) when the pattern and modifiers are string literals, including a translated Mongo `$regex`. Elsewhere — `ORDER BY` keys, `GROUP BY` keys and aggregate arguments, `JOIN … IN` unwinding — and for a pattern or modifiers that come from a parameter (`@p`) or the row, the regex is compiled on each call.
+- **Compiled once per execution** when the pattern and modifiers are string literals, including a translated Mongo `$regex`. This holds wherever the executor evaluates expressions: `WHERE`, projections, `ORDER BY` and `GROUP BY` keys, aggregate arguments and `JOIN … IN` unwinding. Inside a correlated subquery that means once per outer row. A pattern or modifiers that come from a parameter (`@p`) or the row are compiled on each call.
 - **Index-accelerated** when the pattern has a `^`-anchored literal prefix and is case-sensitive: the prefix becomes a `[pre, pre⁺)` range `IndexScan` with the full pattern rechecked. This is how `LIKE 'pre%'` is accelerated — it desugars to `REGEXMATCH(x, "^pre.*$")`. A non-anchored or case-insensitive (`i`) pattern stays a full scan. See [Plan Scenarios](./plan-scenarios.md).
 - **Example:** `REGEXMATCH("abcd", "ABC", "i")` → `true`
 
@@ -687,7 +710,7 @@ SELECT VALUE SUBSTRING("AdventureWorks", 9, 5)
 ```
 
 ### `TOSTRING(value)`
-Returns a string representation of a scalar value (strings verbatim, numbers/booleans/null as JSON tokens, arrays/objects as compact JSON).
+Returns a string representation of a value (strings verbatim, numbers/booleans/null as JSON tokens, arrays/objects as compact JSON).
 - **Returns:** String; `undefined` stays `undefined`.
 - **Example:** `TOSTRING(125)` → `"125"`
 
@@ -740,7 +763,7 @@ SELECT VALUE ARRAY_CONTAINS(["a", 7], 7)
 Tests whether an array contains every one of the given values.
 - **Returns:** Boolean; a missing defined value gives `false`, but if all defined values are present and any argument is `undefined` the result is undefined (requires at least 2 args).
 - **Example:** `ARRAY_CONTAINS_ALL([1, 2, 3, 4], 2, 3, 4, 5)` → `false`
-- **Index-accelerated** over a multikey (`.[]`) index when every needle is a scalar literal: it plans as an `IndexMerge(And)` of per-value element scans (the intersection of their doc-id sets). See [Plan Scenarios](./plan-scenarios.md).
+- **Index-accelerated** over a multikey (`.[]`) index when every needle is a scalar literal: it plans as an `IndexIntersect` of per-value element scans (the intersection of their doc-id sets). See [Plan Scenarios](./plan-scenarios.md).
 
 ```slate-sql
 SELECT VALUE ARRAY_CONTAINS_ALL([1, 2, 3, 4], 2, 3, 4, 5)
@@ -767,7 +790,7 @@ SELECT VALUE ARRAY_LENGTH([1, "a"])
 
 ### `ARRAY_SLICE(arr, start[, length])`
 Returns a subset of an array starting at a zero-based index.
-- **Returns:** Array; a negative `start` counts from the end and the optional `length` caps the count; a non-integer `start`/`length` yields undefined.
+- **Returns:** Array; a negative `start` counts from the end and the optional `length` caps the count; a fractional `start`/`length` is currently truncated ([#82](https://github.com/definitelycarter/slate/issues/82)).
 - **Example:** `ARRAY_SLICE(["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf"], -2)` → `["Foxtrot", "Golf"]`
 
 ```slate-sql
@@ -796,7 +819,7 @@ SELECT VALUE SETUNION([1, 2, 3, 4], [3, 4, 5, 6])
 
 ### `CHOOSE(index, v1, v2, …)`
 Returns the value at the given one-based index in the value list.
-- **Returns:** the selected value; an out-of-range or non-integer index yields undefined (requires at least 2 args).
+- **Returns:** the selected value; an out-of-range index yields undefined, and a fractional one is currently truncated ([#82](https://github.com/definitelycarter/slate/issues/82)) (requires at least 2 args).
 - **Example:** `CHOOSE(1, "Vimero", "Hydration", "Pack")` → `"Vimero"`
 
 ```slate-sql
@@ -829,7 +852,7 @@ of the wrong type with an error instead: see
 [Type mismatches](./mongo-operators.md#type-mismatches).)
 
 ### `LPUSH(arr, value)`
-Prepends a value to the front of an array; backs `$push` (prepend variant).
+Prepends a value to the front of an array; backs `$lpush`.
 - **Returns:** the updated array; a missing/undefined array becomes `[value]`, and an undefined `value` leaves the array unchanged (requires exactly 2 args).
 - **Example:** `LPUSH([2, 3], 1)` → `[1, 2, 3]`
 
@@ -838,7 +861,7 @@ SELECT VALUE LPUSH([2, 3], 1)
 ```
 
 ### `RPUSH(arr, value)`
-Appends a value to the end of an array; backs `$push` (append variant).
+Appends a value to the end of an array; backs `$push`.
 - **Returns:** the updated array; a missing/undefined array becomes `[value]`, and an undefined `value` leaves the array unchanged (requires exactly 2 args).
 - **Example:** `RPUSH([1, 2], 3)` → `[1, 2, 3]`
 
@@ -861,7 +884,9 @@ Cosmos models an instant three ways: a **DateTime** ISO 8601 string
 (`YYYY-MM-DDTHH:MM:SS.fffffffZ`, UTC, 7 fractional digits = 100ns precision), a
 **Timestamp** (Unix epoch milliseconds), and **Ticks** (100-nanosecond intervals
 since the Unix epoch). Part arguments use the abbreviations `yyyy`, `mm`, `dd`,
-`hh`, `mi`, `ss`, `ms`, `mcs`, `ns`.
+`hh`, `mi`, `ss`, `ms`, `mcs`; `DATETIMEPART` also accepts `ns`. Cosmos's long
+names and other abbreviations (`year`, `yy`, `nanosecond`, …) and `ns` in the other
+functions currently yield undefined ([#81](https://github.com/definitelycarter/slate/issues/81)).
 
 ### `DATETIMEADD(part, amount, dateTime)`
 Adds an integer `amount` of the given date part to a DateTime string.
@@ -944,9 +969,18 @@ Converts a timestamp (Unix epoch milliseconds) to a DateTime string.
 SELECT VALUE TIMESTAMPTODATETIME(0)
 ```
 
+### `GETCURRENTDATETIME()` / `GETCURRENTTIMESTAMP()` / `GETCURRENTTICKS()`
+The current time, as a DateTime string, a Timestamp, or Ticks. "Now" is read once per transaction from the clock the host injects (the system clock on native builds when none is injected), so every call in a query agrees; the `…STATIC` forms (`GETCURRENTDATETIMESTATIC()` and so on) are accepted and return the same value. See [Non-deterministic functions](./sql-support.md#non-deterministic-functions).
+- **Returns:** DateTime string, `Int64` epoch milliseconds, or `Int64` ticks respectively.
+- **Example:** `GETCURRENTTIMESTAMP()` → `1781654400000` (varies)
+
+```slate-sql
+SELECT VALUE { "dt": GETCURRENTDATETIME(), "ts": GETCURRENTTIMESTAMP(), "ticks": GETCURRENTTICKS() }
+```
+
 ## Spatial
 
-GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`. The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE`, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet — these are scalar functions.
+GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`, except from `ST_ISVALID`/`ST_ISVALIDDETAILED`, which report it (`false`, or `valid: false` with a reason). The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE` between two points, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet ([#43](https://github.com/definitelycarter/slate/issues/43)) — these are scalar functions.
 
 ### `ST_ISVALID(geometry)`
 Whether a value is a valid GeoJSON geometry — coordinate ranges, ring closure, and minimum ring size.
@@ -992,8 +1026,8 @@ SELECT VALUE ST_INTERSECTS(
 
 ### `ST_DISTANCE(geometry1, geometry2)`
 Distance in **meters** between two geometries, on the WGS84 ellipsoid (Vincenty geodesic).
-- **Returns:** Double (meters); cross-type or invalid input → undefined.
-- **Example:** two points 0.1° of latitude apart → `11118.351044593872` (≈ 11.1 km)
+- **Returns:** Double (meters); undefined if either argument is not a valid geometry. Only point-to-point is exact. For any other pair Slate currently returns the shortest distance between the two geometries' *vertices*, which is too large for a point inside a polygon or near an edge (a point inside a polygon gets a positive distance, where CosmosDB returns 0).
+- **Example:** two points 0.1° of latitude apart → `≈ 11118.35` (≈ 11.1 km)
 
 ```slate-sql
 SELECT VALUE ST_DISTANCE(
@@ -1004,7 +1038,7 @@ SELECT VALUE ST_DISTANCE(
 
 ### `ST_AREA(geometry)`
 Area in **square meters** of a polygonal geometry, on the WGS84 ellipsoid.
-- **Returns:** Double (m²); non-polygonal or invalid input → undefined.
+- **Returns:** Double (m²); a valid non-polygonal geometry (Point, LineString, …) gives `0`; invalid or non-geometry input → undefined.
 - **Example:** a ~0.1°×0.1° box near Seattle → `83530723.92923811` (m²)
 
 ```slate-sql
@@ -1073,7 +1107,7 @@ SELECT VALUE AVG(c.price) FROM products c
 
 ### `MIN(expr)`
 Smallest value of `expr` in the group, by Slate's total order across types.
-- **Returns:** the winning value, with its type preserved; `undefined` values are skipped, there is **no** poison rule (mixed types are ranked by the total order), and an empty group is `undefined`.
+- **Returns:** the winning value, with its type preserved; `undefined` values are skipped, there is **no** poison rule (mixed types are ranked by the total order), and an empty group is `undefined`. Cosmos instead returns `undefined` when arrays or documents are mixed in; Slate ranks them above scalars ([#72](https://github.com/definitelycarter/slate/issues/72)).
 - **Example:** `MIN(c.price)` over `products` → `24.99`
 
 ```slate-sql

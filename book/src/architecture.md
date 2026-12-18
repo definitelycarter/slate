@@ -10,7 +10,7 @@ A layered system: a key-value storage backend, an engine layer for key encoding 
 slate/
   ├── slate-store            → Store/Transaction traits, RocksDB + redb + MemoryStore impls (feature-gated)
   ├── slate-rawbson          → Fast raw byte-level BSON field scanner + path traversal (incl. multikey arrays) + document merge (shared leaf, no deps but bson)
-  ├── slate-engine           → Storage engine: BSON key encoding, TTL, indexes, catalog, record format
+  ├── slate-engine           → Engine layer: BSON key encoding, TTL, indexes, catalog, record format
   ├── slate-ast              → Shared query AST — the single IR every query surface targets
   ├── slate-query            → MongoDB find front-end: FindOptions/Sort DTOs + filter→AST translation
   ├── slate-sql              → CosmosDB-style SQL front-end: SQL text → AST
@@ -22,6 +22,7 @@ slate/
   ├── slate-planner          → Logical planning: AST → Plan/Node IR (sargability, index choice)
   ├── slate-executor         → Physical execution: streams a Plan against a transaction
   ├── slate-db               → Database layer: public API + query-stack wiring
+  ├── slate-cli              → `slate` binary: interactive SQL shell over a database
   ├── slate-uniffi           → UniFFI bindings for Swift/Kotlin (XCFramework builds)
   └── slate-wasm             → wasm-bindgen bindings for JavaScript/WebAssembly
 ```

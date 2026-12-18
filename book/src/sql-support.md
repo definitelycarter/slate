@@ -22,17 +22,22 @@ the handle names (matching Cosmos, where the container is external to the query
 text). `WHERE` is the full scalar grammar (operators, function calls,
 object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 `@name` placeholders are supplied via the `.params(params)` stage —
-`query(sql).params(doc! { ... })`.
+`query(sql).params(doc! { "name": "ada" })` binds `@name`: the keys omit the `@`.
 
 ## Type semantics
 
 - **Type-identity tests** (`IS_STRING`, …) are strict by BSON type; `IS_INTEGER`
   is a value/range test (Cosmos semantics); comparison coerces numerics by value.
 - **Number model:** every number is a 64-bit double, so math functions return a
-  `Double` (`CEILING(0)` → `0.0`) — `ABS` is the exception, preserving the input's
-  integer type, and the `INT*`/`INC` functions return integers. A stored
-  `Decimal128` reads as its double value, so it is a number everywhere:
-  comparison, `SUM`/`AVG`, and `IS_NUMBER` all treat it as one. See the
+  `Double` (`CEILING(0)` → `0.0`). The exceptions: `ABS` returns `Int64` for
+  integer input (an `Int32` widens to `Int64`); `+`, `-`, `*` and `%` on two
+  integers return `Int64` (an overflow of `+`, `-` or `*` yields `undefined`, but
+  the one overflowing remainder, `i64::MIN % -1`, currently panics
+  ([#86](https://github.com/definitelycarter/slate/issues/86))), while `/` always
+  returns `Double`; the `INT*` functions return `Int64`,
+  and `INC` is type-preserving. A stored `Decimal128` reads as its double value, so
+  comparison, arithmetic, `SUM`/`AVG`, and `IS_NUMBER` all treat it as a number;
+  the scalar math functions, `ABS`, and `TOSTRING` don't accept it yet ([#80](https://github.com/definitelycarter/slate/issues/80)). See the
   [Function Reference](./functions.md) for the per-function detail. Integers beyond
   2^53 can match their neighbours: see [Large integers](./querying.md#large-integers).
 - A **type mismatch yields `undefined`**, which is omitted from a projection and
@@ -52,8 +57,8 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 - **`FROM` is optional** (matching Cosmos): a FROM-less query (`SELECT VALUE 1`, `SELECT 1 AS a, 2 AS b`) evaluates the `SELECT` once over a single implicit row. Only `SELECT *` requires a `FROM`.
 - **`JOIN <a> IN <array-expr>`** — cross-joins each document with the elements of one of its in-document arrays (it does not join another container).
 - **`WHERE` / `ORDER BY` / `OFFSET … LIMIT`** — standard; `ORDER BY` takes multiple keys with per-key `ASC`/`DESC`.
-- **`GROUP BY <expr>, …`** — one row per distinct group; `SELECT`, `HAVING`, and `ORDER BY` may reference only the group-key expressions or aggregates (`ORDER BY` sorts the resulting group rows). An ungrouped non-aggregate column — or `SELECT *` — is rejected, matching Cosmos.
-- **`HAVING <expr>`** — a post-aggregation filter over the group rows (runs after `GROUP BY`, before `ORDER BY`). Unlike `WHERE` (which filters input rows before grouping), `HAVING` is grounded against the group keys and aggregates, exactly like the projection — a bare ungrouped column is rejected. A `HAVING` implies grouping even without a `GROUP BY` (so `SELECT VALUE COUNT(1) FROM c HAVING COUNT(1) > 0` is valid), and an aggregate used only in `HAVING` is still computed.
+- **`GROUP BY <expr>, …`** — one row per distinct group (an array, document or ObjectId key currently lands in one group with every other value of that type, [#70](https://github.com/definitelycarter/slate/issues/70)); `SELECT`, `HAVING`, and `ORDER BY` may reference only the group-key expressions or aggregates (`ORDER BY` sorts the resulting group rows). An ungrouped non-aggregate column — or `SELECT *` — is rejected, matching Cosmos.
+- **`HAVING <expr>`** — a post-aggregation filter over the group rows (runs after `GROUP BY`, before `ORDER BY`). Unlike `WHERE` (which filters input rows before grouping), `HAVING` is grounded against the group keys and aggregates, exactly like the projection — a bare ungrouped column is rejected. A `HAVING` that contains an aggregate implies grouping even without a `GROUP BY` (so `SELECT VALUE COUNT(1) FROM c HAVING COUNT(1) > 0` is valid), and an aggregate used only in `HAVING` is still computed. A `HAVING` with no aggregate and no `GROUP BY` is currently ignored if it is constant (`HAVING 1 = 0` returns every row), and rejected if it references a column ([#76](https://github.com/definitelycarter/slate/issues/76)).
 - **Subqueries** range over an *in-document array* (`FROM x IN <array>`), never another container. Three forms: a scalar `(SELECT …)`, `EXISTS (…)`, and `ARRAY (…)`. They appear in `SELECT`, `WHERE`, and as a `JOIN` source; may be **correlated** (referencing the outer row) or uncorrelated, and may nest to any depth. A subquery whose `FROM` names an outer alias is item-scoped (iterates that single bound value), matching Cosmos.
 - **Subroot `FROM <base>.<path> [AS] <alias>`** — scopes iteration to a sub-path of each document; the alias binds to the whole sub-value (no unwinding), dropping documents where the path is undefined. The alias is optional (defaults to the last path segment).
 
@@ -73,8 +78,9 @@ and `RAND()` can't be answered from the row data, so they read from sources the
 host injects when it opens the database — there is no syscall in the evaluator,
 which keeps the query path wasm-clean. They differ in shape:
 
-- **The clock** is a *static* value: captured once per transaction and threaded
-  through as the `$now` parameter, so every `GETCURRENT*` call in a query agrees.
+- **The clock** is a *static* value: read once when the transaction begins and
+  carried to the evaluator in the execution environment (not as a query
+  parameter), so every `GETCURRENT*` call in a transaction agrees.
   Injected via `DatabaseBuilder::with_clock` (native default: `SystemTime::now()`).
 - **`RAND()`** returns a *fresh* `Double` in `[0, 1)` on every call — it takes a
   *callable*, not a value — so two `RAND()`s in one query need not agree. Injected
@@ -85,9 +91,10 @@ which keeps the query path wasm-clean. They differ in shape:
 ## Not yet supported
 
 The parser accepts any `IDENT(...)` as a function call, so unimplemented functions
-surface as an eval-time "unknown function" error rather than a parse error. Notable
+surface as an eval-time "unknown function" error rather than a parse error. The
+error is raised only when a row reaches the call, so the same query succeeds with no
+rows on an empty collection ([#21](https://github.com/definitelycarter/slate/issues/21)). Notable
 gaps (tracked in the [Roadmap](./roadmap.md)):
 
-- **Full-text search** — `FULLTEXTCONTAINS`/`…ALL`/`…ANY`, `FULLTEXTSCORE`, `RRF`, `ORDER BY RANK`: needs a full-text index + BM25 scoring.
-- **Vector** — `VECTORDISTANCE`: needs a vector index.
-- **Spatial index** — the `ST_*` functions are implemented (see the [Function Reference](./functions.md#spatial)); a spatial *index* is future work.
+- **Full-text search** — `FULLTEXTCONTAINS`/`…ALL`/`…ANY`, `FULLTEXTSCORE`, `RRF`, `ORDER BY RANK`: needs a full-text index + BM25 scoring ([#44](https://github.com/definitelycarter/slate/issues/44)).
+- **Spatial index** — the `ST_*` functions are implemented (see the [Function Reference](./functions.md#spatial)); a spatial *index* is future work ([#43](https://github.com/definitelycarter/slate/issues/43)).

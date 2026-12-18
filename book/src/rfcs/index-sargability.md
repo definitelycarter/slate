@@ -5,7 +5,7 @@
 > `07a508f`/`9cb5f89`), then **C** (`STRINGEQUALS` → `Eq`) and **B** (prefix range),
 > on top of the variable-width string-boundary fix that gated B/C (`0cea567`).
 > The decided non-goals (sparse nulls, expression indexes, Cosmos metrics,
-> EXISTS-rewrite) stand. The spike (`tasks/index-sargability-spike.md`) audited the
+> EXISTS-rewrite) stand. The spike (notes not kept in the repo) audited the
 > full function/operator/subquery surface against `file:line` and resolved every
 > Open Question.
 >

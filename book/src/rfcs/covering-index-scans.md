@@ -16,6 +16,8 @@
 > entry's per-component values (merging shared dotted prefixes). The remaining
 > phase 3 is fully designed here before its implementation pass. The
 > [roadmap](../roadmap.md) tracks status at a glance.
+>
+> **Remaining work is tracked in** [#41](https://github.com/definitelycarter/slate/issues/41).
 
 ## Concept
 

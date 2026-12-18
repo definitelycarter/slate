@@ -8,6 +8,8 @@
 > Slate already had *physical* hot backup (`Database::backup`); this adds the
 > *logical* dump/reload needed for cross-backend migration, dev seeding, and
 > recovery when a physical file is suspect or unreadable by another backend.
+>
+> **Remaining work is tracked in** [#38](https://github.com/definitelycarter/slate/issues/38).
 
 ## Problem
 

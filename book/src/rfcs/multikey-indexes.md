@@ -2,6 +2,8 @@
 
 > **Status: proposed.** Extracted from the roadmap; the [roadmap](../roadmap.md)
 > tracks status at a glance.
+>
+> **Remaining work is tracked in** [#39](https://github.com/definitelycarter/slate/issues/39), [#40](https://github.com/definitelycarter/slate/issues/40).
 
 ## Concept
 

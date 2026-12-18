@@ -21,6 +21,8 @@
 - [RFC Index](./rfcs/index.md)
 - [Spatial Index](./rfcs/spatial-index.md)
 - [Vector Index & VECTORDISTANCE](./rfcs/vector-index.md)
+  - [Vector Index — Phase 1 Plan](./rfcs/vector-index-phase1-plan.md)
+  - [Vector Index — Research Notes](./rfcs/vector-index-research-notes.md)
 - [Index Sargability](./rfcs/index-sargability.md)
 - [Unified Numeric Index Key](./rfcs/unified-numeric-index-key.md)
 - [Index Intersection Strategy](./rfcs/index-intersection-strategy.md)

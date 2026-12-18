@@ -21,6 +21,11 @@
 > but they are not built. The near-term integration targets after the native core
 > are **`slate-wasm` (a JavaScript function)** and **`slate-uniffi` (a Swift
 > function)**.
+>
+> UDFs run in every query position, including `ORDER BY`, `GROUP BY`, aggregates and
+> `UNWIND` ([#46](https://github.com/definitelycarter/slate/issues/46), done). Still open: a `udf.*` call in a watch filter never
+> resolves, because watch filters compile without the collection's bindings
+> ([#87](https://github.com/definitelycarter/slate/issues/87)).
 
 ## Summary
 
@@ -514,15 +519,14 @@ durable-binding model — but the spike itself is not shipped to `main`.
 
 ## Open questions
 
-- **Trigger context shape** — event payload, pre/post timing (`when`), the exact
-  `TriggerCtx` mutation/query surface. Deferred to a trigger-specific detailed
-  design; the constraint is that it inherits today's `ReadWrite` power.
+- ~~**Trigger context shape**~~ — **resolved: shipped as `TriggerCtx`**
+  (`crates/slate-trigger/src/lib.rs`), with the `ReadWrite` power described above.
 - ~~**`slate-hook` boundary**~~ — **resolved: no shared crate.** Each role crate
   (`slate-validator`, `slate-trigger`) carries its own context type, `Verdict`,
   and registry; a shared foundation is extracted only if a second role proves it
   earns its keep.
-- **`Send + Sync` under future wasm-threads** — the `slate-wasm` `unsafe` newtype
-  is sound only while `wasm32` is single-threaded; revisit if wasm-threads become
+- **`Send + Sync` under future wasm-threads** — the planned `slate-wasm` `unsafe impl Send/Sync` newtype
+  (`JsUdf`) would be sound only while `wasm32` is single-threaded; revisit if wasm-threads become
   a target.
 - **uniffi marshalling cost** — measure the per-call `Value ↔ Swift` overhead for
   a foreign `Udf`.

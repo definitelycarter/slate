@@ -44,7 +44,7 @@ cargo build -p slate-uniffi --release --target aarch64-apple-ios-sim \
   --no-default-features --features redb
 ```
 
-This produces `libslate_uniffi.a` in `target/<target>/release/`.
+This produces `libslate_uniffi.a` in `target/<target>/release/` (`target/release/` for the host macOS build).
 
 ### 3. Generate Swift bindings
 
@@ -70,7 +70,8 @@ Generated bindings are gitignored — regenerate them after building with your c
 
 ### 4. Create an XCFramework
 
-Bundle the static libraries for each target into an XCFramework:
+Bundle the two iOS static libraries (device and simulator) into an XCFramework.
+This builds an iOS-only framework; the macOS library from step 2 is not included:
 
 ```bash
 xcodebuild -create-xcframework \
@@ -111,7 +112,7 @@ The examples below use these two helpers.
 let db = try SlateDatabase.memory()
 ```
 
-`memory()` throws `SlateError`, like `open(path:)`.
+`memory()` is generated only in a `memory` build (the default), and `open(path:)` only in a `redb` or `rocksdb` build. Both throw `SlateError`.
 
 ### Persistent database (redb)
 
@@ -130,7 +131,7 @@ try db.dropCollection(collection: "users")
 
 try db.createIndex(collection: "users", field: "name")
 try db.dropIndex(collection: "users", field: "name")
-let indexes: [String] = try db.listIndexes(collection: "users")
+let indexes: [String] = try db.listIndexes(collection: "users") // includes the automatic "ttl" index
 ```
 
 ### Insert
@@ -193,8 +194,9 @@ let count: UInt64 = try db.count(collection: "users", filter: bson(["status": "a
 ### Update
 
 Updates are Mongo-style update documents (`$set`, `$unset`, `$inc`, `$push`,
-`$pop`, `$rename`; see [Mongo Operators](./mongo-operators.md)). Each call
-returns the number of documents it changed.
+`$lpush`, `$pop`, `$rename`; see [Mongo Operators](./mongo-operators.md)). Each call
+returns the number of documents it matched and wrote, including ones the update
+left unchanged.
 
 ```swift
 let filter = bson(["_id": "user-1"])
@@ -264,7 +266,8 @@ do {
 
 Malformed BSON bytes throw instead of crashing the app, however deep the bad
 length header sits: a malformed document (to insert, upsert or replace with)
-throws `SlateError.Serialization`, and a malformed filter or update throws
+throws `SlateError.Serialization`, as does a filter or update whose outer framing
+is malformed; a malformed value nested inside a filter or update throws
 `SlateError.InvalidQuery`. An update operator that meets a stored value of the
 wrong type (`$inc` on a string, `$push` onto a non-array, a dotted path through a
 scalar) throws `SlateError.TypeMismatch` and leaves the document unchanged.

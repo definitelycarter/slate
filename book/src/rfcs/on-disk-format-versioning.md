@@ -5,13 +5,15 @@
 > (`index_encoding`, `catalog`), a shared `refuse_if_too_new` gate, and a
 > `check_and_migrate_formats` open pass that runs in place of the old
 > index-encoding-only migration. The catalog carries a version
-> (`CATALOG_VERSION = 1`, store-level marker + a `#[serde(default)]`
+> (`CATALOG_VERSION`, now 2 — v2 added vector-index config — store-level marker + a `#[serde(default)]`
 > `CollectionMeta.version`); a too-new store on disk refuses cleanly with the
-> typed `EngineError::UnsupportedFormatVersion`. The **record-format version is
+> typed `EngineError::UnsupportedFormatVersion`, which at the `Database` API
+> currently surfaces as `DbError::InvalidQuery` carrying its message
+> ([#77](https://github.com/definitelycarter/slate/issues/77)). The **record-format version is
 > design-reserved** (documented seam, no marker stamped — the tag byte stays the
 > backstop), per the scope discipline below. Surfaced in the same "what's missing
 > for a *proper embedded database*" survey as the
-> [Database Hardening](../roadmap.md#database-hardening--proposed) track. Slate
+> [Database Hardening](../roadmap.md#database-hardening) track. Slate
 > persists three independent on-disk formats — index entries, record blobs, and
 > the catalog — but only *one* (index encoding) carried a version and a migration
 > path. The other two had no compatibility story, so the first time either needed

@@ -3,6 +3,8 @@
 > **Status:** design spike — recommendation only, no engine code.
 > **Scope:** accelerate the `ST_DISTANCE` point-radius and `ST_WITHIN(polygon)`
 > predicates, which currently full-scan.
+>
+> **Remaining work is tracked in** [#43](https://github.com/definitelycarter/slate/issues/43).
 
 ## Problem
 

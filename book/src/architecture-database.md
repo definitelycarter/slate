@@ -8,7 +8,7 @@ The database layer composes the query stack (Tier 2) over `slate-engine` and exp
 
 ### Document Model
 
-Records are `bson::Document` values. There is no custom `Cell` or `Value` type — BSON's native types (`String`, `Int64`, `Double`, `Boolean`, `DateTime`, `Array`, `Document`) are used directly. This means nested documents and arrays are first-class citizens.
+Records are `bson::Document` values. There is no custom `Cell` type for stored records — BSON's native types (`String`, `Int64`, `Double`, `Boolean`, `DateTime`, `Array`, `Document`) are used directly. (`Value` in `slate-value` is only the undefined-or-BSON domain that functions and UDFs evaluate over.) This means nested documents and arrays are first-class citizens.
 
 ```rust
 let doc = doc! {
@@ -32,9 +32,12 @@ transaction you pass to its terminal. Operations are **lazy builders** — nothi
 runs until a terminal (`.execute(&txn)`, `.iter::<T>(&txn)`, `.iter_raw(&txn)`).
 
 ```rust
-use slate_db::{DatabaseBuilder, SortDirection};
-use slate_db::v2::IndexOptions;
+use slate_db::DatabaseBuilder;
+use slate_db::v2::{IndexOptions, TriggerFunction, ValidatorFunction};
 use bson::doc;
+
+#[derive(serde::Deserialize)]
+struct User { name: String }
 
 let db = DatabaseBuilder::new().open(store)?;
 
@@ -46,6 +49,7 @@ db.collections().create("users").execute(&txn)?;
 let users = db.collection("users");
 
 // Insert — builders finished with .execute(&txn) → WriteResult { affected }
+// (for an update, `affected` also counts matched documents it left unchanged)
 users.insert_one(doc! { "name": "Alice", "status": "active" }).execute(&txn)?;
 users.insert_many(vec![
     doc! { "_id": "bob",   "name": "Bob" },
@@ -67,30 +71,30 @@ let one = users.find(doc! { "_id": "bob" }).iter::<User>(&txn)?.next().transpose
 // Count — the std Iterator's own count (usize)
 let n = users.find(doc! {}).iter_raw(&txn)?.count();
 
-let filter = doc! { "status": "active" };
-
 // Update (merge — preserves unspecified fields). Defaults to ALL matches;
 // .one() restricts to the first.
-users.find(filter.clone())
+users.find(doc! { "status": "active" })
     .update(doc! { "$set": { "status": "archived" } }).execute(&txn)?;
-users.find(filter.clone())
+users.find(doc! { "_id": "bob" })
     .update(doc! { "$set": { "status": "archived" } }).one().execute(&txn)?;
 
 // Replace (full document swap, single row, pk preserved)
-users.find(filter.clone())
-    .replace(doc! { "name": "Alice", "status": "inactive" }).execute(&txn)?;
+users.find(doc! { "_id": "carol" })
+    .replace(doc! { "name": "Carol", "status": "inactive" }).execute(&txn)?;
 
 // Delete — ALL matches, or .one() for the first
-users.find(filter.clone()).delete().execute(&txn)?;
-users.find(filter).delete().one().execute(&txn)?;
+users.find(doc! { "status": "inactive" }).delete().execute(&txn)?;
+users.find(doc! { "status": "archived" }).delete().one().execute(&txn)?;
 
 // Index management
 users.indexes().create("email", IndexOptions::default()).execute(&txn)?; // backfills
 users.indexes().remove("email").execute(&txn)?;
-users.indexes().list(&txn)?;                       // -> Vec<String>
+users.indexes().list(&txn)?;                       // -> Vec<String> (includes the automatic "ttl" index)
 
 // Triggers — native: register a Rust fn in the bag (with_trigger /
-// triggers().register), then bind it to the collection here.
+// triggers().register), then bind it to the collection here. `audit` and
+// `require_name` must be registered, or writes to `users` in later transactions
+// are refused (a binding applies from the next transaction on).
 users.triggers()
     .create("audit_trigger", TriggerFunction::from_name("audit"))
     .execute(&txn)?;
@@ -107,12 +111,12 @@ db.collections().remove("users").execute(&txn)?;   // removes data, indexes, met
 txn.commit()?;
 ```
 
-> **Still flat (db-level API).** A few operations have no builder yet and remain
-> methods on `Database`/`Transaction`, pending the db-level API redesign:
+> **Flat by design (db-level API).** A few db-scoped operations stay methods on
+> `Database`/`Transaction` rather than handle builders (see the
+> [Public API Ergonomics RFC](./rfcs/db-api-cleanup.md)):
 > `db.verify(cf, coll)` / `db.repair(cf, coll)` (integrity), `db.stats()`, and the
 > db-global `db.list_collections()` (every column family, as `(cf, name)` pairs —
-> distinct from the cf-scoped `collections().list()` above). `list_collections`
-> will move to a handle in a later pass.
+> distinct from the cf-scoped `collections().list()` above).
 
 ### Concurrency and the Transaction Contract
 
@@ -123,6 +127,10 @@ A transaction makes the same guarantee on **every** backend:
 > writers are serialized **or** detected as conflicts at commit; in the conflict
 > case `commit()` returns `DbError::Conflict` and the transaction may be
 > retried.
+
+Hook bindings are the exception to read-your-writes: a transaction runs the
+validator and trigger bindings as of its `begin`, so one it creates applies only
+to later transactions.
 
 The conflict possibility is part of the contract **on every backend**, even
 those where it can't fire today — so a program written and tested against one
@@ -174,7 +182,7 @@ attempts out injects a sleep/backoff via `RetryPolicy::with_backoff` and
 budget is exhausted.
 
 **`delete_range` is the one non-transactional operation.** `Store::delete_range`
-prunes a key range *outside* any transaction: in-flight read transactions
+(store tier only; `Database` does not expose it) prunes a key range *outside* any transaction: in-flight read transactions
 (holding a snapshot) won't see the deletes. On memory and redb it takes its turn
 as a writer, so it waits for an open write transaction to finish; calling it on
 the thread that holds one deadlocks. On RocksDB it doesn't wait and takes no part
@@ -185,7 +193,8 @@ while transactions are in flight.
 
 **Not in v1:** savepoints / nested transactions (partial rollback). None of the
 three backends expose savepoints natively, so this would be engine-level
-write-buffering — deferred to its own RFC. The contract above is flat: begin →
+write-buffering — deferred to its own RFC
+([#33](https://github.com/definitelycarter/slate/issues/33)). The contract above is flat: begin →
 ops → commit/rollback, with no partial rollback implied.
 
 #### Write skew on RocksDB
@@ -232,7 +241,7 @@ reads the same injectable clock that backs TTL and `GETCURRENT*`
 
 **B — materialization cap (the OOM guard).** A ceiling on the rows a *blocking*
 node may buffer before aborting with `DbError::LimitExceeded`. It bounds every
-unbounded-memory path: `Sort`, `IndexMerge`, `Distinct`, `GroupBy` (which caps the
+unbounded-memory path in the executor: `Sort`, `IndexMerge`, `Distinct`, `Aggregate` (GROUP BY; it caps the
 rows *consumed*, so an `ARRAY_AGG` folding every row into a single group is bounded
 too), and the vector kNN's `WHERE` pre-filter candidate set. The cap is checked *as
 each buffer grows*, so it trips before the memory is spent, not after.
@@ -246,10 +255,16 @@ left unset on an override inherits the database default. `Timeout` and
 big"; neither is retryable — raise the limit, or narrow the query (add a `LIMIT` or
 an index) so it streams instead of materializing.
 
-**Scope.** The deadline bounds query *reads*; the write path (and the out-of-band
-`delete_range`) is not deadline-checked. Input-size limits (max document / key /
-value size → `DbError::TooLarge`) and a rows-*examined* cap are designed in the
-[Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md) but deferred.
+**Scope.** A per-query override (`.deadline(..)` / `.materialization_cap(..)`) exists
+only on the read builders. Writes have no override but inherit the database-wide
+limits, so a default deadline still bounds an update or delete over a full scan. The
+store-level `delete_range` is not deadline-checked, and on redb neither limit covers
+the copy a scan makes inside a write transaction (see
+[Storage](./architecture-storage.md#implementation-redb-redbstore)). Input-size limits (max document / key /
+value size → `DbError::TooLarge`, [#36](https://github.com/definitelycarter/slate/issues/36))
+and a rows-*examined* cap ([#37](https://github.com/definitelycarter/slate/issues/37))
+are designed in the [Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md)
+but deferred.
 
 ### Query Execution
 
@@ -271,11 +286,11 @@ For a join-free query the planner binds the whole row to a single alias (`RowBin
 **Key properties:**
 
 - **No deserialization** — the entire pipeline stays in raw bytes. Rows that fail a filter are never cloned or materialized.
-- **Compiled expressions** — `Filter`/`Project` compile their expression once per query (`raweval::compile`) and evaluate the resolved form per row, rather than re-walking the AST.
+- **Compiled expressions** — `Filter`/`Project` compile their expression once per node execution (`raweval::compile`; once per outer row inside a correlated subquery) and evaluate the resolved form per row, rather than re-walking the AST.
 - **Sargability** — equality/range conjuncts on indexed fields push into an `IndexScan`; primary-key equality becomes a direct `KeyLookup`; the rest stays a residual `Filter`.
 - **Index union for OR** — OR queries with indexed branches use `IndexMerge(Or)` to combine ID sets, avoiding full scans.
 - **Dot-notation field access** — filters, sorts, and projections support nested paths like `"address.city"`.
-- **Plan-time hook resolution** — triggers and validators are resolved from a snapshot at plan time and wired into the plan tree: each storing write carries its validators and before-triggers as `WriteHooks`, after-triggers wrap it as `Plan::Trigger`, and a delete's before-triggers are a `Node::Trigger`. Zero overhead for collections without hooks. See [Triggers & Validators](./scripting.md).
+- **Plan-time hook resolution** — triggers and validators are resolved from a snapshot at plan time and wired into the plan tree: each storing write carries its validators and before-triggers as `WriteHooks`, after-triggers wrap it as `Plan::Trigger` (except upsert, which fires its after-triggers from its own `WriteHooks`, since only each document's outcome says whether it was inserted or updated), and a delete's before-triggers are a `Node::Trigger`. Zero overhead for collections without hooks. See [Triggers & Validators](./scripting.md).
 - **Native validators and triggers** — both are native Rust (`dyn Validator` / `dyn Trigger` from a database-scoped bag, resolved once per query and run behind a panic boundary); validators are `Pure` (they see only the final document, just before it is stored), triggers get a column-family-confined read-write context. There is no embedded VM, so the whole query stack builds without `mlua` and compiles to `wasm32`. Register functions before open via `DatabaseBuilder::with_trigger` / `with_validator`, or at runtime via `triggers().register` / `validators().register`.
 
 ### Logical Export / Import
@@ -295,6 +310,14 @@ dump/
   <cf>.<collection>.bson   ← one streamed document file per collection (concatenated raw BSON)
 ```
 
+File names are not escaped, so a `.` in a column-family or collection name can
+make two collections share a file: cf `a.b` + collection `c` and cf `a` +
+collection `b.c` both write `a.b.c.bson`. The export still succeeds, but the
+second file overwrites the first, and import then loads the surviving
+collection's documents into both. Names are not checked for path separators
+either, so a name containing `../` writes outside the dump directory. Avoid such
+names when exporting ([#85](https://github.com/definitelycarter/slate/issues/85)).
+
 `export` walks each collection through a read-only snapshot and streams native raw
 BSON. `import` recreates collections from the manifest, reloads documents, and
 **rebuilds index entries from the records** — index entries are never dumped. That
@@ -310,18 +333,23 @@ metric, element width), and the validator / trigger / UDF bindings as
 `BindingDef { name, func }` pairs. Native code is never dumped: the importing
 process registers the same functions, and a binding whose target is missing is
 recreated anyway and reported by `dangling_bindings()` (a dangling validator or
-trigger blocks writes, as for any unresolved binding). Bindings are recreated after
-the documents load, so dumped documents are not re-validated and triggers do not
-re-fire. Version-1 dumps (index identities + unique subset only) still import.
+trigger blocks writes, as for any unresolved binding). For a collection the import
+creates, bindings are recreated after its documents load, so those documents are
+not re-validated and triggers do not re-fire. An existing target collection is
+reused as is: the manifest's definition and bindings are not applied, and the
+collection's own validators and triggers run on the imported documents. Version-1 dumps (index identities + unique subset only) still import.
 
-Scope is whole-DB or per-collection in both directions. Collision behavior on an
-existing target is `OnCollision::Error` (default) / `Overwrite` / `Skip`. The BSON
+Scope is whole-DB or per-collection in both directions. `OnCollision::Error` (default) /
+`Overwrite` / `Skip` decides what happens to a document whose primary key already exists.
+`Skip` covers only that collision: a document that clashes with an existing one on a
+unique index still fails with `UniqueViolation` and aborts the import
+([#97](https://github.com/definitelycarter/slate/issues/97)). The BSON
 canonical format is lossless — ObjectId, DateTime, and Decimal128 survive a
 round-trip. Public types (`Manifest`, `CollectionDef`, `IndexDef`, `BindingDef`, `ExportOptions`,
 `ImportOptions`, `ExportReport`, `ImportReport`, `OnCollision`) are re-exported
 from `slate-db`. See the
 [Logical Export / Import RFC](./rfcs/logical-export-import.md). JSONL interop export
-is deferred; `.seed` already ingests JSONL.
+is deferred ([#38](https://github.com/definitelycarter/slate/issues/38)); `.seed` already ingests JSONL.
 
 ## Platform Bindings
 
@@ -346,7 +374,7 @@ const docs = db.find("users", { name: "Alice" });
 
 - **Auto-commit** — each method creates a transaction, executes, and commits/rolls back. Same pattern as `slate-uniffi`.
 - **JS-native interface** — `JsValue` in/out via `serde-wasm-bindgen`. No `Uint8Array` encoding required.
-- **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count.
-- **MemoryStore only** — no filesystem access on wasm32. Persistent storage (OPFS, IndexedDB) is future work.
-- **Clock injection** — uses `Date.now()` via `js_sys` since `SystemTime::now()` panics on wasm32. Injected through `DatabaseBuilder::with_clock()`.
-- **No native runtime deps** — `slate-db` is pulled with `default-features = false`, excluding the native PRNG/TTL pieces (`rand`/`getrandom`, which don't target wasm32). Triggers, validators, and UDFs are native Rust functions with no embedded VM, so they cross to wasm with no extra wiring — the host registers closures via `with_trigger` / `with_validator` / `with_udf` like any other build. The `wasm32-unknown-unknown` build of this crate is guarded in CI.
+- **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count (an update omits documents it left unchanged, which a Rust `WriteResult.affected` would count, [#89](https://github.com/definitelycarter/slate/issues/89)).
+- **MemoryStore only** — no filesystem access on wasm32. Persistent storage (OPFS, IndexedDB) is future work: see the [MemoryStore Persistence RFC](./rfcs/memorystore-persistence.md) ([#50](https://github.com/definitelycarter/slate/issues/50)).
+- **Clock injection** — uses `Date.now()` via `js_sys` since `SystemTime::now()` panics on wasm32. Injected through `DatabaseBuilder::with_clock()`; `RAND()` likewise gets `Math.random` through `with_rand()`.
+- **No native runtime deps** — `slate-db` is pulled with `default-features = false`, excluding the native PRNG/TTL pieces (`rand`/`getrandom`, which don't target wasm32). Triggers, validators, and UDFs are native Rust functions with no embedded VM, so `slate-db` compiles to wasm32 with them intact — a Rust crate built for wasm registers them via `with_trigger` / `with_validator` / `with_udf` like any other build. The `SlateDb` JS binding doesn't expose hook registration yet. The `wasm32-unknown-unknown` build of this crate is guarded in CI.

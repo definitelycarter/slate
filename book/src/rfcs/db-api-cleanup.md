@@ -1,19 +1,21 @@
 # RFC: Public API Ergonomics — the `Collection` handle
 
 > **Status: done — shipped and canonical.** Reorganized the collection-scoped public
-> API around a `Collection` handle (off `db` / `txn`), a **build-lazily /
+> API around a `Collection` handle (off `db`; the transaction is passed to the terminal), a **build-lazily /
 > run-at-a-terminal** execution model, and a clean `create` / `remove` / `delete` verb set.
 > All phases landed on `main`: v2 was built standalone (Phase 0, slices A–E under
 > `crates/slate-db/src/v2/`), vetted at parity (Phase 1), then made canonical via the
 > **build-then-invert** migration (Phase 2) — the flat `Transaction`/`Database` CRUD methods
 > were **deleted** (route 1: consumers, benches, tests, and the uniffi/wasm bindings all
 > point at v2 directly), and the docs flipped to v2 (Phase 3). What remains on
-> `Transaction`/`Database` is exactly the lifecycle + admin census below (`begin`/`commit`/
-> `rollback`, `backup`/`verify`/`repair`, `stats`/`collection_stats`, `purge_expired`,
+> `Transaction`/`Database` is exactly the lifecycle + admin census below (`begin`/`begin_with`/`commit`/
+> `rollback`, `transact`/`transact_with`, `backup`/`export`/`import`/`verify`/`repair`, `stats`/`collection_stats`, `purge_expired`,
 > `list_collections`, `shutdown`, `dangling_bindings`). The ten design forks are resolved in
 > [Decisions](#decisions). **Deferred sub-parts** (not blockers): the `begin_read()` /
 > `begin_write()` distinct-types split (Decision 3 — still a runtime read-vs-write check), and
 > a db-wide "purge every collection" sweep (Decision 7).
+>
+> **Remaining work is tracked in** [#48](https://github.com/definitelycarter/slate/issues/48), [#49](https://github.com/definitelycarter/slate/issues/49).
 
 ## Problem
 

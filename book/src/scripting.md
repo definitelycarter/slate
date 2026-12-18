@@ -40,7 +40,7 @@ The user write fails even if the trigger ignores the error, so a trigger cannot 
 
 ### A failed statement is not undone
 
-Documents are validated and written one at a time, and a transaction has no per-statement rollback. If `insert_many` rejects its third document, the first two **stay in the transaction**, and so do any writes their triggers made. The same goes for every multi-document write (`update`, `delete`, `upsert_many`, `merge_many`) and every kind of failure, such as a duplicate key or a trigger error.
+Documents are validated and written one at a time, and a transaction has no per-statement rollback. If `insert_many` rejects its third document, the first two **stay in the transaction**, and so do any writes their triggers made. The same goes for every multi-document write (`update`, `delete`, `upsert_many`, `merge_many`) and every kind of failure, such as a duplicate key or a trigger error. Whether a failed statement should undo its own earlier writes is an open decision ([#54](https://github.com/definitelycarter/slate/issues/54)).
 
 The transaction itself is still all-or-nothing, so after a failed write, roll back unless you want to keep the part that succeeded:
 
@@ -61,7 +61,7 @@ match users.insert_many(docs).execute(&txn) {
 
 A validator is `Fn(&ValidatorCtx) -> Result<Verdict, ValidatorError>`; if any returns `Verdict::Reject(reason)` — or errors, or panics — the document is not written and the statement fails. Validators are `Pure`: `ValidatorCtx` exposes only the candidate document (`ctx.doc()`), so a validator structurally cannot touch the database. Hooks are `(hook_name, native_function)` bindings; the executor resolves each against its live bag once per statement — a dangling binding (bound but unregistered) aborts the statement up front.
 
-**`Node::Trigger`** — a tap, used before a delete. Fires each bound native trigger as a side effect, passing the document through unchanged. A trigger is `Fn(&TriggerCtx) -> Result<(), TriggerError>`: `ctx.action()` is the firing event, `ctx.doc()` the candidate document, and it has read-write access to *other* documents via `ctx.get`/`ctx.put`/`ctx.delete`/`ctx.merge` (the last a field-merge upsert: overlay a document's fields onto the row with the same pk, inserting it if absent). That access is **confined to the firing column family** — the context names a collection, never a cf, so cross-cf access is structurally impossible. An error or panic aborts the write (fail-safe). Like validators, the node carries `(trigger_name, native_function)` bindings, resolved against the live trigger bag once per query — a dangling binding aborts the write up front.
+**`Node::Trigger`** — a tap, used before a delete. Fires each bound native trigger as a side effect, passing the document through unchanged. A trigger is `Fn(&TriggerCtx) -> Result<(), TriggerError>`: `ctx.action()` is the firing event, `ctx.doc()` the candidate document, and it has read-write access to *other* documents via `ctx.get`/`ctx.put`/`ctx.delete`/`ctx.merge` (the last a field-merge upsert: overlay a document's fields onto the row with the same pk, inserting it if absent). That access is **confined to the firing column family** — the context names a collection, never a cf, so cross-cf access is structurally impossible. An error or panic aborts the write (fail-safe). Like validators, the node carries `(trigger_name, native_function)` bindings, resolved against the live trigger bag once per statement — a dangling binding aborts the write up front.
 
 **`Plan::Trigger`** — identical behavior to `Node::Trigger`, but wraps an entire `Plan` instead of a `Node`. Used for after-mutation triggers that need to see the result of the mutation.
 
@@ -77,6 +77,8 @@ Each mutation type fires before/after trigger pairs:
 | Delete | `deleting` | `deleted` |
 
 Upsert and merge fire the insert or update pair, depending on whether the document exists.
+
+An update or merge that leaves the document unchanged stores nothing: it fires the before-trigger (`updating`) but not the after-trigger (`updated`), so a trigger that expects pairs will see an unmatched `updating`.
 
 Before-triggers see the **source** document (old state for updates, new doc for inserts, including a generated `_id`). After-triggers see the **result** document (the doc as written to storage).
 
@@ -98,7 +100,7 @@ Plan::Trigger { action: "updated", triggers }
         └── Filter → KeyLookup → IndexScan   (or Filter → Scan)
 ```
 
-`EXPLAIN` lists the hooks on the write's line: `Update users SET age = 5 validators=[valid_age] triggers=[audit]`.
+`EXPLAIN` lists the hooks on the write's line: `Update default_cf.users SET age = 5 validators=[valid_age] triggers=[audit]`.
 
 **Delete (no validation — nothing being written):**
 
@@ -117,12 +119,12 @@ Upsert's trigger actions are runtime-conditional: `inserting`/`inserted` for new
 
 ### Hook Resolution
 
-Hooks are not discovered at execution time. The planner resolves them from the `HookSnapshot`:
+Hooks are not discovered at execution time. They come from the `HookSnapshot`:
 
 1. `HookSnapshot` is captured at `begin()` time via `ArcSwap` (lock-free load).
-2. The planner calls `snapshot.validators_for(cf, collection)` and `snapshot.triggers_for(cf, collection)`. Each yields its `(name, native_function)` bindings — the code resolves from the live bag at exec time.
+2. slate-db's write builders read `snapshot.validators_for(cf, collection)` and `snapshot.triggers_for(cf, collection)` and pass the bindings to the planner in its `PlanContext`. Each binding is a `(name, native_function)` pair — the code resolves from the live bag at exec time.
 3. The planner puts the validators and before-triggers in the write's `WriteHooks`, and wraps the plan for after-triggers.
 4. If no hooks exist, `WriteHooks` is empty and no wrapper is added.
 
-When a transaction commits after modifying hooks (`triggers().create`, `validators().create`, `validators().register`, `triggers().remove`, etc.), the `HookRegistry` is swapped with a fresh snapshot so subsequent transactions see the updated bindings.
+When a transaction commits after changing hook bindings (`triggers().create`, `validators().create`, `triggers().remove`, etc.), the `HookRegistry` is swapped with a fresh snapshot so subsequent transactions see the updated bindings. `register`/`unregister` are different: they change the live native-function bag immediately, with no transaction, so a binding resolves to the new code on its next execution.
 

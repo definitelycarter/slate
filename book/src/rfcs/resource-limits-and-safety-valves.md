@@ -15,6 +15,8 @@
 > `DbError::TooLarge`, a write-path change) and **D** a rows-*examined* cap (best
 > landed with the [Observability RFC](./observability-and-introspection.md)'s
 > shared counter). The original framing follows.
+>
+> **Remaining work is tracked in** [#36](https://github.com/definitelycarter/slate/issues/36), [#37](https://github.com/definitelycarter/slate/issues/37).
 
 ## Problem
 

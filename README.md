@@ -6,24 +6,23 @@ A document database built in Rust. Schema-flexible BSON documents with pluggable
 
 - **BSON document storage** — schema-flexible documents; the query pipeline filters, projects, and sorts directly over raw BSON bytes, with no serde deserialization
 - **Atomic mutations** — `$set`, `$inc`, `$unset`, `$rename`, `$push`, `$pop`, `$lpush` with dot-path support — no read-modify-write required
-- **Multi-statement transactions** — `db.begin(read_only)` groups many operations into one atomic commit, with a documented cross-backend contract: snapshot isolation taken at `begin`, read-your-writes, and a commit-time write-write conflict possible on every backend (`DbError::Conflict`). `db.transact(|txn| …)` runs a closure and retries on conflict — bounded and `wasm32`-safe by default, with an optional injectable backoff. See the [transaction & concurrency contract](book/src/architecture-database.md#concurrency-and-the-transaction-contract)
+- **Multi-statement transactions** — `db.begin(read_only)` groups many operations into one atomic commit, with a documented cross-backend contract: snapshot isolation taken at `begin`, read-your-writes, and a commit-time write-write conflict (`DbError::Conflict`) that is part of the contract on every backend but only fires on RocksDB today. `db.transact(|txn| …)` runs a closure and retries on conflict — bounded and `wasm32`-safe by default, with an optional injectable backoff. See the [transaction & concurrency contract](book/src/architecture-database.md#concurrency-and-the-transaction-contract)
 - **Query engine** — filters, sorts, projections, pagination, distinct queries, dot-notation paths, and array element matching
 - **Two query surfaces** — a MongoDB-style `find` and a CosmosDB-style SQL (`SELECT * | VALUE <expr> | <cols>  FROM c [JOIN ...] [WHERE ...] [ORDER BY ...]` via `collection.query()`) that lower to one shared planner/executor
-- **Change detection (watch queries)** — register a filter on a collection and get matching inserts/updates/deletes delivered as they commit, by callback (`watch`/`watch_query`) or a pull cursor (`stream`/`stream_query`); BSON or SQL filter, coalesced per-commit and recast to set enter/leave events — in-process reactivity for live UIs, IoT rules, and sync, with no server or polling
+- **Change detection (watch queries)** — register a filter on a collection and get matching inserts/updates/deletes delivered as they commit, by callback (`.watch(cb)`) or a pull cursor (`.stream()`) on a `find` or `query` builder; BSON or SQL filter, coalesced per-commit and recast to set enter/leave events — in-process reactivity for live UIs, IoT rules, and sync, with no server or polling
 - **Indexed queries** — single-field, compound (multi-field, leftmost-prefix), and unique indexes with automatic plan optimization (index scans, index-merge for OR, and a galloping skip-merge that intersects an all-equality AND bounded by its most selective index)
-- **Vector search** — flat (exact, brute-force) k-nearest-neighbour over embedding fields: `ORDER BY VECTORDISTANCE(c.embedding, @q) LIMIT k` seeks a per-field vector index (cosine / dot-product / euclidean), with `WHERE` pre-filtering before the top-k; on-device RAG / semantic search (the app supplies embeddings, Slate stores and searches them). Optional **quantized storage** — `float16` (2× smaller) or `int8` (~4×) via `VectorIndexOptions::float16`/`::int8` — stays effectively exact by rescoring the shortlist against each document's full-precision vector
+- **Vector search** — flat (exact, brute-force) k-nearest-neighbour over embedding fields: `ORDER BY VECTORDISTANCE(c.embedding, @q) DESC LIMIT k` seeks a per-field vector index (cosine / dot-product, where higher is closer; use `ASC` for a euclidean index, where lower is closer), with `WHERE` pre-filtering before the top-k; on-device RAG / semantic search (the app supplies embeddings, Slate stores and searches them). Optional **quantized storage** — `float16` (2× smaller) or `int8` (~4×) via `VectorIndexOptions::float16`/`::int8` — stays effectively exact by rescoring the shortlist against each document's full-precision vector
 - **Observability** — `EXPLAIN` plus `EXPLAIN ANALYZE` (the plan tree annotated with per-node `rows=`/`examined=` counts), a `stats()` size/cardinality surface, and feature-gated `tracing` spans (off by default, zero-cost when off)
 - **Native functions (UDFs)** — register Rust functions in a database-scoped bag (`with_udf` / `functions().register`) and bind them per-collection (`functions().create`), callable as `udf.name(...)` in SQL; an unbound name fails at plan time, and the bound function is looked up once per node execution, not per row (a binding to an unregistered function errors when the call is evaluated; bindings are per-collection) and runs behind a panic boundary
 - **Native validators** — register Rust functions in a database-scoped bag and bind them per collection (`with_validator` / `validators().register` + `validators().create`) to gate every insert, update, replace, upsert and merge: a validator sees the final document as it will be stored, returns `Verdict::Accept` or `Verdict::reject(reason)`, runs behind a panic boundary, and a dangling binding fails writes safely (the binding resolves once per statement, then runs per document)
-- **Native triggers** — register Rust functions in a database-scoped bag and bind them per collection (`with_trigger` / `triggers().register` + `triggers().create`) to run side effects on writes: a trigger sees the action and candidate document and can read/write other documents in the same column family, runs behind a panic boundary, and a dangling binding fails writes safely (the binding resolves once per query)
+- **Native triggers** — register Rust functions in a database-scoped bag and bind them per collection (`with_trigger` / `triggers().register` + `triggers().create`) to run side effects on writes: a trigger sees the action and candidate document and can read/write other documents in the same column family, runs behind a panic boundary, and a dangling binding fails writes safely (the binding resolves once per statement)
 - **Online backup** — `db.backup(path)` for hot snapshots (RocksDB checkpoint, redb snapshot copy)
-- **Logical export / import** — `db.export(path)` / `db.import(path)` write a portable BSON dump (manifest + per-collection document streams) that rebuilds indexes on load, for cross-backend migration (e.g. redb → RocksDB), seeding, and recovery
+- **Logical export / import** — `db.export(path, ExportOptions::default())` / `db.import(path, ImportOptions::default())` write a portable BSON dump (manifest + per-collection document streams) that rebuilds indexes on load, for cross-backend migration (e.g. redb → RocksDB), seeding, and recovery
 - **Encryption at rest via the OS** — relies on the device's full-disk / file-level encryption (iOS Data Protection, FileVault/APFS, equivalents), which protects the whole on-disk file — keys, values, and `_id`s — on a locked or powered-off device; no app-level crypto. See [the guarantee and threat model](book/src/architecture-storage.md#encryption-at-rest)
 - **Three storage backends** — RocksDB (fast), redb (pure Rust, no C dependencies), in-memory (ephemeral, default)
-- **Swift/Apple embedding** — UniFFI bindings, XCFramework builds for macOS and iOS
+- **Swift/Apple embedding** — UniFFI bindings, an iOS XCFramework, plus a macOS library
 - **WebAssembly** — wasm-bindgen bindings with JS-native object interface (no BSON library required), powering an in-browser [query playground](book/src/playground.md) in the docs
 - **Interactive shell** — `slate`, a REPL to create collections, insert documents, and run SQL against a live (in-memory or persistent) database
-- **Sub-millisecond indexed queries** at 10k records across all backends
 
 ## Crate Structure
 
@@ -31,7 +30,7 @@ A document database built in Rust. Schema-flexible BSON documents with pluggable
 slate/
   ├── slate-store            → Store/Transaction traits, RocksDB + redb + MemoryStore backends
   ├── slate-rawbson          → Fast raw byte-level BSON field scanner + document merge (shared leaf)
-  ├── slate-engine           → Storage engine: key encoding, TTL, indexes, catalog, record format
+  ├── slate-engine           → Engine layer: key encoding, TTL, indexes, catalog, record format
   ├── slate-ast              → Shared query AST — the IR both query surfaces target
   ├── slate-query            → MongoDB find front-end: FindOptions/Sort + filter→AST translation
   ├── slate-sql              → CosmosDB-style SQL front-end: SQL text → AST
@@ -62,15 +61,16 @@ cargo test --workspace
 # Run database benchmarks (criterion suite)
 cargo bench -p slate-db --features bench-internals
 
-# Run store benchmarks (500k x 10KB records)
-cargo run --release -p slate-store-bench
+# Run store benchmarks (add --features redb --bench redb for redb)
+cargo bench -p slate-store --bench memory
 
 # Run examples
 cargo run --example basic -p slate-db
 cargo run --example triggers -p slate-db
 cargo run --example validators -p slate-db
 
-# Launch the interactive shell (in-memory; --rocksdb <path> to persist)
+# Launch the interactive shell (in-memory; to persist, build with
+# --features redb and pass -- --redb <path>, or the same for rocksdb)
 cargo run -p slate-cli
 ```
 
@@ -99,7 +99,7 @@ use slate_db::DatabaseBuilder;
 use slate_db::v2::IndexOptions;
 use slate_store::RocksStore; // or RedbStore for pure-Rust (no C deps)
 
-let store = RocksStore::open("/tmp/slate-data")?;
+let store = RocksStore::open(std::path::Path::new("/tmp/slate-data"))?;
 let db = DatabaseBuilder::new().open(store)?;
 
 // Insert
@@ -160,7 +160,8 @@ let db = DatabaseBuilder::new()
             _ => Ok(Verdict::reject("name is required")),
         }
     })
-    // Native trigger — mirror every mutation into an audit collection (same cf)
+    // Native trigger — write an audit row for each trigger action, before and
+    // after (`inserting`, `inserted`, ...), into another collection in the same cf
     .with_trigger("audit", |ctx: &TriggerCtx| {
         let id = ctx.doc().get_str("_id").unwrap_or("?");
         ctx.put("audit", &bson::rawdoc! {
@@ -175,6 +176,8 @@ let db = DatabaseBuilder::new()
 let accounts = db.collection("accounts");
 
 let txn = db.begin(false)?;
+db.collections().create("accounts").execute(&txn)?;
+db.collections().create("audit").execute(&txn)?; // the trigger's target must exist
 // Bind the registered native functions to this collection
 accounts.validators()
     .create("require_name", ValidatorFunction::from_name("require_name"))
@@ -190,12 +193,12 @@ merge, so an already invalid document can still be repaired. A trigger's
 `ctx.put` and `ctx.merge` are validated against the target collection too; a
 rejection fails the user write that fired the trigger. Trigger writes do not fire
 further triggers. A failed multi-document write keeps its earlier
-documents in the transaction, so roll back unless you want them. See
+documents in the transaction, so roll back unless you want them ([#54](https://github.com/definitelycarter/slate/issues/54)). See
 [Triggers & Validators](book/src/scripting.md).
 
 ## Performance
 
-See [benchmarks](book/src/benchmarks.md) for full results including MemoryStore vs RocksDB vs redb comparisons across bulk inserts, queries, indexes, and concurrency tests.
+See [benchmarks](book/src/benchmarks.md) for methodology and results: query and distinct benches on MemoryStore, write benches on MemoryStore and redb, and raw store throughput for all three backends.
 
 ## Documentation
 
@@ -209,12 +212,14 @@ mdbook build book   # render to book/book (what CI verifies)
 The book includes an in-browser **[Playground](book/src/playground.md)** —
 runnable SQL cells that execute real slate queries client-side via the
 `slate-wasm` build, with no backend. The playground fetches its WebAssembly
-module over HTTP, so it only activates under `mdbook serve` (not when opening an
-`.html` file from disk); blocks degrade to static examples otherwise.
+module over HTTP, so it only activates when the book is served over HTTP (e.g.
+`mdbook serve`), not when opening an
+`.html` file from disk; blocks degrade to static examples otherwise.
 
 The playground ships a prebuilt wasm bundle (`book/src/playground/pkg`, checked
 in) so `mdbook build` needs no Rust/wasm toolchain. Rebuild it after changing
-`crates/slate-wasm`:
+`crates/slate-wasm` or any crate it compiles in (the engine and query stack);
+otherwise the playground runs older engine code:
 
 ```bash
 ./book/build-playground.sh   # requires wasm-pack + the wasm32 target
