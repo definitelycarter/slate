@@ -1,0 +1,17 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT c.category, MAX(IIF(c.price > 1000, c.tags, c.price)) AS m FROM c GROUP BY c.category",
+  "result": [
+    {
+      "category": "Electronics"
+    },
+    {
+      "category": "Furniture",
+      "m": 399.99
+    },
+    {
+      "category": "Stationery",
+      "m": 24.99
+    }
+  ]
+}

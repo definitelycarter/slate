@@ -1,0 +1,9 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT MIN(IIF(c.price > 1000, c.tags, c.price)) AS m, COUNT(1) AS n FROM c",
+  "result": [
+    {
+      "n": 5
+    }
+  ]
+}
