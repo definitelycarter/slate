@@ -35,10 +35,16 @@ SELECT VALUE UPPER("hello world")
   The exceptions are called out below: `ABS` keeps integers as integers (returning
   `Int64`; an `Int32` widens), the `INT*` integer/bitwise functions return `Int64`,
   and `INC` is type-preserving.
-  A stored `Decimal128` counts as a number for comparison, arithmetic operators,
-  `SUM`/`AVG`, and `IS_NUMBER`/`IS_INTEGER`/`IS_FINITE_NUMBER`, but the scalar math
-  functions, `ABS`, and `TOSTRING` don't accept it yet (they return undefined), and
-  `IS_PRIMITIVE` returns `false` for it ([#80](https://github.com/definitelycarter/slate/issues/80)).
+  A stored `Decimal128` reads as its `f64` value, so it counts as a number for
+  comparison, arithmetic operators, `SUM`/`AVG`, the type tests (`IS_NUMBER`,
+  `IS_PRIMITIVE`, …) and function arguments. Wherever a function accepts a
+  `Double`, it accepts the equivalent decimal under the same rules: the math
+  functions and `ABS` return a `Double` (`FLOOR` of decimal `-2.5` → `-3.0`), the
+  `INT*` functions take an integral decimal, and counts and positions truncate a
+  fractional one, as they do a fractional `Double`. `TOSTRING` is the exception: it
+  prints the decimal's own string (`"-2.5"`). `INC` doesn't accept a decimal, and
+  decimal elements of a `VECTORDISTANCE` vector or of GeoJSON coordinates aren't
+  read as numbers.
 - **Fractional counts and indexes are truncated.** `ARRAY_SLICE`, `CHOOSE`,
   `SUBSTRING`, `LEFT`, `RIGHT`, `INDEX_OF` and `REPLICATE` currently truncate a
   fractional number argument (`CHOOSE(1.9, "a", "b")` → `"a"`) rather than
@@ -54,7 +60,7 @@ SELECT VALUE UPPER("hello world")
 
 ### `ABS(num)`
 Absolute value of a numeric expression.
-- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined. `ABS` of the minimum `Int64` overflows ([#78](https://github.com/definitelycarter/slate/issues/78)).
+- **Returns:** unlike the other math functions, an integer input stays an integer: `Int64` (an `Int32` widens to `Int64`). A `Double` or `Decimal128` input returns a `Double`, and non-numeric input yields undefined. The one integer that becomes a `Double` is the minimum `Int64` (`-9223372036854775808`), whose absolute value doesn't fit in an `Int64`: `ABS` returns the `Double` `9223372036854775808`, as Cosmos's all-double model does.
 - **Example:** `ABS(-5)` → `5`
 
 ```slate-sql
@@ -270,8 +276,9 @@ SELECT VALUE TRUNC(2.37)
 
 ## Integer & bitwise
 
-The `INT*` functions operate on integers and return `Int64`; a fractional or
-non-numeric argument yields `undefined`. `NUMBERBIN` and `INC` are listed here too
+The `INT*` functions operate on integers and return `Int64`. An integral `Double`
+or `Decimal128` (`4.0`) counts as an integer; a fractional or non-numeric argument
+yields `undefined`. `NUMBERBIN` and `INC` are listed here too
 but follow their own rules below.
 
 ### `INTADD(num1, num2)`
@@ -470,7 +477,7 @@ SELECT VALUE IS_OBJECT({ "name": "Tecozow coat" })
 
 ### `IS_PRIMITIVE(expr)`
 Whether the value is a primitive: string, boolean, number, or null.
-- **Returns:** `Boolean`; arrays, objects, and undefined return `false`.
+- **Returns:** `Boolean`; any number type (including `Decimal128`) returns `true`; arrays, objects, and undefined return `false`.
 - **Example:** `IS_PRIMITIVE("value")` → `true`
 
 ```slate-sql
@@ -712,7 +719,7 @@ SELECT VALUE SUBSTRING("AdventureWorks", 9, 5)
 
 ### `TOSTRING(value)`
 Returns a string representation of a value (strings verbatim, numbers/booleans/null as JSON tokens, arrays/objects as compact JSON).
-- **Returns:** String; `undefined` stays `undefined`.
+- **Returns:** String; a `Decimal128` prints as its own decimal string (`"-2.5"`, trailing zeros kept), not its `f64` value; `undefined` stays `undefined`.
 - **Example:** `TOSTRING(125)` → `"125"`
 
 ```slate-sql

@@ -1,5 +1,6 @@
 //! `IS_PRIMITIVE(expr)` — whether the value is a primitive: string, boolean,
-//! number, or null. Arrays, objects, and undefined are not primitives.
+//! number, or null. Arrays, objects, and undefined are not primitives. A
+//! `Decimal128` is a number here, as it is for `IS_NUMBER`.
 //! (Type-test → boolean.)
 
 use bson::Bson;
@@ -19,6 +20,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
                 | Bson::Int32(_)
                 | Bson::Int64(_)
                 | Bson::Double(_)
+                | Bson::Decimal128(_)
                 | Bson::Null
         )
     ))))
@@ -53,6 +55,14 @@ mod tests {
         ];
         for (input, expected) in cases {
             assert_eq!(call("IS_PRIMITIVE", vec![input]).unwrap(), def(expected));
+        }
+    }
+
+    #[test]
+    fn decimal_is_primitive() {
+        for s in ["4", "-2.5", "NaN", "Infinity"] {
+            let d = def(s.parse::<bson::Decimal128>().unwrap());
+            assert_eq!(call("IS_PRIMITIVE", vec![d]).unwrap(), def(true), "{s}");
         }
     }
 }

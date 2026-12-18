@@ -3,6 +3,8 @@
 //! - A string is returned unchanged (no quotes).
 //! - Numbers, booleans and `null` render as their JSON token (`125`, `false`,
 //!   `null`); `NaN`/`±Infinity` render as `NaN`/`Infinity`/`-Infinity`.
+//! - A `Decimal128` renders as its own decimal string (`-2.5`, `1.10`), not its
+//!   f64 value, so the exact stored value survives.
 //! - Arrays and objects render as compact JSON, recursively.
 //! - `undefined` stays `undefined`.
 //!
@@ -50,6 +52,7 @@ fn write_value(out: &mut String, b: &Bson) -> bool {
         Bson::Int32(i) => out.push_str(&i.to_string()),
         Bson::Int64(i) => out.push_str(&i.to_string()),
         Bson::Double(f) => out.push_str(&fmt_double(*f)),
+        Bson::Decimal128(d) => out.push_str(&d.to_string()),
         Bson::Array(a) => {
             out.push('[');
             for (i, e) in a.iter().enumerate() {
@@ -151,6 +154,23 @@ mod tests {
             call("TOSTRING", vec![def(bson::Bson::Null)]).unwrap(),
             def("null")
         );
+    }
+
+    #[test]
+    fn decimal_renders_its_own_string() {
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+        assert_eq!(call("TOSTRING", vec![dec("-2.5")]).unwrap(), def("-2.5"));
+        assert_eq!(call("TOSTRING", vec![dec("4")]).unwrap(), def("4"));
+        // Trailing zeros are part of the decimal's value and are kept.
+        assert_eq!(call("TOSTRING", vec![dec("1.10")]).unwrap(), def("1.10"));
+        assert_eq!(call("TOSTRING", vec![dec("NaN")]).unwrap(), def("NaN"));
+        assert_eq!(
+            call("TOSTRING", vec![dec("-Infinity")]).unwrap(),
+            def("-Infinity")
+        );
+        // Nested in an array, too.
+        let arr = bson::Bson::Array(vec![bson::Bson::Decimal128("2.50".parse().unwrap())]);
+        assert_eq!(call("TOSTRING", vec![def(arr)]).unwrap(), def("[2.50]"));
     }
 
     #[test]

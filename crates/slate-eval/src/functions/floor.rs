@@ -33,4 +33,19 @@ mod tests {
         // FLOOR(null) is undefined (dropped from the Cosmos result object).
         assert!(call("FLOOR", vec![def(Bson::Null)]).unwrap().is_undefined());
     }
+
+    #[test]
+    fn decimal_reads_as_its_f64_value() {
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+        assert_eq!(call("FLOOR", vec![dec("-2.5")]).unwrap(), def(-3.0_f64));
+        assert_eq!(call("FLOOR", vec![dec("4")]).unwrap(), def(4.0_f64));
+        assert_eq!(
+            call("FLOOR", vec![dec("Infinity")]).unwrap(),
+            def(f64::INFINITY)
+        );
+        match call("FLOOR", vec![dec("NaN")]).unwrap() {
+            crate::value::Value::Defined(Bson::Double(f)) => assert!(f.is_nan()),
+            other => panic!("expected NaN double, got {other:?}"),
+        }
+    }
 }

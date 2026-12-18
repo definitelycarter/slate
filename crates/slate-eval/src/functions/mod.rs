@@ -11,9 +11,14 @@
 //!   matching Cosmos). Comparison still coerces numerics by value (`5 = 5.0`);
 //!   that is a separate concern from a type test.
 //! - **Math** functions follow Cosmos's numeric model — every number is an
-//!   IEEE-754 double — so they widen integer inputs via [`f64_arg`] and return a
-//!   `Double` (`CEILING(0)` → `0.0`). `ABS` is the exception: it preserves the
-//!   input's integer type.
+//!   IEEE-754 double — so they widen integer and `Decimal128` inputs via
+//!   [`f64_arg`] and return a `Double` (`CEILING(0)` → `0.0`). `ABS` is the
+//!   exception: it preserves the input's integer type, except that
+//!   `ABS(i64::MIN)` widens to a `Double` because the result doesn't fit in an
+//!   `i64`.
+//! - A **`Decimal128`** argument reads as its f64 value everywhere (via
+//!   [`decimal_to_f64`]), as it does for `+` and comparison: wherever a `Double`
+//!   is accepted, the equivalent decimal is too, under the same rules.
 //! - Each function's tests mirror the worked example on its Cosmos doc page
 //!   (`learn.microsoft.com/en-us/cosmos-db/query/<name>`), cited in the test, so
 //!   we track the spec rather than our own guesses.
@@ -28,6 +33,7 @@ use std::cmp::Ordering;
 use bson::Bson;
 
 use crate::error::{EvalError, Result};
+use crate::eval::decimal_to_f64;
 use crate::value::Value;
 
 pub use regexmatch::InvalidRegex;
@@ -319,12 +325,16 @@ fn map_str(v: &Value, f: impl Fn(&str) -> String) -> Value {
     }
 }
 
-/// Normalize a numeric argument to either `Int64` or `Double`.
+/// Normalize a numeric argument to either `Int64` or `Double`. A `Decimal128`
+/// becomes a `Double` of its f64 value.
 fn num_arg(v: &Value) -> Option<Bson> {
     match v {
         Value::Defined(Bson::Int32(i)) => Some(Bson::Int64(*i as i64)),
         Value::Defined(Bson::Int64(i)) => Some(Bson::Int64(*i)),
         Value::Defined(Bson::Double(f)) => Some(Bson::Double(*f)),
+        // A decimal reads as its f64 value, as it does for `+` and comparison.
+        // (`decimal_to_f64` is `None` only defensively; see `f64_arg`.)
+        Value::Defined(Bson::Decimal128(d)) => decimal_to_f64(d).map(Bson::Double),
         _ => None,
     }
 }
@@ -332,11 +342,15 @@ fn num_arg(v: &Value) -> Option<Bson> {
 /// Extract a numeric argument as `f64`. The math functions follow Cosmos's
 /// numeric model — every number is an IEEE-754 double — so they widen any
 /// integer input through here and return a `Double` (e.g. `CEILING(0)` → `0.0`).
+/// A `Decimal128` widens to its f64 value too (via [`decimal_to_f64`]), the
+/// same way arithmetic operators read it. Every decimal has one (`NaN` and
+/// `±Infinity` included); `decimal_to_f64`'s `None` is only defensive.
 fn f64_arg(v: &Value) -> Option<f64> {
     match v {
         Value::Defined(Bson::Int32(i)) => Some(*i as f64),
         Value::Defined(Bson::Int64(i)) => Some(*i as f64),
         Value::Defined(Bson::Double(f)) => Some(*f),
+        Value::Defined(Bson::Decimal128(d)) => decimal_to_f64(d),
         _ => None,
     }
 }
@@ -367,33 +381,42 @@ fn json_to_bson(v: serde_json::Value) -> Bson {
 }
 
 /// Extract a strict integer value — Cosmos's `INT*` and bitwise functions operate
-/// on integers only. Integer-typed, or a `Double` with no fractional part; a
-/// fractional or non-numeric argument yields `None` (→ undefined).
+/// on integers only. Integer-typed, or a `Double` or `Decimal128` with no
+/// fractional part; a fractional or non-numeric argument yields `None`
+/// (→ undefined).
 fn int_value(v: &Value) -> Option<i64> {
     match v {
         Value::Defined(Bson::Int32(i)) => Some(*i as i64),
         Value::Defined(Bson::Int64(i)) => Some(*i),
-        Value::Defined(Bson::Double(f))
-            if f.is_finite()
-                && f.fract() == 0.0
-                && *f >= i64::MIN as f64
-                && *f <= i64::MAX as f64 =>
-        {
-            Some(*f as i64)
-        }
+        Value::Defined(Bson::Double(f)) => integral_f64(*f),
+        Value::Defined(Bson::Decimal128(d)) => decimal_to_f64(d).and_then(integral_f64),
         _ => None,
     }
 }
 
-/// Extract a numeric argument as `i64`, truncating a finite `Double`. Used by
-/// the string functions for character positions, lengths, and counts.
+/// [`int_value`]'s rule for a non-integer type: a finite, integral, in-range
+/// `f64`.
+fn integral_f64(f: f64) -> Option<i64> {
+    (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64)
+        .then_some(f as i64)
+}
+
+/// Extract a numeric argument as `i64`, truncating a finite `Double` or
+/// `Decimal128`. Used by the string and array functions for character
+/// positions, lengths, and counts.
 fn int_arg(v: &Value) -> Option<i64> {
     match v {
         Value::Defined(Bson::Int32(i)) => Some(*i as i64),
         Value::Defined(Bson::Int64(i)) => Some(*i),
-        Value::Defined(Bson::Double(f)) if f.is_finite() => Some(*f as i64),
+        Value::Defined(Bson::Double(f)) => truncated_f64(*f),
+        Value::Defined(Bson::Decimal128(d)) => decimal_to_f64(d).and_then(truncated_f64),
         _ => None,
     }
+}
+
+/// [`int_arg`]'s rule for a non-integer type: truncate a finite `f64`.
+fn truncated_f64(f: f64) -> Option<i64> {
+    f.is_finite().then_some(f as i64)
 }
 
 /// Consume a `Value` into an owned BSON array, or `None` if it is not an array.
@@ -474,8 +497,94 @@ fn approx(got: Value, expected: f64) {
 #[cfg(test)]
 mod tests {
     use super::{DISPATCHED, call, def, is_builtin};
+    use crate::value::Value;
 
     // Cross-function conventions (see the module docs).
+
+    #[test]
+    fn numeric_helpers_widen_decimal_to_f64() {
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+        assert_eq!(super::f64_arg(&dec("-2.5")), Some(-2.5));
+        assert_eq!(super::f64_arg(&dec("4")), Some(4.0));
+        assert_eq!(super::f64_arg(&dec("Infinity")), Some(f64::INFINITY));
+        assert!(super::f64_arg(&dec("NaN")).is_some_and(f64::is_nan));
+        assert_eq!(super::num_arg(&dec("4")), Some(bson::Bson::Double(4.0)));
+        assert_eq!(super::num_arg(&dec("-2.5")), Some(bson::Bson::Double(-2.5)));
+    }
+
+    /// Each case's decimal arguments must give `expected`, and the same as the
+    /// equivalent `Double`s.
+    fn assert_decimal_like_double(name: &str, args: &[&str], expected: Value) {
+        let parse = |a: &str| -> Value {
+            match a.strip_prefix("d:") {
+                Some(n) => def(n.parse::<bson::Decimal128>().unwrap()),
+                None => def(a),
+            }
+        };
+        let as_double = |a: &str| -> Value {
+            match a.strip_prefix("d:") {
+                Some(n) => def(n.parse::<f64>().unwrap()),
+                None => def(a),
+            }
+        };
+        let got = call(name, args.iter().map(|a| parse(a)).collect()).unwrap();
+        let via_double = call(name, args.iter().map(|a| as_double(a)).collect()).unwrap();
+        assert_eq!(got, expected, "{name}{args:?}");
+        assert_eq!(got, via_double, "{name}{args:?} vs Double");
+    }
+
+    #[test]
+    fn integer_functions_accept_an_integral_decimal() {
+        assert_decimal_like_double("INTADD", &["d:4", "d:1"], def(5_i64));
+        assert_decimal_like_double("INTMUL", &["d:-3", "d:2"], def(-6_i64));
+        assert_decimal_like_double("INTBITAND", &["d:6", "d:3"], def(2_i64));
+        assert_decimal_like_double("INTBITLEFTSHIFT", &["d:1", "d:3"], def(8_i64));
+        assert_decimal_like_double("INTBITNOT", &["d:0"], def(-1_i64));
+        // Trailing zeros don't make a decimal fractional.
+        assert_decimal_like_double("INTADD", &["d:4.00", "d:1"], def(5_i64));
+    }
+
+    #[test]
+    fn integer_functions_reject_a_non_integral_decimal() {
+        for bad in ["d:2.5", "d:NaN", "d:Infinity", "d:-Infinity", "d:1E+30"] {
+            assert_decimal_like_double("INTADD", &[bad, "d:1"], Value::Undefined);
+            assert_decimal_like_double("INTBITOR", &["d:1", bad], Value::Undefined);
+        }
+    }
+
+    #[test]
+    fn count_and_position_arguments_accept_a_decimal() {
+        let arr = || def(bson::bson!([1, 2, 3]));
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+
+        assert_decimal_like_double("LEFT", &["abc", "d:2"], def("ab"));
+        assert_decimal_like_double("RIGHT", &["abc", "d:2"], def("bc"));
+        assert_decimal_like_double("SUBSTRING", &["abc", "d:1", "d:1"], def("b"));
+        assert_decimal_like_double("INDEX_OF", &["abcabc", "b", "d:2"], def(4_i64));
+        assert_decimal_like_double("REPLICATE", &["a", "d:3"], def("aaa"));
+        // A fractional decimal truncates, as a fractional Double does.
+        assert_decimal_like_double("LEFT", &["abc", "d:1.9"], def("a"));
+        // A non-finite one is undefined, as a non-finite Double is.
+        assert_decimal_like_double("LEFT", &["abc", "d:NaN"], Value::Undefined);
+        assert_decimal_like_double("RIGHT", &["abc", "d:Infinity"], Value::Undefined);
+
+        assert_eq!(
+            call("ARRAY_SLICE", vec![arr(), dec("1"), dec("1")]).unwrap(),
+            def(bson::bson!([2]))
+        );
+        assert_eq!(
+            call("ARRAY_SLICE", vec![arr(), dec("-2")]).unwrap(),
+            call("ARRAY_SLICE", vec![arr(), def(-2.0_f64)]).unwrap()
+        );
+        assert_eq!(
+            call("CHOOSE", vec![dec("2"), def("a"), def("b")]).unwrap(),
+            def("b")
+        );
+        assert_eq!(
+            call("CHOOSE", vec![dec("1.9"), def("a"), def("b")]).unwrap(),
+            call("CHOOSE", vec![def(1.9_f64), def("a"), def("b")]).unwrap()
+        );
+    }
 
     #[test]
     fn type_mismatch_is_undefined_not_error() {

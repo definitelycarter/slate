@@ -32,4 +32,22 @@ mod tests {
         );
         assert_eq!(call("SQRT", vec![def(25)]).unwrap(), def(5.0_f64));
     }
+
+    #[test]
+    fn decimal_reads_as_its_f64_value() {
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+        assert_eq!(call("SQRT", vec![dec("4")]).unwrap(), def(2.0_f64));
+        assert_eq!(call("SQRT", vec![dec("6.25")]).unwrap(), def(2.5_f64));
+        assert_eq!(
+            call("SQRT", vec![dec("Infinity")]).unwrap(),
+            def(f64::INFINITY)
+        );
+        // A negative decimal has no real root: NaN, as for a negative double.
+        for s in ["-2.5", "NaN"] {
+            match call("SQRT", vec![dec(s)]).unwrap() {
+                crate::value::Value::Defined(bson::Bson::Double(f)) => assert!(f.is_nan(), "{s}"),
+                other => panic!("expected NaN double for {s}, got {other:?}"),
+            }
+        }
+    }
 }

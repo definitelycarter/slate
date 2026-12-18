@@ -162,3 +162,72 @@ fn find_still_round_trips_the_raw_decimal() {
     assert_eq!(n, 2);
     txn.rollback().unwrap();
 }
+
+/// One document with an integer-valued, fractional, NaN and Infinity decimal.
+fn seeded_scalars() -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("items").execute(&txn).unwrap();
+    db.collection("items")
+        .insert_one(doc! {
+            "_id": "s",
+            "int": dec("4"),
+            "frac": dec("-2.5"),
+            "nan": dec("NaN"),
+            "inf": dec("Infinity"),
+        })
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+fn one(db: &Database<MemoryStore>, expr: &str) -> Bson {
+    one_bson(db, &format!("SELECT VALUE {expr} FROM c"))
+}
+
+fn is_nan_double(b: &Bson) -> bool {
+    matches!(b, Bson::Double(f) if f.is_nan())
+}
+
+#[test]
+fn scalar_functions_read_a_decimal_as_its_f64_value() {
+    // Regression for #80: these used to return undefined (no rows) while
+    // `c.frac + 1` read the same decimal as a number.
+    let db = seeded_scalars();
+    assert_eq!(one(&db, "c.frac + 1"), Bson::Double(-1.5));
+
+    assert_eq!(one(&db, "ABS(c.int)"), Bson::Double(4.0));
+    assert_eq!(one(&db, "ABS(c.frac)"), Bson::Double(2.5));
+    assert_eq!(one(&db, "ABS(c.inf)"), Bson::Double(f64::INFINITY));
+    assert!(is_nan_double(&one(&db, "ABS(c.nan)")));
+
+    assert_eq!(one(&db, "FLOOR(c.int)"), Bson::Double(4.0));
+    assert_eq!(one(&db, "FLOOR(c.frac)"), Bson::Double(-3.0));
+    assert_eq!(one(&db, "FLOOR(c.inf)"), Bson::Double(f64::INFINITY));
+    assert!(is_nan_double(&one(&db, "FLOOR(c.nan)")));
+
+    assert_eq!(one(&db, "SQRT(c.int)"), Bson::Double(2.0));
+    assert!(is_nan_double(&one(&db, "SQRT(c.frac)")));
+    assert_eq!(one(&db, "SQRT(c.inf)"), Bson::Double(f64::INFINITY));
+    assert!(is_nan_double(&one(&db, "SQRT(c.nan)")));
+
+    // TOSTRING keeps the decimal's own string rather than its f64 form.
+    assert_eq!(one(&db, "TOSTRING(c.int)"), Bson::String("4".into()));
+    assert_eq!(one(&db, "TOSTRING(c.frac)"), Bson::String("-2.5".into()));
+    assert_eq!(one(&db, "TOSTRING(c.nan)"), Bson::String("NaN".into()));
+    assert_eq!(one(&db, "TOSTRING(c.inf)"), Bson::String("Infinity".into()));
+
+    for field in ["int", "frac", "nan", "inf"] {
+        assert_eq!(
+            one(&db, &format!("IS_PRIMITIVE(c.{field})")),
+            Bson::Boolean(true),
+            "{field}"
+        );
+        assert_eq!(
+            one(&db, &format!("IS_NUMBER(c.{field})")),
+            Bson::Boolean(true),
+            "{field}"
+        );
+    }
+}

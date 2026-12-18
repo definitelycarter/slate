@@ -30,13 +30,17 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
   is a value/range test (Cosmos semantics); comparison coerces numerics by value.
 - **Number model:** every number is a 64-bit double, so math functions return a
   `Double` (`CEILING(0)` → `0.0`). The exceptions: `ABS` returns `Int64` for
-  integer input (an `Int32` widens to `Int64`); `+`, `-`, `*` and `%` on two
+  integer input (an `Int32` widens to `Int64`; `ABS(i64::MIN)` doesn't fit, so it
+  returns a `Double`); `+`, `-`, `*` and `%` on two
   integers return `Int64` (an overflow of `+`, `-` or `*`, or negating
   `i64::MIN`, yields `undefined`; `i64::MIN % -1` is `0`), while `/` always
   returns `Double`; the `INT*` functions return `Int64`,
   and `INC` is type-preserving. A stored `Decimal128` reads as its double value, so
-  comparison, arithmetic, `SUM`/`AVG`, and `IS_NUMBER` all treat it as a number;
-  the scalar math functions, `ABS`, and `TOSTRING` don't accept it yet ([#80](https://github.com/definitelycarter/slate/issues/80)). See the
+  comparison, arithmetic, `SUM`/`AVG`, the type tests, and function arguments
+  all treat it as a number: a function that accepts a `Double` accepts the
+  equivalent decimal under the same rules (the math functions and `ABS` return a
+  `Double`), except that `TOSTRING` prints the decimal's own string and `INC`
+  doesn't accept one. See the
   [Function Reference](./functions.md) for the per-function detail. Integers beyond
   2^53 can match their neighbours: see [Large integers](./querying.md#large-integers).
 - A **type mismatch yields `undefined`**, which is omitted from a projection and
