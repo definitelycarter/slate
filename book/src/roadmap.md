@@ -311,9 +311,9 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   the *target* backend gets correctly-encoded indexes. That makes it the
   cross-backend migration path (redb→RocksDB round-trip test). Whole-DB and
   per-collection scope; collision modes `Error`/`Overwrite`/`Skip`; BSON canonical
-  is lossless (ObjectId/DateTime/Decimal128 preserved). Known bug: dump file names
-  come from cf/collection names, so colliding names lose data and `../` escapes
-  the dump directory ([#85](https://github.com/definitelycarter/slate/issues/85)). JSONL interop export is
+  is lossless (ObjectId/DateTime/Decimal128 preserved); stream files are named by
+  the manifest, not by cf/collection names, so names can't collide or escape the
+  dump directory ([#85](https://github.com/definitelycarter/slate/issues/85)). JSONL interop export is
   deferred ([#38](https://github.com/definitelycarter/slate/issues/38)) — `.seed` already ingests JSONL.
 - **[MemoryStore Persistence](./rfcs/memorystore-persistence.md)** — *proposed* ([#50](https://github.com/definitelycarter/slate/issues/50)).
   Write-behind flush of MemoryStore to a durable backend (disk/IndexedDB/S3) without
