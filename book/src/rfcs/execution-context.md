@@ -21,8 +21,13 @@
 > as a reference donor, *not* shipped to `main`; so the bundle was built on the
 > four capabilities that were already on `main`, and the native-function
 > capabilities (udf, validator, trigger) then landed **on** it — one field each —
-> resolving at plan-build. The udf-resolver examples below show the shape udf
-> takes on the bundle.
+> with their bindings resolved at plan-build and the native code looked up once
+> per query.
+>
+> **The sections below are the original design, kept as history.** Where they
+> differ from the code (a `pool`/`VmPool` field, `ResolvedHook` lists, a resolver
+> seam), the code wins: see `crates/slate-executor/src/env.rs` for today's
+> `ExecEnv`.
 
 ## Summary
 

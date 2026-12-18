@@ -249,8 +249,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   triggers done; `slate-vm` removed.* Native Rust hooks behind one model — a
   database-scoped code bag (`register` / `with_udf` / `with_validator` /
   `with_trigger`) plus per-collection durable bindings (`functions().create` /
-  `validators().create` / `triggers().create`), resolved at plan build (UDFs) or
-  once per query (validators, triggers) and run under `catch_unwind`. The binding
+  `validators().create` / `triggers().create`), with UDF bindings checked at plan build and
+  all native code resolved once per query (validators and triggers when they fire) and run under `catch_unwind`. The binding
   maps a name to a native function; the bag supplies the code.
   `dangling_bindings()` reports unresolved symbols (tagged `Udf` / `Validator` /
   `Trigger`). **Validators** are `dyn Validator` (`Pure`, a write-path gate
