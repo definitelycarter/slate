@@ -100,7 +100,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   can't take down the host process: **A** a per-query **deadline**
   (`DbError::Timeout`, checked between rows in every source node off the injectable
   clock — wasm-safe) and **B** a **materialization cap** (`DbError::LimitExceeded`)
-  on every blocking buffer (`Sort` / `IndexMerge` / `Distinct` / `GroupBy` + the
+  on every blocking buffer (`Sort` / `IndexMerge` / `Distinct` / `Aggregate` (GROUP BY) + the
   vector kNN pre-filter set, checked as it grows). Configured as a `DatabaseBuilder`
   default (`with_limits` / `with_deadline` / `with_materialization_cap`) with an
   optional per-query override (`.deadline(..)` / `.materialization_cap(..)`); see
@@ -227,7 +227,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **Dynamic Primary Key Path** — *done.* All executor nodes use
   `CollectionHandle::pk_path()`; `pk_path` must be a top-level scalar (dot-paths
   rejected at creation). The TTL path may be a dot-path (read-only).
-- **[Execution Context](./rfcs/execution-context.md)** — *steps 1–2 done; the optional steps 3–4 were not done.* Per-query capabilities
+- **[Execution Context](./rfcs/execution-context.md)** — *steps 1–2 done; step 3 (plan-carried scope) and the optional step 4 (`TxnEnv`) not done.* Per-query capabilities
   (parameters, random source, clock, watch, UDFs) travel in one execution environment.
 - **[Decimal128 in Query Evaluation](./rfcs/decimal128-evaluation.md)** — *done.*
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes

@@ -354,6 +354,6 @@ const docs = db.find("users", { name: "Alice" });
 - **Auto-commit** — each method creates a transaction, executes, and commits/rolls back. Same pattern as `slate-uniffi`.
 - **JS-native interface** — `JsValue` in/out via `serde-wasm-bindgen`. No `Uint8Array` encoding required.
 - **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count.
-- **MemoryStore only** — no filesystem access on wasm32. Persistent storage (OPFS, IndexedDB) is future work.
+- **MemoryStore only** — no filesystem access on wasm32. Persistent storage (OPFS, IndexedDB) is future work: see the [MemoryStore Persistence RFC](./rfcs/memorystore-persistence.md) ([#50](https://github.com/definitelycarter/slate/issues/50)).
 - **Clock injection** — uses `Date.now()` via `js_sys` since `SystemTime::now()` panics on wasm32. Injected through `DatabaseBuilder::with_clock()`; `RAND()` likewise gets `Math.random` through `with_rand()`.
 - **No native runtime deps** — `slate-db` is pulled with `default-features = false`, excluding the native PRNG/TTL pieces (`rand`/`getrandom`, which don't target wasm32). Triggers, validators, and UDFs are native Rust functions with no embedded VM, so `slate-db` compiles to wasm32 with them intact — a Rust crate built for wasm registers them via `with_trigger` / `with_validator` / `with_udf` like any other build. The `SlateDb` JS binding doesn't expose hook registration yet. The `wasm32-unknown-unknown` build of this crate is guarded in CI.

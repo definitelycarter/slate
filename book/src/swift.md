@@ -195,7 +195,8 @@ let count: UInt64 = try db.count(collection: "users", filter: bson(["status": "a
 
 Updates are Mongo-style update documents (`$set`, `$unset`, `$inc`, `$push`,
 `$lpush`, `$pop`, `$rename`; see [Mongo Operators](./mongo-operators.md)). Each call
-returns the number of documents it changed.
+returns the number of documents it matched and wrote, including ones the update
+left unchanged.
 
 ```swift
 let filter = bson(["_id": "user-1"])

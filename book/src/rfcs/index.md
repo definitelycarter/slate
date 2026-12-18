@@ -40,7 +40,7 @@ status at a glance; this table is organised by theme.
 | RFC | Status | Summary |
 |-----|--------|---------|
 | [Decimal128 in Query Evaluation](./decimal128-evaluation.md) | ✅ Shipped | Decimal128 evaluates/compares in the f64 number tower; stored bytes untouched. Known gap: indexed queries miss Decimal128 values ([#65](https://github.com/definitelycarter/slate/issues/65)). |
-| [Execution Context](./execution-context.md) | 🟢 Mostly shipped | Bundle per-query capabilities (params/rand/clock/watch/UDF) into an env; steps 1–2 shipped, the optional steps 3–4 (plan-carried container, `TxnEnv`) not done. |
+| [Execution Context](./execution-context.md) | 🟢 Mostly shipped | Bundle per-query capabilities (params/rand/clock/watch/UDF) into an env; steps 1–2 shipped; step 3 (plan-carried container) and the optional step 4 (`TxnEnv`) not done. |
 | [Observability & Introspection](./observability-and-introspection.md) | 🟢 Mostly shipped | Tracing, `EXPLAIN ANALYZE`, and a stats API; A/B/C shipped, D (slow-query log) + on-disk size deferred ([#34](https://github.com/definitelycarter/slate/issues/34), [#35](https://github.com/definitelycarter/slate/issues/35)). |
 | [Resource Limits & Safety Valves](./resource-limits-and-safety-valves.md) | 🟢 Mostly shipped | Per-query deadline + materialization cap; A + B done, C (input-size) + D (rows-examined) deferred ([#36](https://github.com/definitelycarter/slate/issues/36), [#37](https://github.com/definitelycarter/slate/issues/37)). |
 | [SQL Query Surface](./sql-query-surface.md) | 🟡 Partial | SQL-like surface for aggregation/joins/complex reads over the shared plan tree; full-text search remains ([#44](https://github.com/definitelycarter/slate/issues/44)). |
