@@ -51,7 +51,7 @@ Two moves remove the tax:
    beside the plan. It should come *from* the plan, so `cf/collection` never
    crosses the `db → executor` handoff.
 
-## The layers today
+## The layers before this RFC (historical)
 
 The UDF resolver travels this chain (every other per-query capability travels a
 parallel one):
@@ -150,7 +150,7 @@ That translation is exactly the work the `Cursor` does today across four
 `.with_*` calls — collected into one constructor:
 
 ```rust
-// today, at each cursor build:
+// before this RFC, at each cursor build:
 Executor::with_pool_and_params(txn.engine_txn(), txn.pool(), params)
     .with_rand(txn.exec_rand())
     .with_watch(txn.watch_sink().cloned())
