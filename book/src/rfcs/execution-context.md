@@ -302,8 +302,9 @@ native-function work, so those capabilities land on the bundle instead of
 re-threading (step 3 is what would let UDF scoping come from the plan rather than the
 call site):
 
-1. **`ExecEnv` in slate-executor. ✅ shipped.** Introduce the struct; make
-   `.with_*` delegate to it (`Executor::with_env(txn, env)` + builders as sugar).
+1. **`ExecEnv` in slate-executor. ✅ shipped.** Introduce the struct, with
+   the `.with_*` builders on `ExecEnv` itself (`Executor::with_env(txn, env)`;
+   `Executor::new(txn)` is an empty env).
    Mechanical, no behavior change. The transaction stays a **peer** field on the
    `Executor`, not inside `ExecEnv` (so the bundle needs no engine type
    parameter); `container` is deferred to step 3.
