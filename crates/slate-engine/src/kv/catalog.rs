@@ -47,7 +47,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         name: &str,
     ) -> Result<CollectionMeta, EngineError> {
         let sys = self.sys_cf()?;
-        let key = Key::Collection(Cow::Borrowed(cf), Cow::Borrowed(name)).encode();
+        let key = Key::Collection(Cow::Borrowed(cf), Cow::Borrowed(name)).encode()?;
         let value = self
             .txn
             .get(&sys, &key)?
@@ -224,7 +224,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             version: CATALOG_VERSION,
         };
         let sys = self.sys_cf()?;
-        let key = Key::Collection(Cow::Borrowed(cf), Cow::Borrowed(name)).encode();
+        let key = Key::Collection(Cow::Borrowed(cf), Cow::Borrowed(name)).encode()?;
         if self.txn.get(&sys, &key)?.is_none() {
             self.txn.create_cf(cf)?;
             let blob = bson::serialize_to_vec(&meta).map_err(|e| {
@@ -298,7 +298,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
         }
 
         // Delete the collection metadata key.
-        let meta_key = Key::Collection(Cow::Borrowed(cf), Cow::Borrowed(name)).encode();
+        let meta_key = Key::Collection(Cow::Borrowed(cf), Cow::Borrowed(name)).encode()?;
         self.txn.delete(&sys, &meta_key)?;
 
         self.invalidate_collection(cf, name);
@@ -359,7 +359,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             Cow::Borrowed(collection),
             Cow::Borrowed(&identity),
         )
-        .encode();
+        .encode()?;
         if self.txn.get(&sys, &config_key)?.is_some() {
             return Err(EngineError::IndexExists(format!("{collection}.{identity}")));
         }
@@ -395,7 +395,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
 
             // Regular `i` entries, written for every indexed path (compound
             // identities produce one combined entry; see `from_document`).
-            let entries = IndexRecord::from_document(collection, &indexes, doc, &doc_id, ttl);
+            let entries = IndexRecord::from_document(collection, &indexes, doc, &doc_id, ttl)?;
             if !entries.is_empty() {
                 let refs: Vec<(&[u8], &[u8])> = entries
                     .iter()
@@ -406,7 +406,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
 
             // Array markers for a document whose value at a single-field path
             // is an array (which the scalar index above holds no entry for).
-            for marker in array_markers_from_document(collection, &indexes, doc, &doc_id) {
+            for marker in array_markers_from_document(collection, &indexes, doc, &doc_id)? {
                 self.txn.put(&cf_handle, &marker, &[])?;
             }
 
@@ -414,7 +414,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             // operation if existing data already holds a duplicate value.
             if options.unique {
                 for (u_key, u_val) in
-                    unique_entries_from_document(collection, &unique_paths, doc, &doc_id)
+                    unique_entries_from_document(collection, &unique_paths, doc, &doc_id)?
                 {
                     if let Some(existing) = seen_unique.get(&u_key) {
                         return Err(unique_violation(collection, &u_key, existing));
@@ -451,7 +451,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             Cow::Borrowed(collection),
             Cow::Borrowed(field),
         )
-        .encode();
+        .encode()?;
         self.txn.delete(&sys, &key)?;
 
         self.invalidate_collection(cf, collection);
@@ -480,7 +480,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             Cow::Borrowed(collection),
             Cow::Borrowed(&spec.path),
         )
-        .encode();
+        .encode()?;
         if self.txn.get(&sys, &config_key)?.is_some() {
             return Err(EngineError::IndexExists(format!(
                 "{collection}.{} (vector)",
@@ -529,7 +529,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             let doc = record.doc()?;
             if let Some(packed) = pack_vector(doc, &spec.path, spec.dims, spec.dtype)? {
                 let entry = encode_vector_entry(record.ttl_millis(), &packed);
-                let vec_key = Key::encode_vector_key(collection, &spec.path, &doc_id);
+                let vec_key = Key::encode_vector_key(collection, &spec.path, &doc_id)?;
                 self.txn.put(&cf_handle, &vec_key, &entry)?;
             }
         }
@@ -558,7 +558,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             Cow::Borrowed(collection),
             Cow::Borrowed(field),
         )
-        .encode();
+        .encode()?;
         self.txn.delete(&sys, &config_key)?;
 
         self.invalidate_collection(cf, collection);
@@ -584,7 +584,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             Cow::Borrowed(collection),
             Cow::Borrowed(name),
         )
-        .encode();
+        .encode()?;
         if self.txn.get(&sys, &key)?.is_some() {
             return Err(EngineError::FunctionExists(format!(
                 "{collection}.{kind:?}.{name}"
@@ -612,7 +612,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             Cow::Borrowed(collection),
             Cow::Borrowed(name),
         )
-        .encode();
+        .encode()?;
         self.txn.delete(&sys, &key)?;
         Ok(())
     }

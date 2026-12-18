@@ -190,13 +190,13 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                 }
             };
 
-            for entry in IndexRecord::from_document(collection, &index_paths, doc, &doc_id, ttl) {
+            for entry in IndexRecord::from_document(collection, &index_paths, doc, &doc_id, ttl)? {
                 let (key, meta) = entry.into_parts();
                 expected_index.insert(key, meta);
             }
 
             for (key, value) in
-                unique_entries_from_document(collection, &unique_paths, doc, &doc_id)
+                unique_entries_from_document(collection, &unique_paths, doc, &doc_id)?
             {
                 expected_unique.insert(key, value);
             }
@@ -206,7 +206,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                 &index_paths,
                 doc,
                 &doc_id,
-            ));
+            )?);
         }
 
         // ── Pass 2: walk stored `i` entries, diff against expected ─────────
@@ -340,7 +340,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                 let record = Record::from_bytes(value_bytes.clone())?;
                 let doc = record.doc()?;
                 for (u_key, u_val) in
-                    unique_entries_from_document(collection, &unique_paths, doc, &doc_id)
+                    unique_entries_from_document(collection, &unique_paths, doc, &doc_id)?
                 {
                     self.txn.put(&cf_handle, &u_key, &u_val)?;
                 }
@@ -488,7 +488,7 @@ mod tests {
         let cf = tx.txn.cf(DEFAULT_CF).unwrap();
         let value = str_value("ghost");
         let doc_id = str_value("does-not-exist");
-        let key = Key::encode_index_key("c", "name", &value, &doc_id);
+        let key = Key::encode_index_key("c", "name", &value, &doc_id).unwrap();
         tx.txn.put(&cf, &key, &[ElementType::String as u8]).unwrap();
         tx.commit().unwrap();
 
@@ -549,7 +549,9 @@ mod tests {
         keyed.extend_from_slice(b"ghost@example.com");
         let key = Key::encode_unique_index("c", "email", &keyed);
         let mut value = Vec::new();
-        str_value("phantom").write_length_prefixed(&mut value);
+        str_value("phantom")
+            .write_length_prefixed(&mut value)
+            .unwrap();
         tx.txn.put(&cf, &key, &value).unwrap();
         tx.commit().unwrap();
 
@@ -614,7 +616,9 @@ mod tests {
             .unwrap()
             .0;
         let mut wrong = Vec::new();
-        str_value("wrong-owner").write_length_prefixed(&mut wrong);
+        str_value("wrong-owner")
+            .write_length_prefixed(&mut wrong)
+            .unwrap();
         tx.txn.put(&cf, &key, &wrong).unwrap();
         tx.commit().unwrap();
 
@@ -654,7 +658,7 @@ mod tests {
 
             let value = str_value("ghost");
             let doc_id = str_value("nope");
-            let orphan = Key::encode_index_key("c", "name", &value, &doc_id);
+            let orphan = Key::encode_index_key("c", "name", &value, &doc_id).unwrap();
             tx.txn
                 .put(&cf, &orphan, &[ElementType::String as u8])
                 .unwrap();
@@ -670,7 +674,9 @@ mod tests {
                 .unwrap()
                 .0;
             let mut wrong = Vec::new();
-            str_value("wrong").write_length_prefixed(&mut wrong);
+            str_value("wrong")
+                .write_length_prefixed(&mut wrong)
+                .unwrap();
             tx.txn.put(&cf, &u_key, &wrong).unwrap();
 
             tx.commit().unwrap();
@@ -823,13 +829,13 @@ mod tests {
             tx.txn
                 .delete(
                     &cf,
-                    &Key::encode_array_marker("c", "tags", &str_value("arr")),
+                    &Key::encode_array_marker("c", "tags", &str_value("arr")).unwrap(),
                 )
                 .unwrap();
             tx.txn
                 .put(
                     &cf,
-                    &Key::encode_array_marker("c", "tags", &str_value("one")),
+                    &Key::encode_array_marker("c", "tags", &str_value("one")).unwrap(),
                     &[],
                 )
                 .unwrap();

@@ -10,7 +10,7 @@ use slate_store::{Store, StoreError, Transaction};
 use crate::encoding::bson_value::{BsonValue, encode_f64_sortable};
 use crate::encoding::index_record::is_index_expired;
 use crate::encoding::{IndexRecord, Key, KeyPrefix, Record};
-use crate::error::EngineError;
+use crate::error::{EncodingError, EngineError};
 use crate::index_sync::{IndexChanges, IndexDiff};
 use crate::traits::{
     CollectionHandle, CompoundRange, CompoundTail, EngineTransaction, IndexCursor, IndexEntry,
@@ -480,7 +480,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         ttl_millis: Option<i64>,
     ) -> Result<(), EngineError> {
         for spec in handle.vector_indexes() {
-            let key = Key::encode_vector_key(handle.name(), &spec.path, doc_id);
+            let key = Key::encode_vector_key(handle.name(), &spec.path, doc_id)?;
             match pack_vector(doc, &spec.path, spec.dims, spec.dtype)? {
                 Some(packed) => {
                     let entry = encode_vector_entry(ttl_millis, &packed);
@@ -500,7 +500,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         doc_id: &BsonValue<'_>,
     ) -> Result<(), EngineError> {
         for spec in handle.vector_indexes() {
-            let key = Key::encode_vector_key(handle.name(), &spec.path, doc_id);
+            let key = Key::encode_vector_key(handle.name(), &spec.path, doc_id)?;
             self.txn.delete(handle.cf(), &key)?;
         }
         Ok(())
@@ -549,7 +549,12 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
     ) -> Result<Option<RawDocumentBuf>, EngineError> {
         let doc_id = BsonValue::from_raw_bson_ref(*doc_id)
             .ok_or_else(|| EngineError::InvalidDocument("unsupported _id type".into()))?;
-        let encoded = Key::encode_record_key(handle.name(), &doc_id);
+        let encoded = match Key::encode_record_key(handle.name(), &doc_id) {
+            Ok(encoded) => encoded,
+            // Writes reject an id this long, so no stored document has one.
+            Err(EncodingError::DocIdTooLong { .. }) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         match self.txn.get(handle.cf(), &encoded)? {
             None => Ok(None),
             Some(data) if Record::is_expired(&data, self.now_millis) => Ok(None),
@@ -566,7 +571,7 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
 
         validate_raw_document(doc)?;
 
-        let encoded_key = Key::encode_record_key(handle.name(), &doc_id);
+        let encoded_key = Key::encode_record_key(handle.name(), &doc_id)?;
         let record = Record::encoder()
             .with_ttl_at_path(handle.ttl_path())
             .encode(doc);
@@ -603,7 +608,7 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
 
         validate_raw_document(doc)?;
 
-        let encoded_key = Key::encode_record_key(handle.name(), &doc_id);
+        let encoded_key = Key::encode_record_key(handle.name(), &doc_id)?;
         let old_data = self.txn.get(handle.cf(), &encoded_key)?;
 
         if let Some(ref data) = old_data
@@ -637,7 +642,12 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
     ) -> Result<(), EngineError> {
         let doc_id = BsonValue::from_raw_bson_ref(*doc_id)
             .ok_or_else(|| EngineError::InvalidDocument("unsupported _id type".into()))?;
-        let encoded = Key::encode_record_key(handle.name(), &doc_id);
+        let encoded = match Key::encode_record_key(handle.name(), &doc_id) {
+            Ok(encoded) => encoded,
+            // Writes reject an id this long, so there is nothing to delete.
+            Err(EncodingError::DocIdTooLong { .. }) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
 
         let old_data = self.txn.get(handle.cf(), &encoded)?;
         if let Some(ref data) = old_data {
@@ -931,7 +941,7 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
 
         let mut deleted = 0u64;
         for doc_id in &expired_ids {
-            let encoded = Key::encode_record_key(handle.name(), doc_id);
+            let encoded = Key::encode_record_key(handle.name(), doc_id)?;
             let old_data = self.txn.get(handle.cf(), &encoded)?;
             if let Some(ref data) = old_data {
                 let changes = IndexDiff::for_delete(doc_id)

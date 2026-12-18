@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::encoding::bson_value::BsonValue;
+use crate::error::EncodingError;
 use crate::traits::FunctionKind;
 
 const COLLECTION_TAG: u8 = b'c';
@@ -154,8 +155,11 @@ impl<'a> Key<'a> {
     ///
     /// Index (`i`) keys are encoded separately via
     /// [`encode_index_key`](Key::encode_index_key).
-    pub fn encode(&self) -> Vec<u8> {
-        match self {
+    ///
+    /// Fails only for a `Record` or `Vector` key whose doc_id is too long to
+    /// length-prefix (see [`BsonValue::write_length_prefixed`]).
+    pub fn encode(&self) -> Result<Vec<u8>, EncodingError> {
+        Ok(match self {
             Key::Collection(cf, name) => {
                 let mut buf = Vec::with_capacity(2 + cf.len() + 1 + name.len());
                 buf.push(COLLECTION_TAG);
@@ -201,29 +205,11 @@ impl<'a> Key<'a> {
                 buf.extend_from_slice(name.as_bytes());
                 buf
             }
-            Key::Record(collection, doc_id) => {
-                let mut buf = Vec::with_capacity(2 + collection.len() + 1 + 3 + doc_id.bytes.len());
-                buf.push(RECORD_TAG);
-                buf.push(SEP);
-                buf.extend_from_slice(collection.as_bytes());
-                buf.push(SEP);
-                doc_id.write_length_prefixed(&mut buf);
-                buf
-            }
+            Key::Record(collection, doc_id) => Self::encode_record_key(collection, doc_id)?,
             Key::Vector(collection, field, doc_id) => {
-                let mut buf = Vec::with_capacity(
-                    2 + collection.len() + 1 + field.len() + 1 + 3 + doc_id.bytes.len(),
-                );
-                buf.push(VECTOR_TAG);
-                buf.push(SEP);
-                buf.extend_from_slice(collection.as_bytes());
-                buf.push(SEP);
-                buf.extend_from_slice(field.as_bytes());
-                buf.push(SEP);
-                doc_id.write_length_prefixed(&mut buf);
-                buf
+                Self::encode_vector_key(collection, field, doc_id)?
             }
-        }
+        })
     }
 
     /// Encode an `Index` key from borrowed parts into `buf`.
@@ -245,7 +231,7 @@ impl<'a> Key<'a> {
         field: &str,
         value: &BsonValue<'_>,
         doc_id: &BsonValue<'_>,
-    ) {
+    ) -> Result<(), EncodingError> {
         let value_bytes: &[u8] = &value.bytes;
         buf.clear();
         buf.reserve(
@@ -258,7 +244,7 @@ impl<'a> Key<'a> {
         buf.extend_from_slice(field.as_bytes());
         buf.push(SEP);
         buf.extend_from_slice(value_bytes);
-        doc_id.write_length_prefixed(buf);
+        doc_id.write_length_prefixed(buf)
     }
 
     /// Allocating convenience over
@@ -268,10 +254,10 @@ impl<'a> Key<'a> {
         field: &str,
         value: &BsonValue<'_>,
         doc_id: &BsonValue<'_>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, EncodingError> {
         let mut buf = Vec::new();
-        Self::encode_index_key_into(&mut buf, collection, field, value, doc_id);
-        buf
+        Self::encode_index_key_into(&mut buf, collection, field, value, doc_id)?;
+        Ok(buf)
     }
 
     /// Encode a *compound* index key from N component values into `buf`.
@@ -292,7 +278,7 @@ impl<'a> Key<'a> {
         field: &str,
         values: &[BsonValue<'_>],
         doc_id: &BsonValue<'_>,
-    ) {
+    ) -> Result<(), EncodingError> {
         buf.clear();
         buf.push(INDEX_TAG);
         buf.push(SEP);
@@ -303,20 +289,23 @@ impl<'a> Key<'a> {
         for value in values {
             buf.extend_from_slice(&value.bytes);
         }
-        doc_id.write_length_prefixed(buf);
+        doc_id.write_length_prefixed(buf)
     }
 
     /// Encode a record key from borrowed parts, avoiding `BsonValue` clone.
     ///
     /// Layout: `r\x00{collection}\x00[doc_id_encoded]`
-    pub fn encode_record_key(collection: &str, doc_id: &BsonValue<'_>) -> Vec<u8> {
+    pub fn encode_record_key(
+        collection: &str,
+        doc_id: &BsonValue<'_>,
+    ) -> Result<Vec<u8>, EncodingError> {
         let mut buf = Vec::with_capacity(2 + collection.len() + 1 + 3 + doc_id.bytes.len());
         buf.push(RECORD_TAG);
         buf.push(SEP);
         buf.extend_from_slice(collection.as_bytes());
         buf.push(SEP);
-        doc_id.write_length_prefixed(&mut buf);
-        buf
+        doc_id.write_length_prefixed(&mut buf)?;
+        Ok(buf)
     }
 
     /// Encode a vector data key from borrowed parts, avoiding `BsonValue` clone.
@@ -324,7 +313,11 @@ impl<'a> Key<'a> {
     /// Layout: `w\x00{collection}\x00{field}\x00[doc_id_encoded]`. The doc_id is
     /// length-prefixed and runs to the end of the key, so [`decode`](Key::decode)
     /// recovers it unambiguously.
-    pub fn encode_vector_key(collection: &str, field: &str, doc_id: &BsonValue<'_>) -> Vec<u8> {
+    pub fn encode_vector_key(
+        collection: &str,
+        field: &str,
+        doc_id: &BsonValue<'_>,
+    ) -> Result<Vec<u8>, EncodingError> {
         let mut buf =
             Vec::with_capacity(2 + collection.len() + 1 + field.len() + 1 + 3 + doc_id.bytes.len());
         buf.push(VECTOR_TAG);
@@ -333,8 +326,8 @@ impl<'a> Key<'a> {
         buf.push(SEP);
         buf.extend_from_slice(field.as_bytes());
         buf.push(SEP);
-        doc_id.write_length_prefixed(&mut buf);
-        buf
+        doc_id.write_length_prefixed(&mut buf)?;
+        Ok(buf)
     }
 
     /// Encode a unique-index key: `u\x00{collection}\x00{field}\x00{value_bytes}`.
@@ -361,7 +354,11 @@ impl<'a> Key<'a> {
     ///
     /// Marks that `doc_id`'s value at the single-field index path `field` is an
     /// array (see `ARRAY_MARKER_TAG`).
-    pub fn encode_array_marker(collection: &str, field: &str, doc_id: &BsonValue<'_>) -> Vec<u8> {
+    pub fn encode_array_marker(
+        collection: &str,
+        field: &str,
+        doc_id: &BsonValue<'_>,
+    ) -> Result<Vec<u8>, EncodingError> {
         let mut buf =
             Vec::with_capacity(2 + collection.len() + 1 + field.len() + 1 + 3 + doc_id.bytes.len());
         buf.push(ARRAY_MARKER_TAG);
@@ -370,8 +367,8 @@ impl<'a> Key<'a> {
         buf.push(SEP);
         buf.extend_from_slice(field.as_bytes());
         buf.push(SEP);
-        doc_id.write_length_prefixed(&mut buf);
-        buf
+        doc_id.write_length_prefixed(&mut buf)?;
+        Ok(buf)
     }
 
     /// Decode an array-marker key into `(collection, field, doc_id)`.
@@ -685,7 +682,7 @@ mod tests {
         value: &BsonValue<'b>,
         doc_id: &BsonValue<'_>,
     ) -> (Vec<u8>, BsonValue<'static>) {
-        let bytes = Key::encode_index_key(collection, field, value, doc_id);
+        let bytes = Key::encode_index_key(collection, field, value, doc_id).unwrap();
         let (c, f) = parse_index_collection_field(&bytes).unwrap();
         assert_eq!(c, collection);
         assert_eq!(f, field);
@@ -702,7 +699,7 @@ mod tests {
     #[test]
     fn collection_key_roundtrip() {
         let key = Key::Collection(Cow::Borrowed("default_cf"), Cow::Borrowed("users"));
-        let bytes = key.encode();
+        let bytes = key.encode().unwrap();
         assert_eq!(bytes, b"c\x00default_cf\x00users");
         let decoded = Key::decode(&bytes).unwrap();
         assert_eq!(decoded, key);
@@ -712,15 +709,15 @@ mod tests {
     fn collection_key_different_cfs() {
         let k1 = Key::Collection(Cow::Borrowed("cf1"), Cow::Borrowed("accounts"));
         let k2 = Key::Collection(Cow::Borrowed("cf2"), Cow::Borrowed("accounts"));
-        assert_ne!(k1.encode(), k2.encode());
-        assert_eq!(Key::decode(&k1.encode()).unwrap(), k1);
-        assert_eq!(Key::decode(&k2.encode()).unwrap(), k2);
+        assert_ne!(k1.encode().unwrap(), k2.encode().unwrap());
+        assert_eq!(Key::decode(&k1.encode().unwrap()).unwrap(), k1);
+        assert_eq!(Key::decode(&k2.encode().unwrap()).unwrap(), k2);
     }
 
     #[test]
     fn record_key_string_id_roundtrip() {
         let key = Key::Record(Cow::Borrowed("users"), str_id("doc-123"));
-        let bytes = key.encode();
+        let bytes = key.encode().unwrap();
         let decoded = Key::decode(&bytes).unwrap();
         assert_eq!(decoded, key);
     }
@@ -731,7 +728,7 @@ mod tests {
             0x50, 0x7f, 0x1f, 0x77, 0xbc, 0xf8, 0x6c, 0xd7, 0x99, 0x43, 0x90, 0x11,
         ];
         let key = Key::Record(Cow::Borrowed("users"), oid_id(&oid));
-        let bytes = key.encode();
+        let bytes = key.encode().unwrap();
         let decoded = Key::decode(&bytes).unwrap();
         assert_eq!(decoded, key);
     }
@@ -778,7 +775,7 @@ mod tests {
             bytes: Cow::Borrowed(&[0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2A]),
         };
         let doc_id = str_id("rec-1");
-        let bytes = Key::encode_index_key("scores", "rank", &value, &doc_id);
+        let bytes = Key::encode_index_key("scores", "rank", &value, &doc_id).unwrap();
         let value_start = 2 + "scores".len() + 1 + "rank".len() + 1;
         // 8 value bytes + length-prefixed doc_id ("rec-1" = 5) + no suffix.
         assert_eq!(bytes.len(), value_start + 8 + (3 + 5));
@@ -797,7 +794,7 @@ mod tests {
             bytes: Cow::Borrowed(b"hello"),
         };
         let doc_id = str_id("rec-1");
-        let bytes = Key::encode_index_key("k", "f", &value, &doc_id);
+        let bytes = Key::encode_index_key("k", "f", &value, &doc_id).unwrap();
         let value_start = 2 + "k".len() + 1 + "f".len() + 1;
         // 5 value bytes + length-prefixed doc_id (5), no suffix.
         assert_eq!(bytes.len(), value_start + 5 + (3 + 5));
@@ -815,7 +812,7 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(b"v"),
         };
-        let bytes = Key::encode_index_key("users", "email", &value, &str_id("doc-1"));
+        let bytes = Key::encode_index_key("users", "email", &value, &str_id("doc-1")).unwrap();
         assert!(Key::decode(&bytes).is_none());
     }
 
@@ -854,7 +851,8 @@ mod tests {
             "status\u{1}created_at",
             &values,
             &doc_id,
-        );
+        )
+        .unwrap();
 
         let field = "status\u{1}created_at";
         let value_start = 2 + "orders".len() + 1 + field.len() + 1;
@@ -885,7 +883,7 @@ mod tests {
         let total_value_len = a.bytes.len() + b.bytes.len(); // 5 + 6 = 11
         let values = vec![a, b];
         let mut key = Vec::new();
-        Key::encode_compound_index_key_into(&mut key, "k", "a\u{1}b", &values, &doc_id);
+        Key::encode_compound_index_key_into(&mut key, "k", "a\u{1}b", &values, &doc_id).unwrap();
 
         let value_start = 2 + "k".len() + 1 + "a\u{1}b".len() + 1;
         // value bytes + length-prefixed doc_id ("d1" = 2), no suffix.
@@ -909,7 +907,7 @@ mod tests {
                 Cow::Borrowed("users"),
                 Cow::Borrowed("audit_log"),
             );
-            let bytes = key.encode();
+            let bytes = key.encode().unwrap();
             let decoded = Key::decode(&bytes).unwrap();
             assert_eq!(decoded, key);
         }
@@ -923,7 +921,7 @@ mod tests {
             Cow::Borrowed("users"),
             Cow::Borrowed("f"),
         );
-        assert_eq!(trigger.encode()[0], b't');
+        assert_eq!(trigger.encode().unwrap()[0], b't');
 
         let validator = Key::FunctionConfig(
             FunctionKind::Validator,
@@ -931,7 +929,7 @@ mod tests {
             Cow::Borrowed("users"),
             Cow::Borrowed("f"),
         );
-        assert_eq!(validator.encode()[0], b'v');
+        assert_eq!(validator.encode().unwrap()[0], b'v');
 
         let computed = Key::FunctionConfig(
             FunctionKind::Udf,
@@ -939,7 +937,7 @@ mod tests {
             Cow::Borrowed("users"),
             Cow::Borrowed("f"),
         );
-        assert_eq!(computed.encode()[0], b'd');
+        assert_eq!(computed.encode().unwrap()[0], b'd');
     }
 
     #[test]
@@ -949,7 +947,7 @@ mod tests {
             Cow::Borrowed("photos"),
             Cow::Borrowed("embedding"),
         );
-        let bytes = key.encode();
+        let bytes = key.encode().unwrap();
         assert_eq!(bytes, b"y\x00default_cf\x00photos\x00embedding");
         assert_eq!(Key::decode(&bytes).unwrap(), key);
     }
@@ -958,13 +956,13 @@ mod tests {
     fn vector_data_key_roundtrip() {
         // `w\0{collection}\0{field}\0{doc_id_lp}`, doc_id runs to the end.
         let doc_id = str_id("photo-1");
-        let bytes = Key::encode_vector_key("photos", "embedding", &doc_id);
+        let bytes = Key::encode_vector_key("photos", "embedding", &doc_id).unwrap();
         let key = Key::Vector(
             Cow::Borrowed("photos"),
             Cow::Borrowed("embedding"),
             doc_id.clone(),
         );
-        assert_eq!(bytes, key.encode());
+        assert_eq!(bytes, key.encode().unwrap());
         match Key::decode(&bytes).unwrap() {
             Key::Vector(collection, field, id) => {
                 assert_eq!(collection, "photos");
@@ -980,7 +978,7 @@ mod tests {
         let oid = oid_id(&[
             0x50, 0x7f, 0x1f, 0x77, 0xbc, 0xf8, 0x6c, 0xd7, 0x99, 0x43, 0x90, 0x11,
         ]);
-        let bytes = Key::encode_vector_key("photos", "embedding", &oid);
+        let bytes = Key::encode_vector_key("photos", "embedding", &oid).unwrap();
         match Key::decode(&bytes).unwrap() {
             Key::Vector(_, _, id) => assert_eq!(id, oid),
             other => panic!("expected Key::Vector, got {other:?}"),
@@ -993,7 +991,7 @@ mod tests {
             KeyPrefix::VectorField(Cow::Borrowed("photos"), Cow::Borrowed("embedding")).encode();
         assert_eq!(prefix, b"w\x00photos\x00embedding\x00");
         // A data key for that field starts with the prefix.
-        let key = Key::encode_vector_key("photos", "embedding", &str_id("p1"));
+        let key = Key::encode_vector_key("photos", "embedding", &str_id("p1")).unwrap();
         assert!(key.starts_with(&prefix));
     }
 
@@ -1011,7 +1009,7 @@ mod tests {
     #[test]
     fn array_marker_roundtrip_and_prefixes() {
         let id = str_id("doc-1");
-        let key = Key::encode_array_marker("users", "tags", &id);
+        let key = Key::encode_array_marker("users", "tags", &id).unwrap();
         let (collection, field, doc_id) = Key::decode_array_marker(&key).unwrap();
         assert_eq!((collection, field), ("users", "tags"));
         assert_eq!(doc_id, id);

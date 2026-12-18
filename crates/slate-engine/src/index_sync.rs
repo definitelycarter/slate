@@ -114,7 +114,7 @@ impl<'a> IndexDiff<'a> {
                     new_doc,
                     self.doc_id,
                     new_ttl,
-                );
+                )?;
                 let unique = if self.unique_paths.is_empty() {
                     Vec::new()
                 } else {
@@ -123,7 +123,7 @@ impl<'a> IndexDiff<'a> {
                         &self.unique_paths,
                         new_doc,
                         self.doc_id,
-                    )
+                    )?
                 };
                 (entries, unique, markers)
             }
@@ -142,7 +142,7 @@ impl<'a> IndexDiff<'a> {
                     old_doc,
                     self.doc_id,
                     old_ttl,
-                );
+                )?;
                 let unique = if self.unique_paths.is_empty() {
                     Vec::new()
                 } else {
@@ -151,7 +151,7 @@ impl<'a> IndexDiff<'a> {
                         &self.unique_paths,
                         old_doc,
                         self.doc_id,
-                    )
+                    )?
                 };
                 (entries, unique, markers)
             }
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn diff_tracks_array_markers_across_writes() {
         let doc_id = str_id("d1");
-        let marker = crate::encoding::Key::encode_array_marker("test", "tags", &doc_id);
+        let marker = crate::encoding::Key::encode_array_marker("test", "tags", &doc_id).unwrap();
 
         // Insert an array value → one marker put, no `i` entry for the array.
         let arr = make_record(&bson::rawdoc! { "_id": "d1", "tags": ["a", "b"] });

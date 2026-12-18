@@ -174,6 +174,11 @@ impl From<slate_engine::EngineError> for DbError {
             }
             slate_engine::EngineError::DuplicateKey(id) => DbError::DuplicateKey(id),
             slate_engine::EngineError::InvalidDocument(msg) => DbError::InvalidDocument(msg),
+            // An `_id` too long to encode in a key is a property of the
+            // document being written, not of a query.
+            slate_engine::EngineError::Encoding(
+                err @ slate_engine::EncodingError::DocIdTooLong { .. },
+            ) => DbError::InvalidDocument(err.to_string()),
             // A vector whose dimensionality disagrees with its index is a data
             // error (a malformed document), not a malformed query.
             err @ slate_engine::EngineError::VectorDimsMismatch { .. } => {
@@ -241,6 +246,20 @@ mod tests {
         match mapped {
             DbError::InvalidDocument(msg) => {
                 assert!(msg.contains("embedding"), "message lost detail: {msg}");
+            }
+            other => panic!("expected InvalidDocument, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doc_id_too_long_maps_to_invalid_document() {
+        let err = slate_engine::EngineError::Encoding(slate_engine::EncodingError::DocIdTooLong {
+            len: 70_000,
+        });
+        let mapped: DbError = err.into();
+        match mapped {
+            DbError::InvalidDocument(msg) => {
+                assert!(msg.contains("70000"), "message lost detail: {msg}");
             }
             other => panic!("expected InvalidDocument, got {other:?}"),
         }
