@@ -266,6 +266,16 @@ target must differ and must not be on the same path: renaming a field onto a pat
 inside it (`"d"` → `"d.f"`), or the reverse (`"d.f"` → `"d"`), is rejected as a
 malformed update. Paths compare by whole segments, so `"a"` → `"ab"` is fine.
 
+### Conflicting paths
+
+As in MongoDB, an update may write each path once: two operators on the same
+field (`{ "$set": { "v": 10 }, "$inc": { "v": 1 } }`), or on a field and a path
+inside it (`{ "$set": { "d": 5 }, "$inc": { "d.e": 1 } }`), are rejected as a
+malformed update naming both paths — "updating the path 'd.e' would create a
+conflict at 'd'". `$rename` writes both its source and its target, so each
+counts. Paths compare by whole segments: `a.b` and `a.c`, or `a` and `ab`, don't
+conflict.
+
 ### Type mismatches
 
 Where MongoDB refuses an update because of the type of a stored value, so does
@@ -300,15 +310,6 @@ own earlier documents is an open decision ([#54](https://github.com/definitelyca
 **Known difference:** `$inc` on a stored Decimal128 value is rejected as a type
 mismatch; MongoDB supports it (`1.5` → `2.5`). Slate's `INC` handles int, long
 and double only ([#79](https://github.com/definitelycarter/slate/issues/79)).
-
-**Known difference:** an update whose operators touch the same field, or a field and
-a path inside it, is not rejected as a conflict the way MongoDB rejects it. Each operator's value
-is computed from the stored document, and the results are written in order: for
-the same field the last operator wins (`{ "$set": { "v": 10 }, "$inc": { "v": 1 } }`
-on `v: 1` leaves `v: 2`), and a later operator whose path runs through an earlier
-write can fail on it: `{ "$set": { "d": 5 }, "$inc": { "d.e": 1 } }` is a type
-mismatch on `d`
-([#64](https://github.com/definitelycarter/slate/issues/64)).
 
 The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still
 return `undefined` for an argument of the wrong type, like every other function;

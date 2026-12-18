@@ -429,8 +429,10 @@ fn translate_exists(field: &str, value: RawBsonRef) -> Result<Expression> {
 /// expression to a path": `$set` → a literal, `$inc` → `field + k`, `$push` →
 /// `rpush(field, v)`, `$unset` → assign `undefined` (which removes the field),
 /// `$rename` → set the new field from the old then unset the old. A bare
-/// (non-`$`) field is treated as an implicit `$set`. The primary-key check is
-/// the planner's job (it needs the catalog), so this is catalog-free.
+/// (non-`$`) field is treated as an implicit `$set`. As in MongoDB, an update
+/// that writes the same path twice, or a path and a path inside it (`d` and
+/// `d.e`), is rejected as malformed. The primary-key check is the planner's job
+/// (it needs the catalog), so this is catalog-free.
 pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
     let mut out = Vec::new();
     for entry in update.iter() {
@@ -463,6 +465,7 @@ pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
             "empty update document".into(),
         ));
     }
+    check_conflicts(&out)?;
     Ok(out)
 }
 
@@ -663,6 +666,34 @@ fn check_rename_paths(from: &str, to: &str) -> Result<()> {
 /// Whether `prefix` is a whole-segment prefix of `path` (or equal to it).
 fn is_prefix(prefix: &[String], path: &[String]) -> bool {
     path.starts_with(prefix)
+}
+
+/// Refuse an update where two assignments write the same path, or one writes a
+/// path inside the other's (`d` and `d.e`), as MongoDB does (error code 40):
+/// the result would depend on the order the operators are applied in. A
+/// `$rename`'s source and target are both written, so each counts against
+/// every other assignment; `rename_op` already keeps the pair apart from each
+/// other.
+fn check_conflicts(assignments: &[Assignment]) -> Result<()> {
+    let mut paths: Vec<&[String]> = assignments.iter().map(|a| a.path.as_slice()).collect();
+    // Sorted by segments, a path's extensions follow it directly (`a`, `a.b`,
+    // `a.c`, `ab`), so any prefix pair has an adjacent prefix pair.
+    paths.sort_unstable();
+    for pair in paths.windows(2) {
+        if let [shorter, longer] = pair
+            && is_prefix(shorter, longer)
+        {
+            return Err(TranslateError::Malformed(
+                Input::Update,
+                format!(
+                    "updating the path '{}' would create a conflict at '{}'",
+                    longer.join("."),
+                    shorter.join(".")
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn path(field: &str) -> Expression {
@@ -1170,6 +1201,85 @@ mod tests {
             assert_eq!(got[0].op, UpdateOp::RenameTarget);
             assert_eq!(got[1].path, split_path(from));
             assert_eq!(got[1].op, UpdateOp::RenameSource);
+        }
+    }
+
+    #[test]
+    fn conflicting_update_paths_are_rejected() {
+        // Issue #64: one of the overlapping writes used to win silently.
+        let conflict = |path: &str, at: &str| {
+            format!(
+                "malformed update: updating the path '{path}' would create a conflict at '{at}'"
+            )
+        };
+        let cases = [
+            // The three rows of the issue.
+            (
+                doc! { "$unset": { "s": "" }, "$set": { "s.x": 1 } },
+                conflict("s.x", "s"),
+            ),
+            (
+                doc! { "$pop": { "tags": 1 }, "$push": { "tags": 9 } },
+                conflict("tags", "tags"),
+            ),
+            (
+                doc! { "$set": { "d": 5 }, "$inc": { "d.e": 1 } },
+                conflict("d.e", "d"),
+            ),
+            // Same field, two operators; and the deeper path first.
+            (
+                doc! { "$set": { "v": 10 }, "$inc": { "v": 1 } },
+                conflict("v", "v"),
+            ),
+            (
+                doc! { "$inc": { "a.b.c": 1 }, "$set": { "a": 1 } },
+                conflict("a.b.c", "a"),
+            ),
+            // Within one operator, including through a bare field.
+            (doc! { "$set": { "a": 1, "a.b": 2 } }, conflict("a.b", "a")),
+            (doc! { "a": 1, "$inc": { "a": 1 } }, conflict("a", "a")),
+            // A rename's source and its target each conflict with other writes.
+            (
+                doc! { "$rename": { "a": "b" }, "$set": { "a.x": 1 } },
+                conflict("a.x", "a"),
+            ),
+            (
+                doc! { "$rename": { "a": "b" }, "$set": { "b": 1 } },
+                conflict("b", "b"),
+            ),
+            (
+                doc! { "$rename": { "a": "c", "b": "c" } },
+                conflict("c", "c"),
+            ),
+            (
+                doc! { "$rename": { "a": "x", "x.y": "z" } },
+                conflict("x.y", "x"),
+            ),
+        ];
+        for (update, want) in cases {
+            let err = ua(update.clone()).unwrap_err();
+            assert!(
+                matches!(err, TranslateError::Malformed(Input::Update, _)),
+                "{update:?}: {err:?}"
+            );
+            assert_eq!(err.to_string(), want, "{update:?}");
+        }
+    }
+
+    #[test]
+    fn non_overlapping_update_paths_are_accepted() {
+        for update in [
+            // Siblings under one parent.
+            doc! { "$set": { "a.b": 1 }, "$inc": { "a.c": 1 } },
+            doc! { "$set": { "a.b": 1, "a.c": 2 } },
+            // A string prefix that isn't a path prefix.
+            doc! { "$set": { "a": 1 }, "$inc": { "ab": 1, "a_b": 1 } },
+            doc! { "$set": { "a.b": 1 }, "$inc": { "a.bc": 1 } },
+            // A valid rename alongside writes to other fields.
+            doc! { "$rename": { "a.b": "a.c" }, "$set": { "a.d": 1 } },
+            doc! { "$rename": { "a": "b", "c": "d" }, "$unset": { "e": "" } },
+        ] {
+            assert!(ua(update.clone()).is_ok(), "{update:?}");
         }
     }
 
