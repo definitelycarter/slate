@@ -20,6 +20,8 @@
 >   (the § Reactive queries fold), shaping projections on the filter, an async
 >   `Stream` / blocking `Iterator` delivery, and a durable/replayable feed. See
 >   § Implementation notes → "Deferred layers."
+>
+> **Remaining work is tracked in** [#51](https://github.com/definitelycarter/slate/issues/51).
 
 ## Concept
 

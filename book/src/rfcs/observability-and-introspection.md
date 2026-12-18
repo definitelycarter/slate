@@ -9,12 +9,14 @@
 > index-hit-rate.
 >
 > **Shipped:** thread A (feature-gated `tracing`, off by default), thread B
-> (EXPLAIN ANALYZE — `Transaction::explain_analyze` / `Executor::execute_analyze`,
+> (EXPLAIN ANALYZE — the `.analyze(&txn)` terminal / `Executor::execute_analyze`,
 > CLI `.explain analyze`), and thread C (`Database::stats()` /
 > `Transaction::collection_stats()`, CLI `.stats`). **Remaining:** thread D
 > (slow-query log — a trivial composition of A + B, sequenced last) and the
 > `disk_size_bytes` per-backend plumbing (the slot is reserved as `Option`, `None`
 > today). The per-thread notes below are kept as the historical design record.
+>
+> **Remaining work is tracked in** [#34](https://github.com/definitelycarter/slate/issues/34), [#35](https://github.com/definitelycarter/slate/issues/35).
 
 ## Problem
 

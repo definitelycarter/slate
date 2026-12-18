@@ -62,15 +62,16 @@ cargo test --workspace
 # Run database benchmarks (criterion suite)
 cargo bench -p slate-db --features bench-internals
 
-# Run store benchmarks (500k x 10KB records)
-cargo run --release -p slate-store-bench
+# Run store benchmarks (add --features redb --bench redb for redb)
+cargo bench -p slate-store --bench memory
 
 # Run examples
 cargo run --example basic -p slate-db
 cargo run --example triggers -p slate-db
 cargo run --example validators -p slate-db
 
-# Launch the interactive shell (in-memory; --rocksdb <path> to persist)
+# Launch the interactive shell (in-memory; to persist, build with
+# --features redb and pass -- --redb <path>, or the same for rocksdb)
 cargo run -p slate-cli
 ```
 
@@ -190,7 +191,7 @@ merge, so an already invalid document can still be repaired. A trigger's
 `ctx.put` and `ctx.merge` are validated against the target collection too; a
 rejection fails the user write that fired the trigger. Trigger writes do not fire
 further triggers. A failed multi-document write keeps its earlier
-documents in the transaction, so roll back unless you want them. See
+documents in the transaction, so roll back unless you want them ([#54](https://github.com/definitelycarter/slate/issues/54)). See
 [Triggers & Validators](book/src/scripting.md).
 
 ## Performance

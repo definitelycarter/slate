@@ -1,6 +1,6 @@
 # Roadmap
 
-A status index. Each substantial design lives in its own [RFC](./SUMMARY.md#rfcs);
+A status index. Each substantial design lives in its own [RFC](./rfcs/index.md);
 the entries here are a one-line description, a status, and a link to the detail.
 
 ## Query Engine
@@ -183,7 +183,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   an explicit non-goal.
 - **[Vector Index & `VECTORDISTANCE`](./rfcs/vector-index.md)** — *function + flat
   index (Phase 1) and quantization (Phase 2: `float16` 2×, `int8` ~4×) done;
-  `binary` descoped; ANN (Phase 3) deferred.* The
+  `binary` descoped; ANN (Phase 3) not planned.* The
   `VECTORDISTANCE` scalar (cosine/dotproduct/euclidean) plus a flat (exact,
   brute-force) vector index have shipped: `ORDER BY VECTORDISTANCE(c.field, @q)
   [DESC|ASC] LIMIT k` seeks a per-field index — a `doc_id → packed-f32` keyspace
@@ -202,7 +202,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   `float32`, so the ranking stays effectively exact (recall@k ≈ 1.0) at 2–4× less
   footprint; `int8` is also faster (smaller scan blob), `float16` trades some ARM
   latency for footprint. `binary` was descoped (recall ≈ 0.5 even at a 16× rescore
-  window). ANN (IVF/HNSW, Phase 3) deferred — see [benchmarks](./benchmarks.md#vector-search-knn).
+  window). ANN (IVF/HNSW, Phase 3) is not planned — see [benchmarks](./benchmarks.md#vector-search-knn).
 - **Full-text indexes** — *proposed* ([#44](https://github.com/definitelycarter/slate/issues/44)). BM25 full-text (`FULLTEXTCONTAINS`,
   `FULLTEXTSCORE`, `RRF`); see the [SQL Query Surface RFC](./rfcs/sql-query-surface.md).
 
@@ -226,6 +226,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **Dynamic Primary Key Path** — *done.* All executor nodes use
   `CollectionHandle::pk_path()`; `pk_path` must be a top-level scalar (dot-paths
   rejected at creation). The TTL path may be a dot-path (read-only).
+- **[Execution Context](./rfcs/execution-context.md)** — *done.* Per-query capabilities
+  (parameters, random source, clock, watch, UDFs) travel in one execution environment.
 - **[Decimal128 in Query Evaluation](./rfcs/decimal128-evaluation.md)** — *done.*
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes
   untouched.
@@ -236,8 +238,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 
 ## Constraints & Logic
 
-- **[Unique Indexes](./rfcs/unique-indexes.md)** — *done.* Single-field scalar
-  uniqueness via a dual `i`/`u` key format; sparse; scalar-only.
+- **[Unique Indexes](./rfcs/unique-indexes.md)** — *done.* Scalar
+  uniqueness via a dual `i`/`u` key format, single-field or compound; sparse; scalar-only.
 - **[User-Defined Logic](./rfcs/user-defined-logic.md)** — *partially implemented.*
   Triggers, validators, and UDFs are all native now (see Native Functions);
   computed fields, custom key extractors, partial-index filters, and transform

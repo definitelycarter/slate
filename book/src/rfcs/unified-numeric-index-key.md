@@ -4,6 +4,8 @@
 > tests (the spike) and the full index-path integration (Phase 2) have landed and
 > are green; numeric `Eq`/`Range` are now tight seeks. Two follow-ups were
 > deliberately deferred — see [Deferred work](#deferred-work).
+>
+> **Remaining work is tracked in** [#20](https://github.com/definitelycarter/slate/issues/20).
 
 ## Problem
 

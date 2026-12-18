@@ -42,7 +42,7 @@ whose `field` is an array, so the index alone can only answer the scalar half.
 The planner uses it on its own only while no document's `field` is an array (the
 engine tracks this per index); otherwise it unions in a `field.[]` element index
 if there is one, and falls back to a filtered scan if not. The results are the
-same either way — only the plan differs. The same applies to `$eq`, each `$in`
+same either way — only the plan differs. A compound index never serves this equality yet, even one led by `field` ([#73](https://github.com/definitelycarter/slate/issues/73)). The same applies to `$eq`, each `$in`
 value, and the filters of `update_many`/`delete_many`. For a field that is often
 an array, index both `field` and `field.[]`.
 
@@ -66,7 +66,7 @@ Comparisons are **type-bracketed** like SQL — a number bound only matches numb
 a string bound only strings. (Not available on explicit `.[]` array paths.)
 
 Numbers compare as `f64`, for equality too, so integers beyond 2^53 can match their
-neighbours. The same filters select what an update or delete changes: see
+neighbours ([#55](https://github.com/definitelycarter/slate/issues/55) decides whether to keep this). The same filters select what an update or delete changes: see
 [Large integers](./querying.md#large-integers).
 
 ### `$in`, `$nin`
@@ -183,7 +183,7 @@ Writes each value to its (dot-notation) path, creating missing intermediate
 documents as needed. A path through a field that exists but isn't a document —
 `"a.b"` where `a` is a string, number, bool or null — is a type mismatch, so the
 value in `a` is never overwritten. So is a path into an array (`"tags.0"`,
-`"tags.x"`): array-element paths aren't supported yet.
+`"tags.x"`): array-element paths aren't supported yet ([#53](https://github.com/definitelycarter/slate/issues/53)).
 
 ### `$unset`
 
@@ -193,7 +193,7 @@ value in `a` is never overwritten. So is a path into an array (`"tags.0"`,
 Removes the field (assigns `undefined`). Removing a missing field, or a path
 through a scalar (`"a.b"` where `a` is a string), changes nothing, as in MongoDB.
 A path into an array (`"tags.0"`) is a type mismatch for now: MongoDB sets that
-element to null, which Slate can't do yet.
+element to null, which Slate can't do yet ([#53](https://github.com/definitelycarter/slate/issues/53)).
 
 ### `$inc`
 
@@ -204,7 +204,7 @@ Type-preserving numeric increment — desugars to [`INC(c.field, delta)`](./func
 Unlike SQL `+` (which widens to double), `$inc` keeps the field's integer type, and
 a missing field starts from zero. The amount must be a number, and so must the
 stored value: `$inc` on a string, bool, null or any other non-number is a type
-mismatch.
+mismatch. Overflowing an Int64 isn't handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
 
 ### `$push` / `$lpush`
 
@@ -224,7 +224,7 @@ null) is a type mismatch.
 ```
 Removes the last element of the array — desugars to [`POP(c.field)`](./functions.md#poparr).
 The value must be `1`; MongoDB's `-1` (remove the first element) is not supported
-and is rejected. Popping a missing field (or a path through one) changes nothing;
+and is rejected ([#28](https://github.com/definitelycarter/slate/issues/28)). Popping a missing field (or a path through one) changes nothing;
 a stored value that isn't an array (including null), or a dotted path through a
 scalar or null (`"a.b"` where `a` is a string), is a type mismatch.
 
@@ -236,7 +236,9 @@ scalar or null (`"a.b"` where `a` is a string), is a type mismatch.
 Renames a field by setting the new path from the old value, then unsetting the old
 field. If the old field is missing, nothing changes: an existing field at the new
 path is kept. Renaming from a path through a scalar or null (`"a.b"` where `a` is
-a string) is a type mismatch, and the target is kept.
+a string) is a type mismatch, and the target is kept. Renaming a field onto a path
+inside it (`"d"` → `"d.f"`), or the reverse, is not rejected yet and deletes the field
+([#63](https://github.com/definitelycarter/slate/issues/63)).
 
 ### Type mismatches
 
@@ -252,7 +254,7 @@ these as `TypeMismatch`, `BadValue` or `PathNotViable`; Slate has one variant.
 | `$inc` | not a number | type mismatch |
 | `$push` / `$lpush` / `$pop` | not an array (null included) | type mismatch |
 | any operator but `$unset`, on `"a.b"` | `a` a scalar or null | type mismatch |
-| any operator, on `"tags.0"` or `"tags.x"` | `tags` an array | type mismatch (until array-element paths land) |
+| any operator, on `"tags.0"` or `"tags.x"` | `tags` an array | type mismatch (until array-element paths land, [#53](https://github.com/definitelycarter/slate/issues/53)) |
 | `$unset` on `"a.b"` | `a` a scalar | no change (`$pop` and `$rename` from `"a.b"` are type mismatches, as above) |
 | `$inc` / `$push` / `$lpush` / `$set` | missing | creates the field (and parents) |
 | `$pop` / `$unset` | missing | no change |
@@ -266,11 +268,17 @@ every field as it was — including the ones the other operators would have set.
 before that one keep their changes in the open transaction, and the documents
 after it are not attempted — as in MongoDB. That holds for `.iter()` and
 `.iter_raw()` too: a write stream ends at its first error. Roll the transaction back to undo
-the earlier ones, or commit to keep them.
+the earlier ones, or commit to keep them. Whether a failed write should undo its
+own earlier documents is an open decision ([#54](https://github.com/definitelycarter/slate/issues/54)).
 
 **Known difference:** `$inc` on a stored Decimal128 value is rejected as a type
 mismatch; MongoDB supports it (`1.5` → `2.5`). Slate's `INC` handles int, long
 and double only.
+
+**Known difference:** an update whose operators touch the same field, or a field and
+a path inside it (`{ "$set": { "d": 5 }, "$inc": { "d.e": 1 } }`), is accepted, and
+the result depends on operator order; MongoDB rejects it as a conflict
+([#64](https://github.com/definitelycarter/slate/issues/64)).
 
 The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still
 return `undefined` for an argument of the wrong type, like every other function;

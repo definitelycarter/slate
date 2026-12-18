@@ -13,6 +13,8 @@
 > [Database → Concurrency and the Transaction Contract](../architecture-database.md#concurrency-and-the-transaction-contract).
 > Part 4 (savepoints / nested transactions) remains deferred to its own RFC — see
 > §4 and Non-goals.
+>
+> **Remaining work is tracked in** [#33](https://github.com/definitelycarter/slate/issues/33).
 
 ## Problem
 

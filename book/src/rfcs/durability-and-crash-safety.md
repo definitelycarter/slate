@@ -1,7 +1,7 @@
 # RFC: Durability & Crash Safety
 
 > **Status: implemented.** All three threads have landed on
-> `feat/durability-crash-safety`: a `Durability` knob with a per-transaction
+> `main`: a `Durability` knob with a per-transaction
 > override (Thread A), a kill-during-commit → reopen → invariant-check harness
 > (Thread B, incl. the property/fuzz pass B2 and the migration crash test B3),
 > and an engine-level `verify()` + `repair()` (Thread C). Spike decisions and the

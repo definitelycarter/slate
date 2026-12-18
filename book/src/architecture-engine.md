@@ -16,7 +16,7 @@ A "document" is just the case where the value flowing through execution happens 
 
 ### Shared AST (`slate-ast`)
 
-A dependency-free leaf crate: the single intermediate representation every surface targets (`Query`, `ScalarExpr`, `Literal`, `BinOp`, …). `slate-sql` parses SQL text into it, `slate-query` translates a Mongo find into it, `slate-planner` lowers it, and `slate-eval` evaluates it — none of them depend on a sibling surface.
+A leaf crate (its only dependency is `bson`): the single intermediate representation every surface targets (`Query`, `Expression`, `Literal`, `BinOp`, …). `slate-sql` parses SQL text into it, `slate-query` translates a Mongo find into it, `slate-planner` lowers it, and `slate-eval` evaluates it — none of them depend on a sibling surface.
 
 ### Front-ends (`slate-query`, `slate-sql`)
 
@@ -44,7 +44,7 @@ pub struct Sort {
 
 Filters are passed as `impl Serialize` at the database API layer (typically a `bson::doc!`, `rawdoc!`, or any `Serialize` struct), serialized to a `RawDocumentBuf`, and translated to the AST by `translate_filter`. Mongo-only constructs that Cosmos SQL doesn't share (array-distributing path access, explicit `.[]` multikey equality) are dedicated AST variants (`PathGet`, `MultikeyEq`) rather than overloaded member access or magic functions — so SQL functions stay to the CosmosDB spec.
 
-**`slate-sql`** — the CosmosDB-style SQL front-end. Lexes and parses SQL text into the same AST. Surface: `SELECT VALUE <expr> FROM <alias> [JOIN <alias> IN <array-expr>]* [WHERE <expr>] [ORDER BY ...] [OFFSET/LIMIT]`. It also ships a small in-memory `exec` engine (over a `&[bson::Bson]` source) for iterating on language semantics without touching storage.
+**`slate-sql`** — the CosmosDB-style SQL front-end. Lexes and parses SQL text into the same AST. Surface, in short: `SELECT [DISTINCT] [TOP n] VALUE <expr> | * | <expr> [AS k], … [FROM <alias> [JOIN <alias> IN <array-expr>]*] [WHERE <expr>] [GROUP BY …] [HAVING …] [ORDER BY ...] [OFFSET/LIMIT]` (the `FROM` is optional); see [SQL Support](./sql-support.md) for the full grammar. It also ships a small in-memory `exec` engine (over a `&[bson::Bson]` source) for iterating on language semantics without touching storage.
 
 ### Evaluation (`slate-eval`)
 
@@ -60,15 +60,15 @@ The meaning of the AST: an `owned` evaluator (`eval`, walks `bson::Bson`) and a 
 
 Two opt-in instruments sit beside the planner/executor; both are zero-cost on the normal path.
 
-**EXPLAIN ANALYZE — per-node row counters.** `Executor::execute_analyze(plan)` runs the plan and returns `(Vec<RawBson>, Rc<PlanStats>)`, where `PlanStats` (in `slate-planner`) holds one row counter per node keyed by **pre-order index**. The analyze walk and the renderer (`Plan::explain_analyze(&stats)`) advance that index in lock-step, so each counter lines up with its rendered line — `rows=` (emitted) and, for non-source nodes, `examined=` (the child's emitted count). The counting wrappers are built **only** when `execute_analyze` set the collector; the plain `execute` never reads it, so ordinary queries pay nothing per row. `Transaction::explain_analyze` is the `slate-db` surface (clones the plan once — off the hot path — to render after execution consumes it); the CLI exposes `.explain analyze`.
+**EXPLAIN ANALYZE — per-node row counters.** `Executor::execute_analyze(plan)` runs the plan and returns `(Vec<RawBson>, Rc<PlanStats>)`, where `PlanStats` (in `slate-planner`) holds one row counter per node keyed by **pre-order index**. The analyze walk and the renderer (`Plan::explain_analyze(&stats)`) advance that index in lock-step, so each counter lines up with its rendered line — `rows=` (emitted) and, for non-source nodes, `examined=` (the child's emitted count). The counting wrappers are built **only** when `execute_analyze` set the collector; the plain `execute` never reads it, so ordinary queries pay nothing per row. The `slate-db` surface is the `.analyze(&txn)` terminal on the `find(..)` / `query(..)` builders (it clones the plan once — off the hot path — to render after execution consumes it); the CLI exposes `.explain analyze`.
 
 **`tracing` spans/events (`trace` feature).** An off-by-default cargo feature on both `slate-executor` and `slate-db` (enabling it on `slate-db` cascades to the executor). With it off, `tracing` is not a dependency and the `trace_span!`/`trace_event!` call sites (`slate-executor/src/trace.rs`, `slate-db/src/trace.rs`) expand to nothing — zero cost, wasm-safe. With it on, the executor emits a span/event around `execute` (keyed by plan kind) and the database emits an event on commit; the host wires its own subscriber (slate bundles no exporter).
 
-**`stats()` — catalog & storage statistics.** `Transaction::collection_stats(cf, collection)` and `Transaction::stats()` (with `Database::{collection_stats, stats}` convenience wrappers that open and roll back their own read snapshot) report a collection's live `document_count` and, per index, `entry_count` and distinct-value `cardinality`, rolled up into a `DatabaseStats` with `total_documents` and an optional `disk_size_bytes`. Counts are computed by **scanning** (distinct values deduped on canonical BSON bytes), so they are exact as of the snapshot — no write-path counter, no drift — at an O(rows + index entries) cost (an introspection call, not a hot path). The `approximate` flag is reserved (always `false` today) for a future maintained-counter fast path, and `disk_size_bytes` is `None` pending per-backend plumbing through the store trait. CLI: `.stats [collection]`.
+**`stats()` — catalog & storage statistics.** `Transaction::collection_stats(cf, collection)` and `Transaction::stats()` (with `Database::{collection_stats, stats}` convenience wrappers that open and roll back their own read snapshot) report a collection's live `document_count` and, per index, `entry_count` and distinct-value `cardinality`, rolled up into a `DatabaseStats` with `total_documents` and an optional `disk_size_bytes`. Counts are computed by **scanning** (distinct values deduped on canonical BSON bytes), so they are exact as of the snapshot — no write-path counter, no drift — at an O(rows + index entries) cost (an introspection call, not a hot path). The `approximate` flag is reserved (always `false` today) for a future maintained-counter fast path, and `disk_size_bytes` is `None` pending per-backend plumbing through the store trait ([#35](https://github.com/definitelycarter/slate/issues/35)). CLI: `.stats [collection]`.
 
 ### Mutations (`slate-eval`, `slate-rawbson`)
 
-`UPDATE` assignments are applied by `slate_eval::apply_assignments`: a raw byte-edit fast path splices each evaluated value into the document in place for the simple shapes (single-segment scalar writes, `$push`/`$pop` on the field's own array), falling back to a deserialize-mutate-reserialize rebuild for dotted paths, whole document/array values, and `$lpush`. Upsert *merges* — overlaying an update document's fields onto an existing one — use `slate_rawbson::raw_merge`, which overwrites in place when a value keeps its BSON type and width and splices otherwise. Both paths return "unchanged" so the write node can drop an untouched row.
+`UPDATE` assignments are applied by `slate_eval::apply_assignments`: a raw byte-edit fast path splices each evaluated value into the document in place for the simple shapes (single-segment scalar writes, `$push`/`$pop` on the field's own array), falling back to a deserialize-mutate-reserialize rebuild for dotted paths, whole document/array values, and `$lpush`. Upsert *merges* — overlaying an update document's fields onto an existing one — use `slate_rawbson::raw_merge`, which overwrites in place when a value keeps its BSON type and width and splices otherwise. Both paths return "unchanged" so the write node can drop an untouched row. An update operator that meets a stored value of the wrong type (e.g. `$inc` on a string) fails the whole document with `DbError::TypeMismatch`: none of its changes are written, so a document is updated all or nothing.
 
 ## Tier 2.5: Native Hooks (`slate-udf`, `slate-validator`, `slate-trigger`)
 
@@ -133,11 +133,13 @@ they can be embedded in index keys without ambiguity.
 
 - **Collection metadata** — `c\x00{cf}\x00{name}` stores collection config in the `_sys_` CF. Collections are scoped per column family: the pair `(cf, name)` is the unique identity.
 - **Index config** — `x\x00{cf}\x00{collection}\x00{field}` stores index metadata.
-- **Function config** — `{tag}\x00{cf}\x00{collection}\x00{name}` stores trigger/validator/UDF metadata.
+- **Vector-index config** — `y\x00{cf}\x00{collection}\x00{field}` stores a vector index's spec, apart from `x` so loading secondary indexes never sees it.
+- **Function config** — `{tag}\x00{cf}\x00{collection}\x00{name}` stores trigger (`t`) / validator (`v`) / UDF (`d`) metadata.
 - **Record** — `r\x00{collection}\x00{doc_id}` → encoded `Record` (BSON bytes + optional TTL). Lives in the actual CF, not `_sys_`.
 - **Index** — `i\x00{collection}\x00{field}\x00{value_bytes}{doc_id}` → metadata (type byte + optional TTL). Lives in the actual CF. For a **compound** index `{field}` is the component names joined by `\x01` and `{value_bytes}` is the per-component values concatenated, with one type byte and one cumulative end offset per component in the metadata; a single-field index is the one-component case of the same layout. A single-field index is sparse (no entry for a missing, null or non-scalar value), but a compound index has exactly one entry per document: a null component is stored as a `Null` marker and a missing, array or sub-document one as an `Undefined` marker (index-encoding v3; see [Compound Indexes](rfcs/compound-indexes.md)).
-- **Unique index** — `u\x00{collection}\x00{field}\x00{type_byte}{value_bytes}` → owning `doc_id`. Written only for unique indexes, *in addition to* the `i` entry: the doc_id is dropped from the key (a unique value has one owner) so the key doubles as a point-lookup enforcement slot. Lives in the actual CF. See [roadmap](roadmap.md) for the enforcement and slot-ownership design.
+- **Unique index** — `u\x00{collection}\x00{field}\x00{type_byte}{value_bytes}` → owning `doc_id`. Written only for unique indexes, *in addition to* the `i` entry: the doc_id is dropped from the key (a unique value has one owner) so the key doubles as a point-lookup enforcement slot. Lives in the actual CF. See the [Unique Indexes RFC](rfcs/unique-indexes.md) for the enforcement and slot-ownership design.
 - **Array marker** — `a\x00{collection}\x00{field}\x00{doc_id}` → empty. One per document whose value at a single-field, non-`.[]` index path is an **array** (which the `i` index holds no entry for). Maintained by the same index diff as `i`/`u`; the planner checks the field's prefix for any marker (`has_array_values`, one `has_prefix` seek) before answering a Mongo equality from the scalar index alone. A separate keyspace, so index range, covering and unique scans never see it. Added in index-encoding v2. Lives in the actual CF.
+- **Vector data** — `w\x00{collection}\x00{field}\x00{doc_id}` → packed little-endian `f32` vector. A keyspace apart from `i`, so secondary index scans never sweep in vector entries. Lives in the actual CF.
 
 ### Record Format
 
@@ -150,8 +152,10 @@ Records are stored as a version-tagged byte sequence:
 
 TTL filtering is handled inside the engine. The transaction captures `now_millis` at
 creation time. `get()`, `scan()`, and `scan_index()` skip expired records
-transparently — callers never see expired data. A background sweep thread
-(`purge_expired`) deletes expired records and their index entries periodically.
+transparently — callers never see expired data. `EngineTransaction::purge` deletes a
+collection's expired records and their index entries; `slate-db` calls it from
+`Database::purge_expired` and from a periodic background sweep thread (behind its
+default `runtime` feature, so not in the wasm build).
 
 ### Index Maintenance
 

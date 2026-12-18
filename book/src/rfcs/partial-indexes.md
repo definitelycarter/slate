@@ -4,6 +4,8 @@
 > tracks status at a glance. Updated post-`slate-vm`: the filter predicate is a
 > **native** function (the Lua runtime this RFC originally assumed is gone — see
 > [Native Functions](./native-functions.md)).
+>
+> **Remaining work is tracked in** [#42](https://github.com/definitelycarter/slate/issues/42).
 
 ## Concept
 

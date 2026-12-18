@@ -14,6 +14,8 @@
 > [Decisions](#decisions). **Deferred sub-parts** (not blockers): the `begin_read()` /
 > `begin_write()` distinct-types split (Decision 3 — still a runtime read-vs-write check), and
 > a db-wide "purge every collection" sweep (Decision 7).
+>
+> **Remaining work is tracked in** [#48](https://github.com/definitelycarter/slate/issues/48), [#49](https://github.com/definitelycarter/slate/issues/49).
 
 ## Problem
 

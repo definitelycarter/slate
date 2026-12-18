@@ -1,19 +1,21 @@
 # RFC: Compound Indexes
 
-> **Status: shipped (Phase 1).** Programmatic-only — `Database::create_compound_index`
-> and `Database::create_unique_compound_index`. Scalar components only; multikey
+> **Status: shipped (Phase 1).** Programmatic-only — `collection(..).indexes().create(paths, opts)`
+> (unique via `IndexOptions::unique()`). Scalar components only; multikey
 > (`[]`) components are rejected at creation. The [roadmap](../roadmap.md) tracks
 > status at a glance.
+>
+> **Remaining work is tracked in** [#39](https://github.com/definitelycarter/slate/issues/39).
 
 ## What shipped
 
 Phase 1 is the scalar-component case of the design below:
 
 - **API.** Compound indexes are created programmatically:
-  `create_compound_index(cf, collection, &fields)` and the unique variant
-  `create_unique_compound_index(cf, collection, &fields)`. There is **no** SQL
+  `collection(..).indexes().create(paths, opts)`, unique via
+  `IndexOptions::unique()`. There is **no** SQL
   `CREATE INDEX` grammar — indexes are created through the database API. A
-  single-element `fields` is byte-identical to `create_index` (the N=1 case).
+  single path is byte-identical to a single-field index (the N=1 case).
 - **Identity & key layout.** A compound index is identified by its component
   field names joined with `\x01` (`status\x01created_at`), so the whole key
   machinery — prefix scans, `IndexField`, `drop_index`, purge — treats it as one

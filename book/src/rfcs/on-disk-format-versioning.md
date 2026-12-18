@@ -11,7 +11,7 @@
 > design-reserved** (documented seam, no marker stamped — the tag byte stays the
 > backstop), per the scope discipline below. Surfaced in the same "what's missing
 > for a *proper embedded database*" survey as the
-> [Database Hardening](../roadmap.md#database-hardening--proposed) track. Slate
+> [Database Hardening](../roadmap.md#database-hardening) track. Slate
 > persists three independent on-disk formats — index entries, record blobs, and
 > the catalog — but only *one* (index encoding) carried a version and a migration
 > path. The other two had no compatibility story, so the first time either needed

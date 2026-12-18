@@ -111,7 +111,7 @@ The examples below use these two helpers.
 let db = try SlateDatabase.memory()
 ```
 
-`memory()` throws `SlateError`, like `open(path:)`.
+`memory()` is generated only in a `memory` build (the default), and `open(path:)` only in a `redb` or `rocksdb` build. Both throw `SlateError`.
 
 ### Persistent database (redb)
 
@@ -264,7 +264,8 @@ do {
 
 Malformed BSON bytes throw instead of crashing the app, however deep the bad
 length header sits: a malformed document (to insert, upsert or replace with)
-throws `SlateError.Serialization`, and a malformed filter or update throws
+throws `SlateError.Serialization`, as does a filter or update whose outer framing
+is malformed; a malformed value nested inside a filter or update throws
 `SlateError.InvalidQuery`. An update operator that meets a stored value of the
 wrong type (`$inc` on a string, `$push` onto a non-array, a dotted path through a
 scalar) throws `SlateError.TypeMismatch` and leaves the document unchanged.

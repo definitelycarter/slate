@@ -182,6 +182,15 @@ Converts `num` degrees to radians.
 SELECT VALUE RADIANS(180)
 ```
 
+### `RAND()`
+A random number, drawn fresh on every call — so two `RAND()`s in one query need not agree. A deliberate non-Cosmos extension; see [Non-deterministic functions](./sql-support.md#non-deterministic-functions) for where the random source comes from.
+- **Returns:** `Double` in `[0, 1)`; undefined if the host injected no random source.
+- **Example:** `RAND()` → `0.7275636800328681` (varies)
+
+```slate-sql
+SELECT VALUE RAND()
+```
+
 ### `ROUND(num)`
 `num` rounded to the closest integer, using midpoint rounding away from zero.
 - **Returns:** `Double` (integer inputs widen); undefined on non-numeric input.
@@ -360,7 +369,7 @@ SELECT VALUE NUMBERBIN(37.752, 10)
 
 ### `INC(current, delta)`
 Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which widens to double per Cosmos's model).
-- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error).
+- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). Int64 overflow is not handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
 - **Example:** `INC(6, 1)` → `7`
 
 ```slate-sql
@@ -944,9 +953,18 @@ Converts a timestamp (Unix epoch milliseconds) to a DateTime string.
 SELECT VALUE TIMESTAMPTODATETIME(0)
 ```
 
+### `GETCURRENTDATETIME()` / `GETCURRENTTIMESTAMP()` / `GETCURRENTTICKS()`
+The current time, as a DateTime string, a Timestamp, or Ticks. "Now" is read from the host's injected clock once per transaction, so every call in a query agrees; the `…STATIC` forms (`GETCURRENTDATETIMESTATIC()` and so on) are accepted and return the same value. See [Non-deterministic functions](./sql-support.md#non-deterministic-functions).
+- **Returns:** DateTime string, `Int64` epoch milliseconds, or `Int64` ticks respectively.
+- **Example:** `GETCURRENTTIMESTAMP()` → `1781654400000` (varies)
+
+```slate-sql
+SELECT VALUE { "dt": GETCURRENTDATETIME(), "ts": GETCURRENTTIMESTAMP(), "ticks": GETCURRENTTICKS() }
+```
+
 ## Spatial
 
-GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`. The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE`, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet — these are scalar functions.
+GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`. The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE`, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet ([#43](https://github.com/definitelycarter/slate/issues/43)) — these are scalar functions.
 
 ### `ST_ISVALID(geometry)`
 Whether a value is a valid GeoJSON geometry — coordinate ranges, ring closure, and minimum ring size.
@@ -1073,7 +1091,7 @@ SELECT VALUE AVG(c.price) FROM products c
 
 ### `MIN(expr)`
 Smallest value of `expr` in the group, by Slate's total order across types.
-- **Returns:** the winning value, with its type preserved; `undefined` values are skipped, there is **no** poison rule (mixed types are ranked by the total order), and an empty group is `undefined`.
+- **Returns:** the winning value, with its type preserved; `undefined` values are skipped, there is **no** poison rule (mixed types are ranked by the total order), and an empty group is `undefined`. Cosmos instead returns `undefined` when arrays or documents are mixed in; Slate ranks them above scalars ([#72](https://github.com/definitelycarter/slate/issues/72)).
 - **Example:** `MIN(c.price)` over `products` → `24.99`
 
 ```slate-sql

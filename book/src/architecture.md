@@ -22,6 +22,7 @@ slate/
   ├── slate-planner          → Logical planning: AST → Plan/Node IR (sargability, index choice)
   ├── slate-executor         → Physical execution: streams a Plan against a transaction
   ├── slate-db               → Database layer: public API + query-stack wiring
+  ├── slate-cli              → `slate` binary: interactive SQL shell over a database
   ├── slate-uniffi           → UniFFI bindings for Swift/Kotlin (XCFramework builds)
   └── slate-wasm             → wasm-bindgen bindings for JavaScript/WebAssembly
 ```

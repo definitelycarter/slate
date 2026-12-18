@@ -22,7 +22,7 @@ bson = "3"
 Pick a backend via `slate-store`'s features:
 
 - `memory` (default) — in-process, ephemeral. Great for tests.
-- `redb` — persistent, **pure Rust** (no C dependencies; the choice for `wasm32`).
+- `redb` — persistent, **pure Rust** (no C dependencies). `wasm32` builds use `memory`.
 - `rocksdb` — persistent, RocksDB-backed.
 
 ## Open a database
@@ -145,7 +145,7 @@ for SQL).
 
 ## Indexes
 
-Indexes are per-field and speed up equality, range, and sort. A unique index also
+Indexes cover one field or several (compound, leftmost-prefix) and speed up equality, range, and sort. A unique index also
 enforces a constraint:
 
 ```rust
@@ -186,7 +186,7 @@ commands (`.help` lists them); everything else is SQL terminated by `;`:
 
 ```bash
 cargo run -p slate-cli            # in-memory
-cargo run -p slate-cli -- --rocksdb /tmp/slate   # or persist
+cargo run -p slate-cli --features redb -- --redb /tmp/slate   # or persist
 ```
 
 ```
@@ -197,7 +197,7 @@ slate(sample)> .explain SELECT VALUE c.name FROM c WHERE c.city = 'London'
 slate(sample)> .schema sample
 slate(sample)> .backup /tmp/snapshot      # physical snapshot; rocksdb/redb only
 slate(sample)> .export /tmp/dump          # logical dump; any backend
-slate(sample)> .import /tmp/dump          # reload a dump (errors on collision)
+slate(sample)> .import /tmp/dump          # reload a dump (errors if an _id already exists)
 ```
 
 ## Loading data
@@ -211,8 +211,8 @@ slate(movies)> .seed cities.json   # or a single [ … ] array of documents
 ```
 
 The format is auto-detected: a leading `[` is read as one JSON array of
-documents, anything else is treated as **JSONL/NDJSON** (one document per line —
-`mongoexport`'s default output). The collection name defaults to the file's stem
+documents, a leading `{` as **JSONL/NDJSON** (one document per line —
+`mongoexport`'s default output), and anything else is rejected. The collection name defaults to the file's stem
 (`movies.jsonl` → `movies`) and becomes the active collection, so you can query
 it right away:
 
@@ -246,7 +246,7 @@ slate(movies)> SELECT c.title, c.year FROM c WHERE c.year > 2000 ORDER BY c.year
 ```
 
 To keep the loaded data, open a persistent backend first
-(`cargo run -p slate-cli -- --rocksdb /tmp/slate`); the import survives across
+(`cargo run -p slate-cli --features redb -- --redb /tmp/slate`); the import survives across
 sessions.
 
 ### Export & import (logical dump)
@@ -257,7 +257,7 @@ database** — every collection, with its indexes, `pk_path`, and `ttl_path` —
 
 ```
 slate> .export /tmp/dump      # write a portable dump directory
-slate> .import /tmp/dump      # reload it (errors if a collection collides)
+slate> .import /tmp/dump      # reload it (errors if a document's _id already exists)
 ```
 
 A dump is a directory holding a `manifest.bson` (the collection definitions) plus

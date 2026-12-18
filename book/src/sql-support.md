@@ -85,7 +85,9 @@ which keeps the query path wasm-clean. They differ in shape:
 ## Not yet supported
 
 The parser accepts any `IDENT(...)` as a function call, so unimplemented functions
-surface as an eval-time "unknown function" error rather than a parse error. Notable
+surface as an eval-time "unknown function" error rather than a parse error. The
+error is raised only when a row reaches the call, so the same query succeeds with no
+rows on an empty collection ([#21](https://github.com/definitelycarter/slate/issues/21)). Notable
 gaps (tracked in the [Roadmap](./roadmap.md)):
 
 - **Full-text search** — `FULLTEXTCONTAINS`/`…ALL`/`…ANY`, `FULLTEXTSCORE`, `RRF`, `ORDER BY RANK`: needs a full-text index + BM25 scoring ([#44](https://github.com/definitelycarter/slate/issues/44)).

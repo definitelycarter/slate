@@ -40,7 +40,7 @@ The user write fails even if the trigger ignores the error, so a trigger cannot 
 
 ### A failed statement is not undone
 
-Documents are validated and written one at a time, and a transaction has no per-statement rollback. If `insert_many` rejects its third document, the first two **stay in the transaction**, and so do any writes their triggers made. The same goes for every multi-document write (`update`, `delete`, `upsert_many`, `merge_many`) and every kind of failure, such as a duplicate key or a trigger error.
+Documents are validated and written one at a time, and a transaction has no per-statement rollback. If `insert_many` rejects its third document, the first two **stay in the transaction**, and so do any writes their triggers made. The same goes for every multi-document write (`update`, `delete`, `upsert_many`, `merge_many`) and every kind of failure, such as a duplicate key or a trigger error. Whether a failed statement should undo its own earlier writes is an open decision ([#54](https://github.com/definitelycarter/slate/issues/54)).
 
 The transaction itself is still all-or-nothing, so after a failed write, roll back unless you want to keep the part that succeeded:
 
@@ -124,5 +124,5 @@ Hooks are not discovered at execution time. The planner resolves them from the `
 3. The planner puts the validators and before-triggers in the write's `WriteHooks`, and wraps the plan for after-triggers.
 4. If no hooks exist, `WriteHooks` is empty and no wrapper is added.
 
-When a transaction commits after modifying hooks (`triggers().create`, `validators().create`, `validators().register`, `triggers().remove`, etc.), the `HookRegistry` is swapped with a fresh snapshot so subsequent transactions see the updated bindings.
+When a transaction commits after changing hook bindings (`triggers().create`, `validators().create`, `triggers().remove`, etc.), the `HookRegistry` is swapped with a fresh snapshot so subsequent transactions see the updated bindings. `register`/`unregister` are different: they change the live native-function bag immediately, with no transaction, so a binding resolves to the new code on its next execution.
 

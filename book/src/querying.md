@@ -31,7 +31,7 @@ Plan::Trigger { action: "inserted" }        ← after-trigger (sees NEW doc)
 See [Triggers & Validators](scripting.md) for the order and what each hook sees.
 
 **ID tier** — `Scan` streams documents; `IndexScan`/`IndexMerge` produce record IDs without touching document bytes, and `KeyLookup` fetches the documents for an ID stream.
-**Value tier** — everything above `KeyLookup` operates on `Option<RawBson>` values, constructing `&RawDocument` views to access individual fields lazily (via the `slate-rawbson` scanner) with no full deserialization. `Project` builds `RawDocumentBuf` output using `append()` for selective field copying — no `bson::Document` materialization in the pipeline. A `find` terminal `.iter::<T>(&txn)` deserializes each document into `T`, or `.iter_raw(&txn)` yields `RawDocumentBuf` directly with no deserialization. For distinct queries, the pipeline emits a single `RawBson::Array` — Sort and Limit handle arrays natively by sorting/slicing elements in-place.
+**Value tier** — everything above `KeyLookup` operates on `Option<RawBson>` values, constructing `&RawDocument` views to access individual fields lazily (via the `slate-rawbson` scanner) with no full deserialization. `Project` builds `RawDocumentBuf` output using `append()` for selective field copying — no `bson::Document` materialization in the pipeline. A `find` terminal `.iter::<T>(&txn)` deserializes each document into `T`, or `.iter_raw(&txn)` yields `RawDocumentBuf` directly with no deserialization. A distinct query streams one value per row, like any other query.
 
 ## Query Model (find)
 
@@ -47,25 +47,27 @@ db.collection("people")
     .iter::<Person>(&txn)?;            // terminal — run the read
 ```
 
-The filter is a Mongo-style `$`-operator document — `$and`, `$or`, `$eq`/`$ne`/`$gt`/`$gte`/`$lt`/`$lte`, `$in`/`$nin`, `$regex`, `$exists`, and the implicit `{field: value}` equality (which matches a scalar *or* an array containing the value). `slate-query` translates it into the shared AST (`slate_ast::ScalarExpr`), which the planner lowers — the *same* AST a SQL query produces, so both surfaces share one planner, executor, and evaluator.
+The filter is a Mongo-style `$`-operator document — `$and`, `$or`, `$eq`/`$ne`/`$gt`/`$gte`/`$lt`/`$lte`, `$in`/`$nin`, `$regex`, `$exists`, and the implicit `{field: value}` equality (which matches a scalar *or* an array containing the value). `slate-query` translates it into the shared AST (`slate_ast::Expression`), which the planner lowers — the *same* AST a SQL query produces, so both surfaces share one planner, executor, and evaluator.
 
 ## SQL Queries
 
 `db.collection(name).query(sql)` runs a CosmosDB-style SQL query; a terminal streams the result values:
 
 ```
-SELECT VALUE <expr>                         -- one value per row
+SELECT [DISTINCT] [TOP <n>]
+  VALUE <expr>                              -- one value per row
   | *                                       -- the whole document
   | <expr> [AS <key>], ...                  -- a document of projected fields
 FROM <alias>
 [JOIN <alias> IN <array-expr>]*
 [WHERE <expr>]
 [GROUP BY <expr>, ...]
+[HAVING <expr>]
 [ORDER BY <expr> [ASC|DESC], ...]
 [OFFSET <n>] [LIMIT <n>]
 ```
 
-The `FROM` clause names only the row alias; the container is the collection the handle names (matching Cosmos, where the container is external to the query text). SQL is read-only.
+The `FROM` clause names only the row alias; the container is the collection the handle names (matching Cosmos, where the container is external to the query text). SQL is read-only. See [SQL Support](./sql-support.md) for the full grammar.
 
 These run live against the playground's `products` and `families` collections —
 edit and run them (see the [Playground](./playground.md) for the data):
@@ -112,11 +114,11 @@ Two deliberate differences from a Mongo `find` projection:
 
 **Aggregates and `GROUP BY`.** `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX` in a `SELECT` collapse the matching rows to one result row — `SELECT VALUE COUNT(1) FROM c` → `[3]`, `SELECT MAX(c.age) AS oldest FROM c` → `[{ "oldest": 44 }]`. `COUNT` over an empty set is `0`; `SUM`/`AVG`/`MIN`/`MAX` over no values are undefined. With `GROUP BY <expr>, …` the rows collapse to one per distinct group instead — `SELECT c.kind, COUNT(c.tags) AS n FROM c GROUP BY c.kind` yields a row per `kind`. `SELECT` and `ORDER BY` may reference only the group-key expressions or aggregates (`ORDER BY` sorts the resulting group rows); an ungrouped non-aggregate column is rejected, as in Cosmos.
 
-**Subqueries.** A subquery ranges over an *in-document array* (`FROM x IN <array>`), never another container, so it's a per-row sub-pipeline rather than a second scan. Three forms are supported: a scalar `(SELECT …)` (its single value, or undefined), `EXISTS (…)` (a boolean), and `ARRAY (…)` (the rows collected into an array). They appear in `SELECT` and `WHERE`, may be **correlated** (referencing the outer row, e.g. `(SELECT VALUE COUNT(1) FROM t IN c.tags)`) or uncorrelated (a literal source), and may nest to any depth — e.g. `WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE t.key = "fabric")`. (A subquery as a `JOIN` source isn't supported yet.)
+**Subqueries.** A subquery ranges over an *in-document array* (`FROM x IN <array>`), never another container, so it's a per-row sub-pipeline rather than a second scan. Three forms are supported: a scalar `(SELECT …)` (its single value, or undefined), `EXISTS (…)` (a boolean), and `ARRAY (…)` (the rows collected into an array). They appear in `SELECT` and `WHERE`, may be **correlated** (referencing the outer row, e.g. `(SELECT VALUE COUNT(1) FROM t IN c.tags)`) or uncorrelated (a literal source), and may nest to any depth — e.g. `WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE t.key = "fabric")`. A multi-value subquery can also be a `JOIN` source — `JOIN t IN (SELECT VALUE s FROM s IN c.tags WHERE …)` unwinds the subquery's rows.
 
 ### Numbers and comparison
 
-slate evaluates all numbers — `Int32`, `Int64`, `Double`, and `Decimal128` (`$numberDecimal`) — in one `f64` tower, matching Cosmos's single JSON number model. A stored decimal is therefore fully queryable: `SELECT c.price`, `WHERE c.price > 100`, `ORDER BY c.price`, and aggregates all work. The contract:
+slate evaluates all numbers — `Int32`, `Int64`, `Double`, and `Decimal128` (`$numberDecimal`) — in one `f64` tower, matching Cosmos's single JSON number model. A stored decimal is therefore fully queryable: `SELECT c.price`, `WHERE c.price > 100`, `ORDER BY c.price`, and aggregates all work. One gap: an index on a field holding a `Decimal128` currently misses those documents, so an indexed query doesn't return them ([#65](https://github.com/definitelycarter/slate/issues/65)). The contract:
 
 - **The stored value is preserved.** A projected decimal comes back as the original `Decimal128`, and `find` round-trips it byte-for-byte — only *computed* results are ever `f64`.
 - **`SUM`/`AVG` return a double; `MIN`/`MAX` return the original `Decimal128`.**
@@ -132,13 +134,13 @@ accounts.find(doc! { "n": 9007199254740993_i64 });                             /
 accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     // deletes both
 ```
 
-**This applies to updates and deletes as well as reads**, in `find` and SQL alike, with or without an index. It is deliberate: an index has to return the same rows as a full scan, so it uses the same `f64` comparison.
+**This applies to updates and deletes as well as reads**, in `find` and SQL alike, with or without an index. It is deliberate: an index has to return the same rows as a full scan, so it uses the same `f64` comparison. The numeric comparison model is under review in [#55](https://github.com/definitelycarter/slate/issues/55).
 
 - **Store large IDs as strings** (snowflake IDs, 64-bit hashes, external keys). Strings compare exactly.
 - The stored integer is never rounded; only comparisons are. The one exception is a [covered scan](#covered-scans), which answers from the index and returns the rounded value.
 - **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v`), which looks up the stored key directly. Ranges, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
 - That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types.
-- A [unique index](#unique-indexes) currently accepts two such neighbours as different values, even though a filter can't tell them apart.
+- A [unique index](#unique-indexes) currently accepts two such neighbours as different values, even though a filter can't tell them apart ([#20](https://github.com/definitelycarter/slate/issues/20)).
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable, so a `WHERE` over them matches nothing. One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
@@ -218,14 +220,9 @@ target isn't registered — to check at startup rather than at query time.
 
 ## Index Configuration
 
-Indexes are created per collection via `collection.indexes().create(field, IndexOptions::default())`. The order of indexed fields in the collection's handle determines **priority** — when multiple indexed fields appear in an AND group, the first one in the list wins.
+Indexes are created per collection via `collection.indexes().create(field, IndexOptions::default())`. For an AND of predicates, the planner picks its source in this order: a primary-key equality becomes a direct point lookup; otherwise it takes the compound index whose leftmost prefix covers the most predicates, then a scan on every single-field index that has a predicate. When it ends up with several index scans and every one is an equality, it intersects them (`IndexIntersect`); otherwise it combines them with `IndexMerge(And)`.
 
 Indexes hold numbers as `f64`, so integers beyond 2^53 can match their neighbours, in updates and deletes too. Store large IDs as strings; see [Large integers](#large-integers).
-
-```rust
-// indexes: ["user_id", "status"]
-// user_id is priority 1, status is priority 2
-```
 
 ### Unique Indexes
 
@@ -235,7 +232,7 @@ A unique index keeps its regular value-first `i` entry, so it serves index scans
 
 **Scalar values only (for now).** Uniqueness is defined for single scalar values: a non-multikey path resolves to at most one value per document, so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. A unique index on a multikey (`[]`) path is rejected — array fields fan out to multiple values per document, which implies cross-element uniqueness semantics we have not yet committed to. Compound unique indexes ship — see [Compound Indexes](#compound-indexes) below; multikey unique indexes are tracked in [#40](https://github.com/definitelycarter/slate/issues/40).
 
-**Sparse.** A document that lacks the field (or holds a non-scalar there) produces no `u` entry and is unconstrained — any number of documents may omit a unique field.
+**Sparse.** A document that lacks the field (or holds a non-scalar there) produces no `u` entry and is unconstrained — any number of documents may omit a unique field ([#20](https://github.com/definitelycarter/slate/issues/20)).
 
 **Expired documents keep their slot.** A unique value owned by a document that has expired via TTL but not yet been purged still blocks new inserts of that value. This is conservative — a unique index never silently accepts a duplicate — and the slot is reclaimed when the dead document is purged.
 
@@ -249,22 +246,24 @@ db.collection("orders")
     .indexes().create(["status", "created_at"], IndexOptions::default()).execute(&txn)?;
 ```
 
-The planner applies the **leftmost-prefix rule**: an index on `(a, b, c)` serves any query that constrains a leftmost prefix of its fields, with at most a trailing range on the last constrained field. A query that skips the leading field falls back to a `Scan`.
+The planner applies the **leftmost-prefix rule**: an index on `(a, b, c)` serves any query that constrains a leftmost prefix of its fields, with at most a trailing range on the last constrained field. A query that skips the leading field falls back to a `Scan`. This applies to SQL only: a Mongo `find` equality doesn't use a compound index yet ([#73](https://github.com/definitelycarter/slate/issues/73)).
 
 ```text
 index on (status, created_at):
-  WHERE status = 'open' AND created_at >= @t   → CompoundIndexScan (equality + trailing range)
+  WHERE status = 'open' AND created_at >= 100  → CompoundIndexScan (equality + trailing range)
   WHERE status = 'open'                        → CompoundIndexScan (leading prefix only)
-  WHERE created_at >= @t                       → Scan (skips the leading field)
+  WHERE created_at >= 100                      → Scan (skips the leading field)
 ```
 
 The engine seeks the leading-equality prefix as a conservative superset (a string leading value can over-read its byte prefix); the executor then rechecks each leading equality and the trailing range exactly, so results match a full scan.
 
-**Compound-unique** enforces uniqueness of the whole tuple: two documents may share `status` or `created_at` individually, but not the same `(status, created_at)` pair. Backfill on creation fails with `UniqueViolation` if existing data already holds a duplicate combination.
+These examples use literals because a predicate on an `@param` doesn't use an index yet; it stays a `Filter` ([#23](https://github.com/definitelycarter/slate/issues/23)).
+
+**Compound-unique** enforces uniqueness of the whole tuple: two documents may share `status` or `created_at` individually, but not the same `(status, created_at)` pair. Backfill on creation fails with `UniqueViolation` if existing data already holds a duplicate combination. A document missing any component (or holding a non-scalar there) gets no unique entry and isn't constrained ([#20](https://github.com/definitelycarter/slate/issues/20)).
 
 **Every document is indexed.** As in Cosmos DB, a compound index holds an entry for every document, so a query on a leading prefix (`WHERE status = 'open'`) still returns documents whose `created_at` is missing, null, an array or a sub-document. Those components are indexed as null or as an *undefined* marker, which never satisfies a comparison; a covered query fetches the document for a row whose component is undefined. `WHERE created_at = null` is not served from the index.
 
-**Scalar components only (Phase 1).** Every component must resolve to a single scalar; a multikey (`[]`) component is rejected at creation, since an array component would fan one document across a cross-product of keys a leftmost-prefix seek can't address. Multikey compound indexes are tracked in [#39](https://github.com/definitelycarter/slate/issues/39). A single-field index is exactly the one-component case of the same encoding.
+**No multikey components (Phase 1).** A component *path* may not contain `[]`: a multikey component is rejected at creation, since an array component would fan one document across a cross-product of keys a leftmost-prefix seek can't address. Multikey compound indexes are tracked in [#39](https://github.com/definitelycarter/slate/issues/39). A single-field index is exactly the one-component case of the same encoding.
 
 ### Covered scans
 
@@ -272,7 +271,7 @@ An index scan normally yields document IDs that a `KeyLookup` then resolves to f
 
 ```text
 index on (user.id, status):
-  SELECT c.user.id, c.status FROM c WHERE c.user.id = @u AND c.status = 'active'
+  SELECT c.user.id, c.status FROM c WHERE c.user.id = 42 AND c.status = 'active'
     → CompoundIndexScan (user.id, status) covering        -- no KeyLookup
   SELECT c.user.id, c.status FROM c … ORDER BY c.status
     → Sort → CompoundIndexScan … covering                 -- sort key is a component, still covered
@@ -319,7 +318,7 @@ The search is **exact** — a brute-force scan over the candidate vectors into a
 
 ## Plan Scenarios
 
-The planner's source selection — when a filter becomes an `IndexScan`, an `IndexMerge`, or falls back to a `Scan` — is catalogued with 20 worked examples (plus a full pipeline and limit placement) in **[Plan Scenarios](./plan-scenarios.md)**.
+The planner's source selection — when a filter becomes an `IndexScan`, an `IndexMerge`, or falls back to a `Scan` — is catalogued with worked examples (plus a full pipeline and limit placement) in **[Plan Scenarios](./plan-scenarios.md)**.
 
 To see the plan a specific query lowers to, use `.explain <query>` in the `slate-cli` shell (or the `.explain(&txn)` terminal on a `find`/`query` builder in the library). It prints the chosen plan as an indented operator tree — the same lowering `query` uses, so the tree reflects what would actually run — without executing it. There is no SQL `EXPLAIN` keyword; plan inspection is a shell/library affair.
 
@@ -364,7 +363,7 @@ db.collection("people")
 Scan → [Filter] → Project(field) → Distinct → [Sort] → [Limit]
 ```
 
-`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates with a `HashSet` over the raw BSON bytes and emits a single `RawBson::Array` of the unique values. Unlike `find()` — one item per document — `Distinct` collapses the whole result set into one array value.
+`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates by hashing each raw BSON value and streams the first occurrence of each value as its own row. An array value is flattened one level, Mongo-style, so its elements are the distinct values (`["a","b"]` and `["b","c"]` yield `a`, `b`, `c`). `EXPLAIN` prints this node as `Distinct (flatten)`.
 
 ### Plan Trees
 
@@ -396,7 +395,7 @@ Sort(value ASC)
               └── Scan
 ```
 
-Sort sits above Distinct and orders the distinct values themselves (the values are bound as the row, so the sort key is the bare value). It handles the `RawBson::Array` natively.
+Sort sits above Distinct and orders the distinct values themselves (the values are bound as the row, so the sort key is the bare value).
 
 **Distinct (with sort and limit):**
 
@@ -408,29 +407,11 @@ Limit(skip: 1, take: 2)
                     └── Scan
 ```
 
-Limit sits above Sort. It detects the single `RawBson::Array` item and slices its elements with skip/take — no per-record iteration needed.
-
-### How Sort and Limit Handle Arrays
-
-Sort detects when its input is a single `RawBson::Array` item (the output shape of Distinct) and switches to array-sorting mode:
-
-1. Unpacks the array into individual `RawBson` elements
-2. Sorts elements using the same comparison infrastructure as document sorting:
-   - **Scalar arrays** (strings, numbers): direct `raw_compare_field_values` comparison
-   - **Document arrays**: extracts the sort field from each document via `raw_get_path`, then compares
-3. Rebuilds a sorted `RawBson::Array` and re-emits it as a single item
-
-Limit uses the same pattern — it peeks the first item from its source. If it's a `RawBson::Array`, it slices elements with `skip/take` and rebuilds a `RawArrayBuf`. Otherwise it chains the peeked item back and applies lazy `skip().take()` on the record stream.
-
-Both Sort and Limit are general-purpose nodes — they don't need to know whether their input came from Distinct or a regular find pipeline.
-
-### Return Type
-
-`distinct()` returns `bson::RawBson` — specifically `RawBson::Array(RawArrayBuf)`. No materialization to `bson::Bson` happens at the database boundary. The raw array is serialized directly when sent over the wire.
+Limit sits above Sort and applies skip/take to the stream of values.
 
 ### Deduplication
 
-Distinct hashes the raw BSON bytes of each value to deduplicate, avoiding materialization. Null values are skipped. A dotted path that reaches into an array of sub-documents distributes over the elements (the `Project` step emits each value the path resolves to), so distinct over an array field or a path like `items.sku` collects the element-level values.
+Distinct hashes the raw BSON bytes of each value to deduplicate, avoiding materialization. Missing values are skipped; `null` is a distinct value of its own. A dotted path that reaches into an array of sub-documents distributes over the elements (the `Project` step emits each value the path resolves to), so distinct over an array field or a path like `items.sku` collects the element-level values.
 
 ## Subqueries
 

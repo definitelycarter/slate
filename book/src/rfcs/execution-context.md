@@ -333,6 +333,10 @@ pre-extracted fields) is the enabling change for steps 1 and 3.
 
 ## Open questions
 
+> **Resolved by the shipped implementation** (kept for history): `ExecEnv`
+> lives in `crates/slate-executor/src/env.rs`, and `VmPool` went away with
+> `slate-vm`.
+
 - Does `container` live as a field on `Plan::Query` or on a thin `Plan` wrapper
   struct so all variants expose `container()` uniformly (writes already carry
   one)?

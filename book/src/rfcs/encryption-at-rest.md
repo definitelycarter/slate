@@ -1,6 +1,6 @@
 # RFC: Encryption at Rest
 
-> **Status: v1 done (documentation deliverable); backend crypto deferred.** The v1
+> **Status: v1 done (documentation deliverable); backend crypto not planned** (only if a threat model needs more than OS trust). The v1
 > deliverable for this RFC was always to **decide the layer and document the
 > guarantee**, not to write crypto — and that decision is now made and written down.
 > The supported at-rest story is OS / device-level encryption (iOS Data Protection,
@@ -14,7 +14,7 @@
 > the record of *why* this is the answer.
 >
 > Surfaced in the same "what's missing for a *proper embedded
-> database*" survey as the [Database Hardening](../roadmap.md#database-hardening--proposed)
+> database*" survey as the [Database Hardening](../roadmap.md#database-hardening)
 > track, as its missing companion. That track answered *can I trust my data
 > survives a crash* ([Durability & Crash Safety](./durability-and-crash-safety.md)).
 > It never answered *is my data protected if someone reads the file*. For a database

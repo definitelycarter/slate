@@ -2,6 +2,8 @@
 
 > **Status: partially implemented.** Extracted from the roadmap; the
 > [roadmap](../roadmap.md) tracks status at a glance.
+>
+> **Remaining work is tracked in** [#47](https://github.com/definitelycarter/slate/issues/47), [#42](https://github.com/definitelycarter/slate/issues/42).
 
 ## Implemented
 

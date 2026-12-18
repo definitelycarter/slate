@@ -15,6 +15,11 @@ pub trait Store {
     type Txn<'a>: Transaction where Self: 'a;
 
     fn begin(&self, read_only: bool) -> Result<Self::Txn<'_>, StoreError>;
+    /// A write transaction at an explicit durability level. Defaults to
+    /// `begin(false)` + `set_durability`.
+    fn begin_with_durability(&self, durability: Durability) -> Result<Self::Txn<'_>, StoreError>;
+    /// The store-wide default level. Defaults to `Durability::Buffered`.
+    fn default_durability(&self) -> Durability;
     fn create_cf(&self, name: &str) -> Result<(), StoreError>;
     fn drop_cf(&self, name: &str) -> Result<(), StoreError>;
     fn delete_range(&self, cf: &str, range: impl RangeBounds<Vec<u8>>) -> Result<(), StoreError>;
@@ -41,15 +46,24 @@ pub trait Transaction {
     /// Any key under `prefix`? One seek, no value read, nothing copied.
     /// Defaults to `scan_prefix`; every backend overrides it.
     fn has_prefix(&self, cf: &Self::Cf, prefix: &[u8]) -> Result<bool, StoreError>;
+    /// Every key in `range`, ascending or (`reverse`) descending.
+    fn scan_range<'a, R: RangeBounds<Vec<u8>>>(&'a self, cf: &Self::Cf, range: R, reverse: bool)
+        -> Result<Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>), StoreError>> + 'a>, StoreError>;
 
     // Writes
     fn put(&self, cf: &Self::Cf, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
     fn put_batch(&self, cf: &Self::Cf, entries: &[(&[u8], &[u8])]) -> Result<(), StoreError>;
     fn delete(&self, cf: &Self::Cf, key: &[u8]) -> Result<(), StoreError>;
+    fn delete_batch(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<(), StoreError>;
 
     // Schema
-    fn create_cf(&mut self, name: &str) -> Result<(), StoreError>;
-    fn drop_cf(&mut self, name: &str) -> Result<(), StoreError>;
+    fn create_cf(&self, name: &str) -> Result<(), StoreError>;
+    fn drop_cf(&self, name: &str) -> Result<(), StoreError>;
+
+    // Durability
+    /// Override the store default for this transaction's commit. Defaults to a
+    /// no-op (right for `MemoryStore`); persistent backends override it.
+    fn set_durability(&mut self, durability: Durability);
 
     // Lifecycle
     fn commit(self) -> Result<(), StoreError>;
@@ -60,8 +74,8 @@ pub trait Transaction {
 ### BackupStore Trait
 
 The `BackupStore` trait extends `Store` with a single `backup()` method for online
-snapshots. It is a separate trait so that backends without meaningful backup support
-(e.g. `MemoryStore`) can still implement `Store` without providing a no-op.
+snapshots. It is a separate trait so that a `Store` need not support backup;
+`MemoryStore` implements it only to return an error (see below).
 
 ```rust
 pub trait BackupStore: Store {
@@ -94,11 +108,11 @@ index entries from the dumped records, so it round-trips *across* backends
 
 ### Error Type
 
-Custom `StoreError` enum with variants: `TransactionConsumed`, `ReadOnly`, `Storage`.
+Custom `StoreError` enum with variants: `TransactionConsumed`, `ReadOnly`, `Conflict` (an optimistic write-write conflict at commit; only RocksDB raises it today, and the transaction may be retried), `Storage`.
 
 ### Implementation: RocksDB
 
-The default implementation uses RocksDB (feature-gated). RocksDB provides:
+The RocksDB implementation is opt-in behind the `rocksdb` feature (the crate's default feature is `memory`). RocksDB provides:
 
 - Embedded storage, no separate server process
 - Native transaction support (`OptimisticTransactionDB`) with begin/commit/rollback
@@ -121,7 +135,7 @@ The redb implementation (feature-gated behind `redb`) is a pure-Rust embedded ke
 **Key differences from RocksDB:**
 
 - **No native `delete_range`** — implemented via iterate-and-delete within a write transaction.
-- **Eager scan collection** — redb iterators borrow the table handle and can't outlive the method. Prefix scans collect results into a `Vec` before returning. Acceptable because prefix scans in slate are bounded by collection size.
+- **Eager scans in write transactions** — a write transaction's table handle borrows the transaction and can't outlive the method, so scans there collect results into a `Vec` before returning. Read transactions iterate lazily (their range is owned and ref-counted). Acceptable because write-path scans in slate are bounded by collection size.
 - **Returns owned data** — like RocksDB, values must be copied out of redb's `AccessGuard`. No zero-copy borrows across the transaction boundary.
 
 ### Implementation: In-Memory (`MemoryStore`)

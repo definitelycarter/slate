@@ -107,12 +107,12 @@ db.collections().remove("users").execute(&txn)?;   // removes data, indexes, met
 txn.commit()?;
 ```
 
-> **Still flat (db-level API).** A few operations have no builder yet and remain
-> methods on `Database`/`Transaction`, pending the db-level API redesign:
+> **Flat by design (db-level API).** A few db-scoped operations stay methods on
+> `Database`/`Transaction` rather than handle builders (see the
+> [Public API Ergonomics RFC](./rfcs/db-api-cleanup.md)):
 > `db.verify(cf, coll)` / `db.repair(cf, coll)` (integrity), `db.stats()`, and the
 > db-global `db.list_collections()` (every column family, as `(cf, name)` pairs —
-> distinct from the cf-scoped `collections().list()` above). `list_collections`
-> will move to a handle in a later pass.
+> distinct from the cf-scoped `collections().list()` above).
 
 ### Concurrency and the Transaction Contract
 
@@ -185,7 +185,8 @@ while transactions are in flight.
 
 **Not in v1:** savepoints / nested transactions (partial rollback). None of the
 three backends expose savepoints natively, so this would be engine-level
-write-buffering — deferred to its own RFC. The contract above is flat: begin →
+write-buffering — deferred to its own RFC
+([#33](https://github.com/definitelycarter/slate/issues/33)). The contract above is flat: begin →
 ops → commit/rollback, with no partial rollback implied.
 
 #### Write skew on RocksDB
@@ -232,7 +233,7 @@ reads the same injectable clock that backs TTL and `GETCURRENT*`
 
 **B — materialization cap (the OOM guard).** A ceiling on the rows a *blocking*
 node may buffer before aborting with `DbError::LimitExceeded`. It bounds every
-unbounded-memory path: `Sort`, `IndexMerge`, `Distinct`, `GroupBy` (which caps the
+unbounded-memory path: `Sort`, `IndexMerge`, `Distinct`, `Aggregate` (GROUP BY; it caps the
 rows *consumed*, so an `ARRAY_AGG` folding every row into a single group is bounded
 too), and the vector kNN's `WHERE` pre-filter candidate set. The cap is checked *as
 each buffer grows*, so it trips before the memory is spent, not after.
@@ -248,8 +249,10 @@ an index) so it streams instead of materializing.
 
 **Scope.** The deadline bounds query *reads*; the write path (and the out-of-band
 `delete_range`) is not deadline-checked. Input-size limits (max document / key /
-value size → `DbError::TooLarge`) and a rows-*examined* cap are designed in the
-[Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md) but deferred.
+value size → `DbError::TooLarge`, [#36](https://github.com/definitelycarter/slate/issues/36))
+and a rows-*examined* cap ([#37](https://github.com/definitelycarter/slate/issues/37))
+are designed in the [Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md)
+but deferred.
 
 ### Query Execution
 
@@ -321,7 +324,7 @@ round-trip. Public types (`Manifest`, `CollectionDef`, `IndexDef`, `BindingDef`,
 `ImportOptions`, `ExportReport`, `ImportReport`, `OnCollision`) are re-exported
 from `slate-db`. See the
 [Logical Export / Import RFC](./rfcs/logical-export-import.md). JSONL interop export
-is deferred; `.seed` already ingests JSONL.
+is deferred ([#38](https://github.com/definitelycarter/slate/issues/38)); `.seed` already ingests JSONL.
 
 ## Platform Bindings
 
