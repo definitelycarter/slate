@@ -85,6 +85,5 @@ Remaining gaps:
   the [SQL Reference](../sql-support.md#non-deterministic-functions)).
 - **Full-text search** — `FULLTEXTCONTAINS`/`…ALL`/`…ANY`, `FULLTEXTSCORE`, `RRF`,
   `ORDER BY RANK`: needs a full-text index + BM25 scoring.
-- **Vector** — `VECTORDISTANCE`: needs a vector index.
 - **Spatial index** — the `ST_*` functions are implemented; a spatial index is not
   (see the [Spatial Index RFC](./spatial-index.md)).

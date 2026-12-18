@@ -274,7 +274,7 @@ import into a RocksDB one. This is distinct from `.backup`, which is a fast
 (At the API level these are `Database::export` / `Database::import`, which also
 support per-collection scope and `Overwrite` / `Skip` collision modes; the CLI
 commands are whole-database and error on collision. A JSONL interop *export* is
-not yet available — use `mongoexport` / `.seed` for the lossy JSONL path.)
+not yet available ([#38](https://github.com/definitelycarter/slate/issues/38)) — use `mongoexport` / `.seed` for the lossy JSONL path.)
 
 ## Where next
 

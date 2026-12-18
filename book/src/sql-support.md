@@ -88,6 +88,5 @@ The parser accepts any `IDENT(...)` as a function call, so unimplemented functio
 surface as an eval-time "unknown function" error rather than a parse error. Notable
 gaps (tracked in the [Roadmap](./roadmap.md)):
 
-- **Full-text search** — `FULLTEXTCONTAINS`/`…ALL`/`…ANY`, `FULLTEXTSCORE`, `RRF`, `ORDER BY RANK`: needs a full-text index + BM25 scoring.
-- **Vector** — `VECTORDISTANCE`: needs a vector index.
-- **Spatial index** — the `ST_*` functions are implemented (see the [Function Reference](./functions.md#spatial)); a spatial *index* is future work.
+- **Full-text search** — `FULLTEXTCONTAINS`/`…ALL`/`…ANY`, `FULLTEXTSCORE`, `RRF`, `ORDER BY RANK`: needs a full-text index + BM25 scoring ([#44](https://github.com/definitelycarter/slate/issues/44)).
+- **Spatial index** — the `ST_*` functions are implemented (see the [Function Reference](./functions.md#spatial)); a spatial *index* is future work ([#43](https://github.com/definitelycarter/slate/issues/43)).

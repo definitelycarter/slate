@@ -214,7 +214,7 @@ target isn't registered — to check at startup rather than at query time.
 
 > **Where UDFs run.** UDFs evaluate in compiled expression positions — `SELECT`
 > and `WHERE`. `ORDER BY`, `UNWIND`, and `GROUP BY` are interpreted per row, so a
-> `udf.*` there is not yet supported.
+> `udf.*` there is not yet supported ([#46](https://github.com/definitelycarter/slate/issues/46)).
 
 ## Index Configuration
 
@@ -233,7 +233,7 @@ A unique index additionally enforces that no two live documents share the same v
 
 A unique index keeps its regular value-first `i` entry, so it serves index scans, range scans, and covered projections exactly like any other index. It additionally writes a point-lookup `u` entry — keyed by the value alone (`u\0{collection}\0{field}\0{type}{value}`) with the owning `_id` stored in the entry value. Enforcement is a point read on that `u` key before each write, backed by the store's write-write conflict detection for concurrent writers.
 
-**Scalar values only (for now).** Uniqueness is defined for single scalar values: a non-multikey path resolves to at most one value per document, so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. A unique index on a multikey (`[]`) path is rejected — array fields fan out to multiple values per document, which implies cross-element uniqueness semantics we have not yet committed to. Compound unique indexes ship — see [Compound Indexes](#compound-indexes) below; multikey unique indexes are tracked in the [roadmap](roadmap.md).
+**Scalar values only (for now).** Uniqueness is defined for single scalar values: a non-multikey path resolves to at most one value per document, so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. A unique index on a multikey (`[]`) path is rejected — array fields fan out to multiple values per document, which implies cross-element uniqueness semantics we have not yet committed to. Compound unique indexes ship — see [Compound Indexes](#compound-indexes) below; multikey unique indexes are tracked in [#40](https://github.com/definitelycarter/slate/issues/40).
 
 **Sparse.** A document that lacks the field (or holds a non-scalar there) produces no `u` entry and is unconstrained — any number of documents may omit a unique field.
 
@@ -264,7 +264,7 @@ The engine seeks the leading-equality prefix as a conservative superset (a strin
 
 **Every document is indexed.** As in Cosmos DB, a compound index holds an entry for every document, so a query on a leading prefix (`WHERE status = 'open'`) still returns documents whose `created_at` is missing, null, an array or a sub-document. Those components are indexed as null or as an *undefined* marker, which never satisfies a comparison; a covered query fetches the document for a row whose component is undefined. `WHERE created_at = null` is not served from the index.
 
-**Scalar components only (Phase 1).** Every component must resolve to a single scalar; a multikey (`[]`) component is rejected at creation, since an array component would fan one document across a cross-product of keys a leftmost-prefix seek can't address. Multikey compound indexes are tracked in the [roadmap](roadmap.md). A single-field index is exactly the one-component case of the same encoding.
+**Scalar components only (Phase 1).** Every component must resolve to a single scalar; a multikey (`[]`) component is rejected at creation, since an array component would fan one document across a cross-product of keys a leftmost-prefix seek can't address. Multikey compound indexes are tracked in [#39](https://github.com/definitelycarter/slate/issues/39). A single-field index is exactly the one-component case of the same encoding.
 
 ### Covered scans
 
@@ -315,7 +315,7 @@ The planner seeks the index only when the call's **metric matches** the index's 
 
 The search is **exact** — a brute-force scan over the candidate vectors into a bounded top-k heap, not an approximate ANN graph — so it returns precisely the rows a full scan would. A `WHERE` is applied as a **pre-filter**: its matches constrain the candidate set *before* the top-k, so a filtered kNN never under-returns or silently loses recall (a guarantee approximate vector stores can't make).
 
-**Quantized storage** trades footprint for a small, bounded amount of work. `VectorIndexOptions::float16` (2× smaller) and `::int8` (~4×, via a per-vector scale) store an *approximate* copy of each vector; the seek scans that, keeps an over-sampled shortlist, then **rescores** it against each document's exact `float32` and returns the top-k. The ranking is therefore identical to a full scan over the shortlist — quantization can only cost recall (measured ≈ 1.0 with the default rescore window), never mis-order what it returns. `int8` is also a touch faster (a smaller scan blob); `float16` trades some latency for the footprint. Approximate (ANN) indexes remain planned for a later phase — see the [Vector Index RFC](./rfcs/vector-index.md) and the [benchmarks](./benchmarks.md#vector-search-knn).
+**Quantized storage** trades footprint for a small, bounded amount of work. `VectorIndexOptions::float16` (2× smaller) and `::int8` (~4×, via a per-vector scale) store an *approximate* copy of each vector; the seek scans that, keeps an over-sampled shortlist, then **rescores** it against each document's exact `float32` and returns the top-k. The ranking is therefore identical to a full scan over the shortlist — quantization can only cost recall (measured ≈ 1.0 with the default rescore window), never mis-order what it returns. `int8` is also a touch faster (a smaller scan blob); `float16` trades some latency for the footprint. Approximate (ANN) indexes are deferred and not currently planned — see the [Vector Index RFC](./rfcs/vector-index.md) and the [benchmarks](./benchmarks.md#vector-search-knn).
 
 ## Plan Scenarios
 

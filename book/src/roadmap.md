@@ -18,9 +18,9 @@ operator (`$not`, `$nor`, `$elemMatch`, …) is a hard error, not a silent fallb
 
 **Testing the engine.** Correctness is covered by per-crate unit tests plus the
 external Cosmos parity harness (`tools/cosmos-parity`), which diffs against the real
-emulator. Planned successor: a hermetic golden-replay suite (capture Cosmos results
-offline, commit them, replay in-process) so the oracle runs under `cargo test`
-without Docker.
+emulator, and a hermetic golden replay (`cargo test -p slate-db --test cosmos_golden`)
+that compares curated query matrices with Cosmos results captured from the emulator
+and committed, so the oracle runs under `cargo test` without Docker.
 
 **Indexed equality on an array-valued field — Done.** A Mongo equality
 (`{f: v}`, `$eq`, each `$in` value) — the SQL `c.f = v OR ARRAY_CONTAINS(c.f, v)`
@@ -46,15 +46,15 @@ when its find/update/delete/replace is planned; writes find array values in the
 same walk that builds the index entries, so they read each indexed field once.
 The planner meta is fail-safe: it lists fields *confirmed* array-free
 (`scalar_only`), so a field nobody checked just loses the consumed plan.
-Follow-up (not done): the marker keyspace could itself be a candidate
+Follow-up (not done, [#25](https://github.com/definitelycarter/slate/issues/25)): the marker keyspace could itself be a candidate
 source — union the scalar `Eq` with the array-valued documents — instead of a
 full scan when there's no `f.[]` index.
 
-## Database Hardening — proposed
+## Database Hardening
 
 Data-trust and operational foundations identified in a "proper embedded database"
-survey — guarantees currently delegated wholesale to the backends, untested and
-uninstrumented:
+survey — guarantees that were delegated wholesale to the backends, untested and
+uninstrumented. Most have shipped; what remains is linked to its issue:
 
 - **[Durability & Crash Safety](./rfcs/durability-and-crash-safety.md)** — *done.*
   A `Durability` knob (`Strict`/`Buffered`/`Relaxed`, builder default + per-txn
@@ -77,7 +77,7 @@ uninstrumented:
   the seam left for redb/memory) and a `db.transact(|txn| …)` retry helper
   (bounded retries, `wasm32`-safe by default, optional injectable backoff via
   `RetryPolicy`). `delete_range` is named as the one explicitly non-transactional
-  operation. **Deferred:** savepoints / nested transactions (their own RFC).
+  operation. **Deferred:** savepoints / nested transactions ([#33](https://github.com/definitelycarter/slate/issues/33)).
 - **[Encryption at Rest](./rfcs/encryption-at-rest.md)** — *v1 done (documentation
   deliverable).* The layer is decided and the guarantee is written down:
   OS / device-level encryption (iOS Data Protection, FileVault/APFS, equivalents) is
@@ -94,7 +94,7 @@ uninstrumented:
   `.explain analyze`), and a `stats()` size/cardinality surface
   (`Database::stats` / `Transaction::collection_stats`, CLI `.stats`). Remaining:
   the slow-query log (thread D) and `disk_size_bytes` backend plumbing (the slot
-  is a reserved `Option`, `None` today).
+  is a reserved `Option`, `None` today) — [#34](https://github.com/definitelycarter/slate/issues/34), [#35](https://github.com/definitelycarter/slate/issues/35).
 - **[Resource Limits & Safety Valves](./rfcs/resource-limits-and-safety-valves.md)**
   — *A + B done; C + D deferred.* Two cooperative safety valves so a runaway query
   can't take down the host process: **A** a per-query **deadline**
@@ -106,11 +106,11 @@ uninstrumented:
   optional per-query override (`.deadline(..)` / `.materialization_cap(..)`); see
   [Database → Resource Limits and Safety Valves](./architecture-database.md#resource-limits-and-safety-valves).
   **Deferred:** C input-size limits (`DbError::TooLarge`) and D a rows-examined cap
-  (with the Observability counter).
+  (with the Observability counter) — [#36](https://github.com/definitelycarter/slate/issues/36), [#37](https://github.com/definitelycarter/slate/issues/37).
 - **[Logical Export / Import](./rfcs/logical-export-import.md)** — *done (BSON path).*
   Manifest-driven BSON dump+reload for cross-backend migration, seeding, and
   recovery (complements physical `backup()`); see
-  [Storage & Durability](#storage--durability) below. JSONL interop export deferred.
+  [Storage & Durability](#storage--durability) below. JSONL interop export deferred ([#38](https://github.com/definitelycarter/slate/issues/38)).
 
 ## Indexing
 
@@ -122,7 +122,7 @@ uninstrumented:
   `STRINGEQUALS` → `Eq` all push down to index access.
 - **[Unified Numeric Index Key](./rfcs/unified-numeric-index-key.md)** — *done.* All
   numbers project to one order-preserving `f64` key; numeric `Eq` −93% at 10k rows.
-  Follow-ups: unique-index numeric collapse *decided* (matches Cosmos; impl pending);
+  Follow-ups: unique-index numeric collapse *decided* (matches Cosmos; impl pending, [#20](https://github.com/definitelycarter/slate/issues/20));
   `into_index_value` micro-opt deferred.
 - **[Compound Indexes](./rfcs/compound-indexes.md)** — *done (Phase 1).* Multi-field
   keys, leftmost-prefix rule, compound-unique. Programmatic-only:
@@ -135,7 +135,7 @@ uninstrumented:
   leftmost equality prefix as a conservative superset; the executor rechecks the
   leading equalities + trailing range exactly. Scalar components only — multikey
   (`[]`) components are rejected at creation. Remaining: multikey compound
-  components (see [Multikey RFC](./rfcs/multikey-indexes.md)); a SQL `CREATE INDEX`
+  components (see [Multikey RFC](./rfcs/multikey-indexes.md), [#39](https://github.com/definitelycarter/slate/issues/39)); a SQL `CREATE INDEX`
   surface is not planned.
 - **[Covering Index Scans & Engine-Level Recheck](./rfcs/covering-index-scans.md)**
   — *Part A done; Part B phases 1–2 done; phase 3 deferred.* **Part A** (drop the
@@ -161,17 +161,17 @@ uninstrumented:
   pk, synthesizing each row from the entry's per-component values (merging shared
   dotted prefixes); a `query_compound_covering` before/after harness is in place
   (headline number not yet captured). Phase 3 (covered aggregate) stays designed in
-  the RFC, deferred.
-- **[Multikey (Array) Indexes](./rfcs/multikey-indexes.md)** — *proposed.* Formalize
+  the RFC, deferred ([#41](https://github.com/definitelycarter/slate/issues/41)).
+- **[Multikey (Array) Indexes](./rfcs/multikey-indexes.md)** — *proposed* ([#39](https://github.com/definitelycarter/slate/issues/39), [#40](https://github.com/definitelycarter/slate/issues/40)). Formalize
   `[]` fan-out; the open work is multikey-unique.
-- **[Partial Indexes](./rfcs/partial-indexes.md)** — *proposed.* Index a subset of
+- **[Partial Indexes](./rfcs/partial-indexes.md)** — *proposed* ([#42](https://github.com/definitelycarter/slate/issues/42)). Index a subset of
   documents via a native filter predicate (a `Pure` function, same model as
   validators — the RFC was refreshed off the deleted Lua runtime).
-- **[Spatial Index](./rfcs/spatial-index.md)** — *proposed (design spike).*
+- **[Spatial Index](./rfcs/spatial-index.md)** — *proposed (design spike, [#43](https://github.com/definitelycarter/slate/issues/43)).*
   Geohash/S2 candidate-cell scan + recheck for `ST_DISTANCE`/`ST_WITHIN`.
 - **[Index Intersection Strategy](./rfcs/index-intersection-strategy.md)** —
   *phase 1 (stats-free skip-merge) shipped; cost-based selection (Door B)
-  deferred.* An all-equality `AND` of ≥2 indexed parts now plans as a galloping
+  a non-goal.* An all-equality `AND` of ≥2 indexed parts now plans as a galloping
   `IndexIntersect` — a zig-zag skip-merge over the streams' shared doc-id order,
   bounded by the *smallest* input — instead of the asymmetric `IndexMerge(And)`
   that read the *larger* side fully and hashed it. Equality index streams are
@@ -190,8 +190,8 @@ uninstrumented:
   (TTL-header expiry-filtered) scanned into a bounded top-k heap, with a `WHERE`
   constraining the candidate set *before* the top-k (exact, no recall loss).
   Created via `indexes().create(path, VectorIndexOptions::float32(dims, metric))`
-  — or `::float16(...)` / `::int8(...)` for a quantized index (no SQL `CREATE
-  INDEX` grammar yet); the planner only seeks when
+  — or `::float16(...)` / `::int8(...)` for a quantized index (there is no SQL `CREATE
+  INDEX`); the planner only seeks when
   the call's metric matches the index and the `ORDER BY` direction is the metric's
   nearest-first sense, else falls back to a correct full scan. The math is one
   shared definition (`slate-eval::VectorMetric`) the scalar function and the index
@@ -203,7 +203,7 @@ uninstrumented:
   footprint; `int8` is also faster (smaller scan blob), `float16` trades some ARM
   latency for footprint. `binary` was descoped (recall ≈ 0.5 even at a 16× rescore
   window). ANN (IVF/HNSW, Phase 3) deferred — see [benchmarks](./benchmarks.md#vector-search-knn).
-- **Full-text indexes** — *proposed.* BM25 full-text (`FULLTEXTCONTAINS`,
+- **Full-text indexes** — *proposed* ([#44](https://github.com/definitelycarter/slate/issues/44)). BM25 full-text (`FULLTEXTCONTAINS`,
   `FULLTEXTSCORE`, `RRF`); see the [SQL Query Surface RFC](./rfcs/sql-query-surface.md).
 
 ## Query & Execution
@@ -212,7 +212,7 @@ uninstrumented:
   CosmosDB-style SQL; core `SELECT`/`WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`/`JOIN … IN`,
   aggregates (incl. `ARRAY_AGG`/`COLLECT`), `DOCUMENTID`, and subqueries shipped.
   Vector search shipped (flat index — see Indexing); full-text remains (needs its index).
-- **[Collect Node](./rfcs/collect-node.md)** — *proposed.* Make plan materialization
+- **[Collect Node](./rfcs/collect-node.md)** — *proposed* ([#45](https://github.com/definitelycarter/slate/issues/45)). Make plan materialization
   points explicit; asymmetric `IndexMerge(And)`.
 - **Plan Inspection (EXPLAIN / EXPLAIN ANALYZE)** — *done.* `Plan::explain()` /
   the `.explain(&txn)` terminal render the logical operator tree; REPL `.explain`. Runtime
@@ -229,7 +229,10 @@ uninstrumented:
 - **[Decimal128 in Query Evaluation](./rfcs/decimal128-evaluation.md)** — *done.*
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes
   untouched.
-- **Array-element update paths** — *planned* (#53). `$set`/`$inc`/`$unset` on
+- **`OR` of `AND` branches** — *planned* ([#74](https://github.com/definitelycarter/slate/issues/74)). An `OR` whose branches are
+  `AND`s always scans, even when every branch has an indexed equality; see
+  [plan scenario 13](./plan-scenarios.md).
+- **Array-element update paths** — *planned* ([#53](https://github.com/definitelycarter/slate/issues/53)). `$set`/`$inc`/`$unset` on
   `"tags.0"` (set the element, pad past the end with nulls, `$unset` to null, as
   MongoDB does). Until then an update path into an array is a
   `DbError::TypeMismatch`, so the array is never replaced.
@@ -241,7 +244,7 @@ uninstrumented:
 - **[User-Defined Logic](./rfcs/user-defined-logic.md)** — *partially implemented.*
   Triggers, validators, and UDFs are all native now (see Native Functions);
   computed fields, custom key extractors, partial-index filters, and transform
-  pipelines remain.
+  pipelines remain ([#47](https://github.com/definitelycarter/slate/issues/47); partial-index filters under [#42](https://github.com/definitelycarter/slate/issues/42)).
 - **[Native Functions](./rfcs/native-functions.md)** — *UDFs, validators, and
   triggers done; `slate-vm` removed.* Native Rust hooks behind one model — a
   database-scoped code bag (`register` / `with_udf` / `with_validator` /
@@ -259,7 +262,7 @@ uninstrumented:
   `slate-vm` (the Lua/JS VM) is deleted: the core links no scripting runtime, so
   the whole stack compiles to `wasm32`. UDFs run in compiled positions
   (`SELECT`/`WHERE`); `ORDER BY`/`UNWIND`/`GROUP BY` (which interpret) are a
-  follow-up.
+  follow-up ([#46](https://github.com/definitelycarter/slate/issues/46)).
 
 ## Public API
 
@@ -274,8 +277,8 @@ uninstrumented:
   ~40-method `Transaction` god-object is gone: the flat CRUD methods were **deleted** (v2 is
   the one real implementation; consumers, benches, tests, and the uniffi/wasm bindings call
   it directly), leaving only lifecycle + admin on `Transaction`/`Database`. **Deferred:** the
-  `begin_read()`/`begin_write()` distinct-types split (still a runtime check) and a db-wide
-  purge sweep.
+  `begin_read()`/`begin_write()` distinct-types split (still a runtime check, [#48](https://github.com/definitelycarter/slate/issues/48)) and a db-wide
+  purge sweep ([#49](https://github.com/definitelycarter/slate/issues/49)).
 
 ## Storage & Durability
 
@@ -294,24 +297,24 @@ uninstrumented:
   cross-backend migration path (redb→RocksDB round-trip test). Whole-DB and
   per-collection scope; collision modes `Error`/`Overwrite`/`Skip`; BSON canonical
   is lossless (ObjectId/DateTime/Decimal128 preserved). JSONL interop export is
-  deferred — `.seed` already ingests JSONL.
-- **[MemoryStore Persistence](./rfcs/memorystore-persistence.md)** — *proposed.*
+  deferred ([#38](https://github.com/definitelycarter/slate/issues/38)) — `.seed` already ingests JSONL.
+- **[MemoryStore Persistence](./rfcs/memorystore-persistence.md)** — *proposed* ([#50](https://github.com/definitelycarter/slate/issues/50)).
   Write-behind flush of MemoryStore to a durable backend (disk/IndexedDB/S3) without
   making the `Store` trait async.
 
 (Durability guarantees and the cross-backend concurrency contract are tracked under
-[Database Hardening](#database-hardening--proposed) above.)
+[Database Hardening](#database-hardening) above.)
 
 ## Change Feeds
 
 - **[Change Detection (Watch Queries)](./rfcs/watch-queries.md)** — *partially implemented.*
-  A 2×2 API over one detection core: a **BSON filter** (`db.watch` / `db.stream`) or a
-  **SQL `WHERE` filter** (`db.watch_query` / `db.stream_query`), delivered by **callback**
-  (push) or a long-lived **subscription cursor** (pull, `WatchStream` with non-blocking
+  A 2×2 API over one detection core: a **BSON filter** (`collection.find(filter)`) or a
+  **SQL `WHERE` filter** (`collection.query(sql)`), ended with `.watch(callback)` for **callback**
+  (push) delivery or `.stream()` for a long-lived **subscription cursor** (pull, `WatchStream` with non-blocking
   lag-drop). Matching inserts/updates/deletes are coalesced per pk and delivered once per
   commit, recast against the filter's set boundary (enter → `Insert`, leave → `Delete`,
   stay → `Update`). The reactive result-set fold (and lossless/durable delivery) are
-  still to come.
+  still to come ([#51](https://github.com/definitelycarter/slate/issues/51)).
 
 ## Bindings & Tooling
 
@@ -327,7 +330,7 @@ uninstrumented:
   `.seed` bulk-load, online `.backup`, logical `.export` / `.import`,
   `.explain` / `.explain analyze`, `.stats`, multi-line statements,
   tab-completion, persistent history. Not yet: hook management, a `.plan`/`.ast`
-  inspector, multi-statement transactions, and Mongo-style `.find`.
+  inspector, multi-statement transactions, and Mongo-style `.find` ([#52](https://github.com/definitelycarter/slate/issues/52)).
 - **Browser Playground** — *shipped.* A client-side `slate-wasm` single-page app
   (create/insert/query/hooks/plans, no backend). See the live
   [Playground](./playground.md).
@@ -362,6 +365,6 @@ decision lands:
 
 - A unique index lets `1`, `1_i64` and `1.0` (and `-0.0` and `0`) coexist,
   though equality treats them as one value; fixing it changes the on-disk
-  unique key.
+  unique key ([#20](https://github.com/definitelycarter/slate/issues/20)).
 - An unknown SQL function is reported only when a row is evaluated, so it
-  passes on an empty collection.
+  passes on an empty collection ([#21](https://github.com/definitelycarter/slate/issues/21)).
