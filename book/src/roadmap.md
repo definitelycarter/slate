@@ -390,5 +390,3 @@ Known bugs these found, each pinned by an `#[ignore]`d test until it is fixed:
 - A unique index lets `1`, `1_i64` and `1.0` (and `-0.0` and `0`) coexist,
   though equality treats them as one value; the fix (numbers collapse to one
   unique key) is decided and changes the on-disk unique key ([#20](https://github.com/definitelycarter/slate/issues/20)).
-- An unknown SQL function is reported only when a row is evaluated, so it
-  passes on an empty collection ([#21](https://github.com/definitelycarter/slate/issues/21)).

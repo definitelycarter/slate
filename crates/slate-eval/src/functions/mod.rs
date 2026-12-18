@@ -130,119 +130,146 @@ mod trunc;
 mod upper;
 mod vectordistance;
 
-/// Call a scalar function by name with already-evaluated arguments.
-pub fn call(name: &str, args: Vec<Value>) -> Result<Value> {
-    match name.to_ascii_uppercase().as_str() {
-        "IS_DEFINED" => is_defined::eval(name, args),
-        "IS_NULL" => is_null::eval(name, args),
-        "IS_STRING" => is_string::eval(name, args),
-        "IS_NUMBER" => is_number::eval(name, args),
-        "IS_BOOL" => is_bool::eval(name, args),
-        "IS_ARRAY" => is_array::eval(name, args),
-        "IS_OBJECT" => is_object::eval(name, args),
-        "IS_PRIMITIVE" => is_primitive::eval(name, args),
-        "IS_INTEGER" => is_integer::eval(name, args),
-        "IS_FINITE_NUMBER" => is_finite_number::eval(name, args),
-        "UPPER" => upper::eval(name, args),
-        "LOWER" => lower::eval(name, args),
-        "LENGTH" => length::eval(name, args),
-        "CONCAT" => concat::eval(name, args),
-        "ABS" => abs::eval(name, args),
-        "CEILING" => ceiling::eval(name, args),
-        "FLOOR" => floor::eval(name, args),
-        "ROUND" => round::eval(name, args),
-        "TRUNC" => trunc::eval(name, args),
-        "SIGN" => sign::eval(name, args),
-        "SQRT" => sqrt::eval(name, args),
-        "SQUARE" => square::eval(name, args),
-        "POWER" => power::eval(name, args),
-        "EXP" => exp::eval(name, args),
-        "LOG" => log::eval(name, args),
-        "LOG10" => log10::eval(name, args),
-        "NUMBERBIN" => numberbin::eval(name, args),
-        "PI" => pi::eval(name, args),
-        "SIN" => sin::eval(name, args),
-        "COS" => cos::eval(name, args),
-        "TAN" => tan::eval(name, args),
-        "COT" => cot::eval(name, args),
-        "ASIN" => asin::eval(name, args),
-        "ACOS" => acos::eval(name, args),
-        "ATAN" => atan::eval(name, args),
-        "ATN2" => atn2::eval(name, args),
-        "DEGREES" => degrees::eval(name, args),
-        "RADIANS" => radians::eval(name, args),
-        "INTADD" => intadd::eval(name, args),
-        "INTSUB" => intsub::eval(name, args),
-        "INTMUL" => intmul::eval(name, args),
-        "INTDIV" => intdiv::eval(name, args),
-        "INTMOD" => intmod::eval(name, args),
-        "INTBITAND" => intbitand::eval(name, args),
-        "INTBITOR" => intbitor::eval(name, args),
-        "INTBITXOR" => intbitxor::eval(name, args),
-        "INTBITNOT" => intbitnot::eval(name, args),
-        "INTBITLEFTSHIFT" => intbitleftshift::eval(name, args),
-        "INTBITRIGHTSHIFT" => intbitrightshift::eval(name, args),
-        "DATETIMEADD" => datetime::add(name, args),
-        "DATETIMEDIFF" => datetime::diff(name, args),
-        "DATETIMEPART" => datetime::part(name, args),
-        "DATETIMEBIN" => datetime::bin(name, args),
-        "DATETIMEFROMPARTS" => datetime::from_parts(name, args),
-        "DATETIMETOTICKS" => datetime::to_ticks(name, args),
-        "DATETIMETOTIMESTAMP" => datetime::to_timestamp(name, args),
-        "TICKSTODATETIME" => datetime::from_ticks(name, args),
-        "TIMESTAMPTODATETIME" => datetime::from_timestamp(name, args),
-        "ARRAY_LENGTH" => array_length::eval(name, args),
-        "ARRAY_CONTAINS" => array_contains::eval(name, args),
-        "ARRAY_CONTAINS_ALL" => array_contains_all::eval(name, args),
-        "ARRAY_CONTAINS_ANY" => array_contains_any::eval(name, args),
-        "ARRAY_CONCAT" => array_concat::eval(name, args),
-        "ARRAY_SLICE" => array_slice::eval(name, args),
-        // Mutation ops (used by UPDATE assignments; pure functions).
-        "INC" => inc::eval(name, args),
-        "RPUSH" => rpush::eval(name, args),
-        "LPUSH" => lpush::eval(name, args),
-        "POP" => pop::eval(name, args),
-        "CHOOSE" => choose::eval(name, args),
-        "SETINTERSECT" => setintersect::eval(name, args),
-        "SETUNION" => setunion::eval(name, args),
-        "OBJECTTOARRAY" => objecttoarray::eval(name, args),
-        "CONTAINS" => contains::eval(name, args),
-        "IIF" => iif::eval(name, args),
-        "STARTSWITH" => starts_with::eval(name, args),
-        "ENDSWITH" => endswith::eval(name, args),
-        "STRINGEQUALS" => stringequals::eval(name, args),
-        "STRINGJOIN" => stringjoin::eval(name, args),
-        "STRINGSPLIT" => stringsplit::eval(name, args),
-        "TOSTRING" => tostring::eval(name, args),
-        "STRINGTONUMBER" => stringtonumber::eval(name, args),
-        "STRINGTOBOOLEAN" => stringtoboolean::eval(name, args),
-        "STRINGTONULL" => stringtonull::eval(name, args),
-        "STRINGTOARRAY" => stringtoarray::eval(name, args),
-        "STRINGTOOBJECT" => stringtoobject::eval(name, args),
-        "INDEX_OF" => index_of::eval(name, args),
-        "SUBSTRING" => substring::eval(name, args),
-        "LEFT" => left::eval(name, args),
-        "RIGHT" => right::eval(name, args),
-        "TRIM" => trim::eval(name, args),
-        "LTRIM" => ltrim::eval(name, args),
-        "RTRIM" => rtrim::eval(name, args),
-        "REPLACE" => replace::eval(name, args),
-        "REPLICATE" => replicate::eval(name, args),
-        "REVERSE" => reverse::eval(name, args),
-        "REGEXMATCH" => regexmatch::eval(name, args),
-        // Spatial (GeoJSON ST_*) functions.
-        "ST_AREA" => st_area::eval(name, args),
-        "ST_DISTANCE" => st_distance::eval(name, args),
-        "ST_INTERSECTS" => st_intersects::eval(name, args),
-        "ST_ISVALID" => st_isvalid::eval(name, args),
-        "ST_ISVALIDDETAILED" => st_isvaliddetailed::eval(name, args),
-        "ST_WITHIN" => st_within::eval(name, args),
-        // Vector search (function-first; the flat vector index is deferred).
-        "VECTORDISTANCE" => vectordistance::eval(name, args),
-        other => Err(EvalError {
-            message: format!("unknown function: {other}"),
-        }),
-    }
+/// Declares the builtin dispatch once and generates both [`call`] (the
+/// name→function `match`) and [`DISPATCHED`] (its arm names) from the same arms,
+/// so the name list [`is_builtin`] checks can't drift from what `call` handles.
+/// `$name`/`$args` name `call`'s parameters, so the arms can use them.
+macro_rules! builtins {
+    ($name:ident, $args:ident; $($fname:literal => $body:expr,)*) => {
+        /// Every name [`call`] dispatches, upper-case.
+        const DISPATCHED: &[&str] = &[$($fname),*];
+
+        /// Call a scalar function by name with already-evaluated arguments.
+        pub fn call($name: &str, $args: Vec<Value>) -> Result<Value> {
+            match $name.to_ascii_uppercase().as_str() {
+                $($fname => $body,)*
+                other => Err(EvalError {
+                    message: format!("unknown function: {other}"),
+                }),
+            }
+        }
+    };
+}
+
+builtins! { name, args;
+    "IS_DEFINED" => is_defined::eval(name, args),
+    "IS_NULL" => is_null::eval(name, args),
+    "IS_STRING" => is_string::eval(name, args),
+    "IS_NUMBER" => is_number::eval(name, args),
+    "IS_BOOL" => is_bool::eval(name, args),
+    "IS_ARRAY" => is_array::eval(name, args),
+    "IS_OBJECT" => is_object::eval(name, args),
+    "IS_PRIMITIVE" => is_primitive::eval(name, args),
+    "IS_INTEGER" => is_integer::eval(name, args),
+    "IS_FINITE_NUMBER" => is_finite_number::eval(name, args),
+    "UPPER" => upper::eval(name, args),
+    "LOWER" => lower::eval(name, args),
+    "LENGTH" => length::eval(name, args),
+    "CONCAT" => concat::eval(name, args),
+    "ABS" => abs::eval(name, args),
+    "CEILING" => ceiling::eval(name, args),
+    "FLOOR" => floor::eval(name, args),
+    "ROUND" => round::eval(name, args),
+    "TRUNC" => trunc::eval(name, args),
+    "SIGN" => sign::eval(name, args),
+    "SQRT" => sqrt::eval(name, args),
+    "SQUARE" => square::eval(name, args),
+    "POWER" => power::eval(name, args),
+    "EXP" => exp::eval(name, args),
+    "LOG" => log::eval(name, args),
+    "LOG10" => log10::eval(name, args),
+    "NUMBERBIN" => numberbin::eval(name, args),
+    "PI" => pi::eval(name, args),
+    "SIN" => sin::eval(name, args),
+    "COS" => cos::eval(name, args),
+    "TAN" => tan::eval(name, args),
+    "COT" => cot::eval(name, args),
+    "ASIN" => asin::eval(name, args),
+    "ACOS" => acos::eval(name, args),
+    "ATAN" => atan::eval(name, args),
+    "ATN2" => atn2::eval(name, args),
+    "DEGREES" => degrees::eval(name, args),
+    "RADIANS" => radians::eval(name, args),
+    "INTADD" => intadd::eval(name, args),
+    "INTSUB" => intsub::eval(name, args),
+    "INTMUL" => intmul::eval(name, args),
+    "INTDIV" => intdiv::eval(name, args),
+    "INTMOD" => intmod::eval(name, args),
+    "INTBITAND" => intbitand::eval(name, args),
+    "INTBITOR" => intbitor::eval(name, args),
+    "INTBITXOR" => intbitxor::eval(name, args),
+    "INTBITNOT" => intbitnot::eval(name, args),
+    "INTBITLEFTSHIFT" => intbitleftshift::eval(name, args),
+    "INTBITRIGHTSHIFT" => intbitrightshift::eval(name, args),
+    "DATETIMEADD" => datetime::add(name, args),
+    "DATETIMEDIFF" => datetime::diff(name, args),
+    "DATETIMEPART" => datetime::part(name, args),
+    "DATETIMEBIN" => datetime::bin(name, args),
+    "DATETIMEFROMPARTS" => datetime::from_parts(name, args),
+    "DATETIMETOTICKS" => datetime::to_ticks(name, args),
+    "DATETIMETOTIMESTAMP" => datetime::to_timestamp(name, args),
+    "TICKSTODATETIME" => datetime::from_ticks(name, args),
+    "TIMESTAMPTODATETIME" => datetime::from_timestamp(name, args),
+    "ARRAY_LENGTH" => array_length::eval(name, args),
+    "ARRAY_CONTAINS" => array_contains::eval(name, args),
+    "ARRAY_CONTAINS_ALL" => array_contains_all::eval(name, args),
+    "ARRAY_CONTAINS_ANY" => array_contains_any::eval(name, args),
+    "ARRAY_CONCAT" => array_concat::eval(name, args),
+    "ARRAY_SLICE" => array_slice::eval(name, args),
+    // Mutation ops (used by UPDATE assignments; pure functions).
+    "INC" => inc::eval(name, args),
+    "RPUSH" => rpush::eval(name, args),
+    "LPUSH" => lpush::eval(name, args),
+    "POP" => pop::eval(name, args),
+    "CHOOSE" => choose::eval(name, args),
+    "SETINTERSECT" => setintersect::eval(name, args),
+    "SETUNION" => setunion::eval(name, args),
+    "OBJECTTOARRAY" => objecttoarray::eval(name, args),
+    "CONTAINS" => contains::eval(name, args),
+    "IIF" => iif::eval(name, args),
+    "STARTSWITH" => starts_with::eval(name, args),
+    "ENDSWITH" => endswith::eval(name, args),
+    "STRINGEQUALS" => stringequals::eval(name, args),
+    "STRINGJOIN" => stringjoin::eval(name, args),
+    "STRINGSPLIT" => stringsplit::eval(name, args),
+    "TOSTRING" => tostring::eval(name, args),
+    "STRINGTONUMBER" => stringtonumber::eval(name, args),
+    "STRINGTOBOOLEAN" => stringtoboolean::eval(name, args),
+    "STRINGTONULL" => stringtonull::eval(name, args),
+    "STRINGTOARRAY" => stringtoarray::eval(name, args),
+    "STRINGTOOBJECT" => stringtoobject::eval(name, args),
+    "INDEX_OF" => index_of::eval(name, args),
+    "SUBSTRING" => substring::eval(name, args),
+    "LEFT" => left::eval(name, args),
+    "RIGHT" => right::eval(name, args),
+    "TRIM" => trim::eval(name, args),
+    "LTRIM" => ltrim::eval(name, args),
+    "RTRIM" => rtrim::eval(name, args),
+    "REPLACE" => replace::eval(name, args),
+    "REPLICATE" => replicate::eval(name, args),
+    "REVERSE" => reverse::eval(name, args),
+    "REGEXMATCH" => regexmatch::eval(name, args),
+    // Spatial (GeoJSON ST_*) functions.
+    "ST_AREA" => st_area::eval(name, args),
+    "ST_DISTANCE" => st_distance::eval(name, args),
+    "ST_INTERSECTS" => st_intersects::eval(name, args),
+    "ST_ISVALID" => st_isvalid::eval(name, args),
+    "ST_ISVALIDDETAILED" => st_isvaliddetailed::eval(name, args),
+    "ST_WITHIN" => st_within::eval(name, args),
+    // Vector search (function-first; the flat vector index is deferred).
+    "VECTORDISTANCE" => vectordistance::eval(name, args),
+}
+
+/// Whether `name` (case-insensitive) is a builtin SQL function: one [`call`]
+/// dispatches, one the evaluator resolves itself (`GETCURRENT*`, `RAND`), or an
+/// aggregate ([`crate::agg::AggFunc`]). The planner rejects any other plain
+/// function name before execution, so a typo fails even when no row reaches the
+/// call. (`udf.NAME` calls are a separate syntax and never reach this.)
+pub fn is_builtin(name: &str) -> bool {
+    DISPATCHED.iter().any(|n| n.eq_ignore_ascii_case(name))
+        || is_current_time(name)
+        || is_rand(name)
+        || crate::agg::AggFunc::from_name(name).is_some()
 }
 
 /// Whether `name` is a clock-dependent `GETCURRENT*` function. The evaluator
@@ -254,6 +281,12 @@ pub(crate) fn is_current_time(name: &str) -> bool {
 /// Resolve a `GETCURRENT*` function from the injected epoch-millis "now".
 pub(crate) fn current_time(name: &str, now_ms: i64) -> Value {
     datetime::current(name, now_ms)
+}
+
+/// Whether `name` is `RAND`. Like the clock functions, the evaluator resolves it
+/// itself (from the injected random source) rather than through [`call`].
+pub(crate) fn is_rand(name: &str) -> bool {
+    name.eq_ignore_ascii_case("RAND")
 }
 
 // ── Shared helpers (visible to the function submodules) ─────────────
@@ -440,7 +473,7 @@ fn approx(got: Value, expected: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{call, def};
+    use super::{DISPATCHED, call, def, is_builtin};
 
     // Cross-function conventions (see the module docs).
 
@@ -462,5 +495,40 @@ mod tests {
     #[test]
     fn names_are_case_insensitive() {
         assert_eq!(call("uPpEr", vec![def("ab")]).unwrap(), def("AB"));
+    }
+
+    #[test]
+    fn every_dispatched_name_is_builtin_and_dispatches() {
+        for &name in DISPATCHED {
+            assert!(is_builtin(name), "{name}");
+            assert!(is_builtin(&name.to_ascii_lowercase()), "{name}");
+            // Any error is the function's own (arity), never "unknown function".
+            if let Err(e) = call(name, vec![]) {
+                assert!(!e.message.contains("unknown function"), "{name}: {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn evaluator_resolved_and_aggregate_names_are_builtin() {
+        for name in [
+            "GETCURRENTDATETIME",
+            "getCurrentTicksStatic",
+            "RAND",
+            "rand",
+            "COUNT",
+            "sum",
+            "ARRAY_AGG",
+            "Collect",
+        ] {
+            assert!(is_builtin(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn unknown_names_are_not_builtin() {
+        for name in ["NOSUCHFN", "", "UPPERX", "IS_DEFINE", "udf.f"] {
+            assert!(!is_builtin(name), "{name}");
+        }
     }
 }

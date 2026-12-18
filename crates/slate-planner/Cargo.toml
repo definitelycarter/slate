@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 bson = { workspace = true }
 slate-ast = { path = "../slate-ast" }
+# The builtin function names, shared with the evaluator's dispatch (`validate_functions`).
+slate-eval = { path = "../slate-eval" }
 
 [dev-dependencies]
 slate-sql = { path = "../slate-sql" }

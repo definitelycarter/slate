@@ -2,13 +2,17 @@
 //!
 //! [`validate_bindings`] rejects unqualified identifiers (every property
 //! reference must be bound, like `c.x`); [`validate_grouping`] enforces the
-//! `GROUP BY` / aggregate column rule. Both run before [`lower`](crate::lower)
-//! and surface a [`PlanError`]. The aggregate-detection helpers live here too,
-//! shared with lowering's group/aggregate rewrite.
+//! `GROUP BY` / aggregate column rule; [`validate_udfs`] rejects a `udf.NAME`
+//! not bound on the collection, and [`validate_functions`] a plain function name
+//! that is not a builtin. All run before [`lower`](crate::lower) and surface a
+//! [`PlanError`]. The aggregate-detection helpers live here too, shared with
+//! lowering's group/aggregate rewrite.
 
 use std::collections::HashMap;
 
 use slate_ast::{Expression, FromSource, Query, SelectClause};
+
+use crate::lower::DOCUMENTID;
 
 /// A query the planner accepts syntactically but cannot plan.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,8 +137,31 @@ fn check_expr(expr: &Expression, scope: &[&str]) -> Result<(), PlanError> {
 /// the same point triggers/validators resolve. The native name itself is looked
 /// up later, in the executor's bag.
 pub fn validate_udfs(query: &Query, udfs: &HashMap<String, String>) -> Result<(), PlanError> {
-    check_query_udfs(query, &|name| udfs.contains_key(name)).map_err(|name| PlanError {
+    check_query_calls(query, &|callee| match callee {
+        Callee::Udf(name) => udfs.contains_key(name),
+        Callee::Builtin(_) => true,
+    })
+    .map_err(|name| PlanError {
         message: format!("user-defined function `udf.{name}` is not bound on this collection"),
+    })
+}
+
+/// Reject a plain function call (`NAME(...)`, not `udf.NAME(...)`) whose name
+/// is not a builtin, in every clause. The evaluator would report it only when a
+/// row reaches the call, so on an empty collection (or one no row reaches it in)
+/// the typo would pass. Builtin names come from
+/// [`slate_eval::functions::is_builtin`], the list the evaluator dispatches on,
+/// plus the planner-only `DOCUMENTID` (desugared during lowering). Only the name
+/// is checked: a wrong argument count is still reported per row.
+pub fn validate_functions(query: &Query) -> Result<(), PlanError> {
+    check_query_calls(query, &|callee| match callee {
+        Callee::Builtin(name) => {
+            slate_eval::functions::is_builtin(name) || name.eq_ignore_ascii_case(DOCUMENTID)
+        }
+        Callee::Udf(_) => true,
+    })
+    .map_err(|name| PlanError {
+        message: format!("unknown function: {name}"),
     })
 }
 
@@ -142,87 +169,107 @@ pub fn validate_udfs(query: &Query, udfs: &HashMap<String, String>) -> Result<()
 /// function arguments and subqueries), or `None` if it calls no UDF. For
 /// surfaces that cannot resolve UDFs at all, such as a watch filter.
 pub fn find_udf(expr: &Expression) -> Option<&str> {
-    check_expr_udfs(expr, &|_| false).err()
+    check_expr_calls(expr, &|callee| matches!(callee, Callee::Builtin(_))).err()
 }
 
-/// The UDF walker shared by [`validate_udfs`] and [`find_udf`]: fails with the
-/// name of the first `udf.NAME` reference for which `is_bound` is false.
-fn check_query_udfs<'a>(query: &'a Query, is_bound: &dyn Fn(&str) -> bool) -> Result<(), &'a str> {
+/// A function call the [`check_query_calls`] walker offers to its `accept`
+/// predicate: a plain `NAME(...)` or a `udf.NAME(...)`, with its name.
+enum Callee<'a> {
+    Builtin(&'a str),
+    Udf(&'a str),
+}
+
+/// The call walker shared by [`validate_udfs`], [`validate_functions`] and
+/// [`find_udf`]: fails with the name of the first call (in any clause, function
+/// argument or subquery) that `accept` rejects.
+fn check_query_calls<'a>(
+    query: &'a Query,
+    accept: &dyn Fn(Callee<'_>) -> bool,
+) -> Result<(), &'a str> {
     if let Some(from) = &query.from {
         if let FromSource::Array { array, .. } = &from.source {
-            check_expr_udfs(array, is_bound)?;
+            check_expr_calls(array, accept)?;
         }
         for join in &from.joins {
-            check_expr_udfs(&join.array, is_bound)?;
+            check_expr_calls(&join.array, accept)?;
         }
     }
     match &query.select {
         SelectClause::Star => {}
-        SelectClause::Value(e) => check_expr_udfs(e, is_bound)?,
+        SelectClause::Value(e) => check_expr_calls(e, accept)?,
         SelectClause::Projections(items) => {
             for it in items {
-                check_expr_udfs(&it.expr, is_bound)?;
+                check_expr_calls(&it.expr, accept)?;
             }
         }
     }
     if let Some(f) = &query.filter {
-        check_expr_udfs(f, is_bound)?;
+        check_expr_calls(f, accept)?;
     }
     for k in &query.group_by {
-        check_expr_udfs(k, is_bound)?;
+        check_expr_calls(k, accept)?;
     }
     if let Some(having) = &query.having {
-        check_expr_udfs(having, is_bound)?;
+        check_expr_calls(having, accept)?;
     }
     for o in &query.order_by {
-        check_expr_udfs(&o.expr, is_bound)?;
+        check_expr_calls(&o.expr, accept)?;
     }
     Ok(())
 }
 
-fn check_expr_udfs<'a>(
+fn check_expr_calls<'a>(
     expr: &'a Expression,
-    is_bound: &dyn Fn(&str) -> bool,
+    accept: &dyn Fn(Callee<'_>) -> bool,
 ) -> Result<(), &'a str> {
     match expr {
         Expression::Udf { name, args } => {
-            if !is_bound(name) {
+            if !accept(Callee::Udf(name)) {
                 return Err(name);
             }
             for a in args {
-                check_expr_udfs(a, is_bound)?;
+                check_expr_calls(a, accept)?;
             }
             Ok(())
         }
-        Expression::Function { args, .. } | Expression::Array(args) => {
+        Expression::Function { name, args } => {
+            if !accept(Callee::Builtin(name)) {
+                return Err(name);
+            }
             for a in args {
-                check_expr_udfs(a, is_bound)?;
+                check_expr_calls(a, accept)?;
+            }
+            Ok(())
+        }
+        Expression::Array(args) => {
+            for a in args {
+                check_expr_calls(a, accept)?;
             }
             Ok(())
         }
         Expression::Member { base, .. } | Expression::PathGet { base, .. } => {
-            check_expr_udfs(base, is_bound)
+            check_expr_calls(base, accept)
         }
         Expression::Index { base, index } => {
-            check_expr_udfs(base, is_bound)?;
-            check_expr_udfs(index, is_bound)
+            check_expr_calls(base, accept)?;
+            check_expr_calls(index, accept)
         }
-        Expression::Unary { expr, .. } => check_expr_udfs(expr, is_bound),
+        Expression::Unary { expr, .. } => check_expr_calls(expr, accept),
         Expression::Binary { lhs, rhs, .. } => {
-            check_expr_udfs(lhs, is_bound)?;
-            check_expr_udfs(rhs, is_bound)
+            check_expr_calls(lhs, accept)?;
+            check_expr_calls(rhs, accept)
         }
         Expression::MultikeyEq { base, value, .. } => {
-            check_expr_udfs(base, is_bound)?;
-            check_expr_udfs(value, is_bound)
+            check_expr_calls(base, accept)?;
+            check_expr_calls(value, accept)
         }
         Expression::Object(fields) => {
             for (_, v) in fields {
-                check_expr_udfs(v, is_bound)?;
+                check_expr_calls(v, accept)?;
             }
             Ok(())
         }
-        Expression::Subquery { query, .. } => check_query_udfs(query, is_bound),
+        Expression::Subquery { query, .. } => check_query_calls(query, accept),
         Expression::Literal(_)
         | Expression::Value(_)
         | Expression::Identifier(_)
@@ -407,6 +454,68 @@ mod tests {
             )),
             Some("k")
         );
+    }
+
+    fn functions(sql: &str) -> Result<(), PlanError> {
+        validate_functions(&slate_sql::parse(sql).unwrap())
+    }
+
+    #[test]
+    fn validate_functions_rejects_an_unknown_name_in_every_clause() {
+        for sql in [
+            "SELECT NOSUCHFN(c.a) FROM c",
+            "SELECT VALUE NOSUCHFN(c.a) FROM c",
+            "SELECT * FROM c WHERE NOSUCHFN(c.a)",
+            "SELECT * FROM c WHERE ABS(NOSUCHFN(c.a)) = 1",
+            "SELECT * FROM c WHERE udf.f(NOSUCHFN(c.a))",
+            "SELECT c.k FROM c GROUP BY NOSUCHFN(c.k)",
+            "SELECT COUNT(1) FROM c GROUP BY c.k HAVING NOSUCHFN(c.k)",
+            "SELECT * FROM c ORDER BY NOSUCHFN(c.a)",
+            "SELECT * FROM c JOIN t IN NOSUCHFN(c.tags)",
+            "SELECT * FROM t IN NOSUCHFN([1])",
+            "SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags WHERE NOSUCHFN(t))",
+            "SELECT [1, {a: NOSUCHFN(c.a)}] FROM c",
+        ] {
+            let err = functions(sql).unwrap_err();
+            assert_eq!(err.message, "unknown function: NOSUCHFN", "{sql}");
+        }
+    }
+
+    #[test]
+    fn validate_functions_accepts_every_kind_of_builtin() {
+        for sql in [
+            "SELECT VALUE upper(c.a) FROM c",
+            "SELECT VALUE CONCAT(LOWER(c.a), 'x') FROM c",
+            "SELECT VALUE COUNT(1) FROM c",
+            "SELECT VALUE array_agg(c.a) FROM c",
+            "SELECT VALUE GETCURRENTDATETIME() FROM c",
+            "SELECT VALUE RAND() FROM c",
+            "SELECT VALUE DOCUMENTID(c) FROM c",
+            "SELECT * FROM c WHERE IS_DEFINED(c.a) AND ARRAY_CONTAINS(c.t, 1)",
+            "SELECT * FROM c WHERE REGEXMATCH(c.s, 'a.*')",
+            "SELECT * FROM c WHERE c.s LIKE 'a%'",
+            "SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags)",
+            "SELECT VALUE ARRAY(SELECT VALUE t FROM t IN c.tags) FROM c",
+            // UDF names are `validate_udfs`'s concern, not this check's.
+            "SELECT VALUE udf.nosuch(c.a) FROM c",
+        ] {
+            assert_eq!(functions(sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn validate_functions_does_not_check_arity() {
+        // A wrong argument count for a known name is still reported per row.
+        assert_eq!(functions("SELECT VALUE ABS(1, 2) FROM c"), Ok(()));
+    }
+
+    #[test]
+    fn validate_udfs_ignores_builtin_names() {
+        let q = slate_sql::parse("SELECT VALUE NOSUCHFN(udf.f(c.a)) FROM c").unwrap();
+        let bound = HashMap::from([("f".to_string(), "native_f".to_string())]);
+        assert_eq!(validate_udfs(&q, &bound), Ok(()));
+        let err = validate_udfs(&q, &HashMap::new()).unwrap_err();
+        assert!(err.message.contains("udf.f"), "{err:?}");
     }
 
     #[test]

@@ -253,7 +253,7 @@ fn eval_function<'a>(name: &str, args: &'a [Expression], env: &RowEnv<'a>) -> Re
     if args.is_empty() && crate::functions::is_current_time(name) {
         return current_time(name, env);
     }
-    if args.is_empty() && name.eq_ignore_ascii_case("RAND") {
+    if args.is_empty() && crate::functions::is_rand(name) {
         return Ok(rand_value(env));
     }
 
@@ -1117,7 +1117,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             if args.is_empty() && crate::functions::is_current_time(name) {
                 return current_time(name, env);
             }
-            if args.is_empty() && name.eq_ignore_ascii_case("RAND") {
+            if args.is_empty() && crate::functions::is_rand(name) {
                 return Ok(rand_value(env));
             }
             let mut vals = Vec::with_capacity(args.len());
