@@ -814,6 +814,143 @@ fn group_by_rejects_ungrouped_column() {
     );
 }
 
+// ── HAVING without GROUP BY or an aggregate (#76) ──────────────────
+
+/// A `people` collection with no documents.
+fn empty() -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("people").execute(&txn).unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+#[test]
+fn having_without_group_by_groups_the_whole_input() {
+    // Any HAVING groups the input into one group (standard SQL; Cosmos has no
+    // HAVING), so the projection runs at most once — over 3 documents or none.
+    for db in [seeded(), empty()] {
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING false"),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING true"),
+            vec![1]
+        );
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING 1 = 1"),
+            vec![1]
+        );
+        assert_eq!(
+            agg::<i64>(&db, "SELECT VALUE 1 FROM c HAVING 1 = 0"),
+            Vec::<i64>::new()
+        );
+    }
+}
+
+#[test]
+fn having_without_group_by_plans_an_aggregate_and_filter() {
+    // The HAVING is applied, not dropped: the plan is Project ← Filter ←
+    // Aggregate, not the old Project ← Scan.
+    for db in [seeded(), empty()] {
+        for sql in [
+            "SELECT VALUE 1 FROM c HAVING false",
+            "SELECT VALUE 1 FROM c HAVING true",
+            "SELECT VALUE 1 FROM c HAVING 1 = 1",
+        ] {
+            let txn = db.begin(true).unwrap();
+            let plan = db.collection("people").query(sql).analyze(&txn).unwrap();
+            txn.rollback().unwrap();
+            let nodes: Vec<&str> = plan
+                .lines()
+                .filter_map(|l| l.split_whitespace().next())
+                .collect();
+            assert!(
+                nodes.starts_with(&["Project", "Filter", "Aggregate"]),
+                "{sql}: {plan}"
+            );
+        }
+    }
+}
+
+#[test]
+fn having_without_group_by_rejects_an_ungrouped_column() {
+    // Regression pin (this already held before #76): grouping is on, so a bare
+    // row column in the projection is rejected.
+    let db = seeded();
+    let txn = db.begin(true).unwrap();
+    assert!(
+        db.collection("people")
+            .query("SELECT VALUE c._id FROM c HAVING 1 = 0")
+            .iter_raw(&txn)
+            .is_err()
+    );
+}
+
+/// A `nums` collection whose documents carry numeric `tags`: [1, 2, 3] and [4].
+fn nums() -> Database<MemoryStore> {
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("nums").execute(&txn).unwrap();
+    db.collection("nums")
+        .insert_many(vec![
+            doc! { "_id": "1", "tags": [1, 2, 3] },
+            doc! { "_id": "2", "tags": [4] },
+        ])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+#[test]
+fn subquery_grouping_rule_matches_the_top_level() {
+    // A subquery is validated like a top-level query: a bare ungrouped column in
+    // a grouping subquery is rejected, not evaluated to undefined.
+    let db = nums();
+    let txn = db.begin(true).unwrap();
+    for sql in [
+        "SELECT VALUE ARRAY(SELECT VALUE t FROM t IN c.tags HAVING t > 1) FROM c",
+        "SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags HAVING t > 3)",
+        "SELECT VALUE ARRAY(SELECT VALUE t FROM t IN c.tags HAVING COUNT(1) > 0) FROM c",
+    ] {
+        assert!(
+            db.collection("nums").query(sql).iter_raw(&txn).is_err(),
+            "should be rejected: {sql}"
+        );
+    }
+}
+
+#[test]
+fn grouped_subquery_with_having_still_runs() {
+    let db = nums();
+    let txn = db.begin(true).unwrap();
+    let counts: Vec<Vec<i64>> = db
+        .collection("nums")
+        .query(
+            "SELECT VALUE ARRAY(SELECT VALUE COUNT(1) FROM t IN c.tags HAVING COUNT(1) > 0) \
+             FROM c",
+        )
+        .iter::<Vec<i64>>(&txn)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(counts, vec![vec![3], vec![1]]);
+    // HAVING drops the one-element group: the second array is empty.
+    let counts: Vec<Vec<i64>> = db
+        .collection("nums")
+        .query(
+            "SELECT VALUE ARRAY(SELECT VALUE COUNT(1) FROM t IN c.tags HAVING COUNT(1) > 1) \
+             FROM c",
+        )
+        .iter::<Vec<i64>>(&txn)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(counts, vec![vec![3], vec![]]);
+}
+
 // ── FROM-less queries (Cosmos: the FROM clause is optional) ──────────
 
 #[test]

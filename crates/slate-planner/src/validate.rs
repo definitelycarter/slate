@@ -233,8 +233,89 @@ fn check_expr_udfs<'a>(
 /// Enforce the `GROUP BY`/aggregate column rule (Cosmos): when a query groups or
 /// aggregates, every projected — and `ORDER BY` — expression must be built from
 /// the group keys, aggregates, and constants. A bare row reference (a column
-/// neither grouped nor inside an aggregate) is rejected, as is `SELECT *`.
+/// neither grouped nor inside an aggregate) is rejected, as is `SELECT *`. Any
+/// `HAVING` counts as grouping.
+///
+/// The rule applies to every subquery too, in any clause and at any depth, so a
+/// subquery is rejected exactly when the same query at the top level would be.
 pub fn validate_grouping(query: &Query) -> Result<(), PlanError> {
+    check_query_grouping(query)?;
+    for_each_query_expr(query, &mut check_subquery_grouping)
+}
+
+/// Run [`validate_grouping`] on every subquery inside `expr`.
+fn check_subquery_grouping(expr: &Expression) -> Result<(), PlanError> {
+    match expr {
+        Expression::Subquery { query, .. } => validate_grouping(query),
+        Expression::Member { base, .. } | Expression::PathGet { base, .. } => {
+            check_subquery_grouping(base)
+        }
+        Expression::Index { base, index } => {
+            check_subquery_grouping(base)?;
+            check_subquery_grouping(index)
+        }
+        Expression::Unary { expr, .. } => check_subquery_grouping(expr),
+        Expression::Binary { lhs, rhs, .. } => {
+            check_subquery_grouping(lhs)?;
+            check_subquery_grouping(rhs)
+        }
+        Expression::MultikeyEq { base, value, .. } => {
+            check_subquery_grouping(base)?;
+            check_subquery_grouping(value)
+        }
+        Expression::Function { args, .. }
+        | Expression::Udf { args, .. }
+        | Expression::Array(args) => args.iter().try_for_each(check_subquery_grouping),
+        Expression::Object(fields) => fields
+            .iter()
+            .try_for_each(|(_, v)| check_subquery_grouping(v)),
+        Expression::Literal(_)
+        | Expression::Value(_)
+        | Expression::Identifier(_)
+        | Expression::Parameter(_) => Ok(()),
+    }
+}
+
+/// Call `f` on each top-level expression of `query`'s clauses: the `FROM` and
+/// `JOIN` arrays, the projection, `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`.
+fn for_each_query_expr(
+    query: &Query,
+    f: &mut dyn FnMut(&Expression) -> Result<(), PlanError>,
+) -> Result<(), PlanError> {
+    if let Some(from) = &query.from {
+        if let FromSource::Array { array, .. } = &from.source {
+            f(array)?;
+        }
+        for join in &from.joins {
+            f(&join.array)?;
+        }
+    }
+    match &query.select {
+        SelectClause::Star => {}
+        SelectClause::Value(e) => f(e)?,
+        SelectClause::Projections(items) => {
+            for it in items {
+                f(&it.expr)?;
+            }
+        }
+    }
+    if let Some(filter) = &query.filter {
+        f(filter)?;
+    }
+    for k in &query.group_by {
+        f(k)?;
+    }
+    if let Some(having) = &query.having {
+        f(having)?;
+    }
+    for o in &query.order_by {
+        f(&o.expr)?;
+    }
+    Ok(())
+}
+
+/// The grouping rule for one query level, without descending into subqueries.
+fn check_query_grouping(query: &Query) -> Result<(), PlanError> {
     let grouping = !query.group_by.is_empty()
         || select_has_aggregate(&query.select)
         || query.having.is_some()
@@ -415,5 +496,58 @@ mod tests {
             find_udf(&filter("SELECT * FROM c WHERE ABS(c.x) = 1 AND c.udf = 2")),
             None
         );
+    }
+
+    fn grouping(sql: &str) -> Result<(), PlanError> {
+        validate_grouping(&slate_sql::parse(sql).unwrap())
+    }
+
+    #[test]
+    fn validate_grouping_rejects_an_ungrouped_column_in_a_subquery_anywhere() {
+        // `t` is neither grouped nor aggregated inside a grouping subquery. Each
+        // clause a subquery can sit in, and a nested subquery, is checked.
+        for sql in [
+            // ARRAY(...) in the projection, with a HAVING that has no aggregate.
+            "SELECT VALUE ARRAY(SELECT VALUE t FROM t IN c.tags HAVING t > 1) FROM c",
+            // ...and with an aggregate in the HAVING (rejected on main only at the
+            // top level).
+            "SELECT VALUE ARRAY(SELECT VALUE t FROM t IN c.tags HAVING COUNT(1) > 0) FROM c",
+            // A scalar subquery.
+            "SELECT VALUE (SELECT VALUE t FROM t IN c.tags HAVING true) FROM c",
+            // EXISTS in WHERE.
+            "SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags HAVING t > 3)",
+            // A projected column next to an aggregate, with no HAVING.
+            "SELECT * FROM c WHERE EXISTS(SELECT VALUE [t, COUNT(1)] FROM t IN c.tags)",
+            // A subquery as the FROM array and as a JOIN array.
+            "SELECT VALUE t FROM t IN (SELECT VALUE u FROM u IN [1, 2] HAVING true)",
+            "SELECT VALUE c FROM c JOIN t IN (SELECT VALUE u FROM u IN c.tags HAVING true)",
+            // GROUP BY, HAVING and ORDER BY of the outer query.
+            "SELECT VALUE COUNT(1) FROM c GROUP BY (SELECT VALUE t FROM t IN c.tags HAVING true)",
+            "SELECT VALUE COUNT(1) FROM c HAVING EXISTS(SELECT VALUE t FROM t IN [1] HAVING true)",
+            "SELECT VALUE c FROM c ORDER BY (SELECT VALUE t FROM t IN c.tags HAVING true)",
+            // A subquery nested in a subquery.
+            "SELECT VALUE ARRAY(SELECT VALUE ARRAY(SELECT VALUE u FROM u IN c.tags HAVING u > 1) \
+             FROM t IN c.tags) FROM c",
+        ] {
+            assert!(grouping(sql).is_err(), "should be rejected: {sql}");
+        }
+    }
+
+    #[test]
+    fn validate_grouping_accepts_valid_subqueries() {
+        for sql in [
+            "SELECT VALUE ARRAY(SELECT VALUE COUNT(1) FROM t IN c.tags HAVING COUNT(1) > 0) FROM c",
+            "SELECT VALUE (SELECT VALUE COUNT(1) FROM t IN c.tags) FROM c",
+            "SELECT VALUE ARRAY(SELECT VALUE t FROM t IN c.tags WHERE t > 1) FROM c",
+            "SELECT * FROM c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t > 3)",
+            // A grouped subquery may use the outer alias: it is one value per
+            // outer row, not a column of the grouped input.
+            "SELECT VALUE ARRAY(SELECT VALUE [t, c.name] FROM t IN c.tags GROUP BY t) FROM c",
+            // A valid grouped subquery nested in a valid subquery.
+            "SELECT VALUE ARRAY(SELECT VALUE (SELECT VALUE COUNT(1) FROM u IN c.tags) \
+             FROM t IN c.tags) FROM c",
+        ] {
+            assert!(grouping(sql).is_ok(), "should be accepted: {sql}");
+        }
     }
 }

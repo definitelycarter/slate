@@ -283,9 +283,13 @@ pub(crate) fn lower_query(
     // Resolve the projection: a whole sub-expression equal to a group key
     // becomes its `$keyN` slot, and each `AGG(arg)` becomes a `$aggN` slot. The
     // read-only pre-check keeps `find` and non-aggregate SQL allocation-free.
+    //
+    // Any `HAVING` turns aggregation on, matching `validate_grouping`: with no
+    // `GROUP BY`, the whole input is one group (standard SQL), so `HAVING false`
+    // returns no rows and `HAVING true` returns one, even over an empty input.
     let aggregating = !group_keys.is_empty()
         || contains_aggregate(&value_expr)
-        || having.as_ref().is_some_and(contains_aggregate)
+        || having.is_some()
         || order_by.iter().any(|item| contains_aggregate(&item.expr));
     let (project_expr, having, order_by, aggregates) = if aggregating {
         let mut aggregates = Vec::new();
@@ -306,8 +310,7 @@ pub(crate) fn lower_query(
             .collect();
         (project_expr, having, order_by, aggregates)
     } else {
-        // A `HAVING` with no grouping/aggregates is not reachable here — the
-        // validator requires HAVING to imply grouping — so `having` is `None`.
+        // `having` is `None` here: any `HAVING` sets `aggregating` above.
         (value_expr, None, order_by, Vec::new())
     };
 
@@ -1371,6 +1374,54 @@ mod tests {
         };
         assert_eq!(aggregates.len(), 1);
         assert_eq!(aggregates[0].func, "COUNT");
+    }
+
+    #[test]
+    fn having_without_aggregate_or_group_by_still_groups() {
+        // #76: a HAVING with no aggregate and no GROUP BY used to be dropped
+        // (`Project ← Scan`). Any HAVING groups the whole input into one group
+        // and filters it: `Project ← Filter ← Aggregate`, with no keys and no
+        // aggregates. This matches `validate_grouping`, which already treated
+        // such a query as grouping.
+        for sql in [
+            "SELECT VALUE 1 FROM c HAVING false",
+            "SELECT VALUE 1 FROM c HAVING true",
+            "SELECT VALUE 1 FROM c HAVING 1 = 1",
+        ] {
+            assert!(validate_grouping(&parse(sql)).is_ok(), "{sql}");
+            let node = lower_sql(sql);
+            let Node::Project {
+                binding, source, ..
+            } = node
+            else {
+                panic!("{sql}: expected Project at the root, got {node:?}");
+            };
+            assert_eq!(binding, RowBinding::Env, "{sql}");
+            let Node::Filter {
+                binding, source, ..
+            } = *source
+            else {
+                panic!("{sql}: expected a HAVING Filter under Project");
+            };
+            assert_eq!(binding, RowBinding::Env, "{sql}");
+            let Node::Aggregate {
+                group_keys,
+                aggregates,
+                ..
+            } = *source
+            else {
+                panic!("{sql}: expected Aggregate under the HAVING Filter");
+            };
+            assert!(group_keys.is_empty(), "{sql}");
+            assert!(aggregates.is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn having_without_aggregate_still_rejects_an_ungrouped_column() {
+        // Regression pin (this already held before #76): grouping is on, so a
+        // bare row column in the projection is rejected.
+        assert!(validate_grouping(&parse("SELECT VALUE c._id FROM c HAVING 1 = 0")).is_err());
     }
 
     #[test]
