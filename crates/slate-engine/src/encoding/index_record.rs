@@ -5,6 +5,7 @@ use slate_rawbson::RawField;
 
 use super::bson_value::{self, BsonValue};
 use super::key::{self, Key};
+use crate::error::EncodingError;
 
 // ── IndexRecord ──────────────────────────────────────────────
 //
@@ -85,7 +86,7 @@ impl IndexRecord {
         doc_id: &BsonValue<'_>,
         value: &BsonValue<'_>,
         ttl_millis: Option<i64>,
-    ) -> Self {
+    ) -> Result<Self, EncodingError> {
         let mut metadata = Vec::with_capacity(1 + 4 + ttl_millis.map_or(0, |_| 8));
         metadata.push(value.tag as u8);
         metadata.extend_from_slice(&(value.bytes.len() as u32).to_le_bytes());
@@ -93,20 +94,20 @@ impl IndexRecord {
             metadata.extend_from_slice(&millis.to_le_bytes());
         }
 
-        let index_key = Key::encode_index_key(collection, field, value, doc_id);
+        let index_key = Key::encode_index_key(collection, field, value, doc_id)?;
 
         let field_start = 2 + collection.len() + 1;
         let value_start = field_start + field.len() + 1;
         // The doc_id sits immediately after the value bytes (no key-side suffix).
         let doc_id_start = value_start + value.bytes.len();
 
-        IndexRecord {
+        Ok(IndexRecord {
             index_key,
             metadata,
             field_start,
             value_start,
             doc_id_start,
-        }
+        })
     }
 
     /// Encode a *compound* index record from N component values (write side).
@@ -124,7 +125,7 @@ impl IndexRecord {
         doc_id: &BsonValue<'_>,
         values: &[BsonValue<'_>],
         ttl_millis: Option<i64>,
-    ) -> Self {
+    ) -> Result<Self, EncodingError> {
         let mut metadata = Vec::with_capacity(values.len() * (1 + 4) + ttl_millis.map_or(0, |_| 8));
         for value in values {
             metadata.push(value.tag as u8);
@@ -140,7 +141,7 @@ impl IndexRecord {
         }
 
         let mut index_key = Vec::new();
-        Key::encode_compound_index_key_into(&mut index_key, collection, field, values, doc_id);
+        Key::encode_compound_index_key_into(&mut index_key, collection, field, values, doc_id)?;
 
         let field_start = 2 + collection.len() + 1;
         let value_start = field_start + field.len() + 1;
@@ -149,13 +150,13 @@ impl IndexRecord {
         let values_len: usize = values.iter().map(|v| v.bytes.len()).sum();
         let doc_id_start = value_start + values_len;
 
-        IndexRecord {
+        Ok(IndexRecord {
             index_key,
             metadata,
             field_start,
             value_start,
             doc_id_start,
-        }
+        })
     }
 
     /// Compute index records for a document.
@@ -176,7 +177,7 @@ impl IndexRecord {
         doc: &RawDocument,
         doc_id: &BsonValue<'_>,
         ttl_millis: Option<i64>,
-    ) -> Vec<IndexRecord> {
+    ) -> Result<Vec<IndexRecord>, EncodingError> {
         Self::collect(collection, indexes, doc, doc_id, ttl_millis, None)
     }
 
@@ -191,7 +192,7 @@ impl IndexRecord {
         doc: &RawDocument,
         doc_id: &BsonValue<'_>,
         ttl_millis: Option<i64>,
-    ) -> (Vec<IndexRecord>, Vec<Vec<u8>>) {
+    ) -> Result<(Vec<IndexRecord>, Vec<Vec<u8>>), EncodingError> {
         let mut markers = Vec::new();
         let entries = Self::collect(
             collection,
@@ -200,8 +201,8 @@ impl IndexRecord {
             doc_id,
             ttl_millis,
             Some(&mut markers),
-        );
-        (entries, markers)
+        )?;
+        Ok((entries, markers))
     }
 
     /// The shared walk behind [`from_document`](Self::from_document) and
@@ -214,14 +215,14 @@ impl IndexRecord {
         doc_id: &BsonValue<'_>,
         ttl_millis: Option<i64>,
         mut markers: Option<&mut Vec<Vec<u8>>>,
-    ) -> Vec<IndexRecord> {
+    ) -> Result<Vec<IndexRecord>, EncodingError> {
         let mut entries = Vec::new();
         for field in indexes {
             if field.as_bytes().contains(&key::FIELD_SEP) {
                 let values = compound_entry_values(field, doc);
                 entries.push(IndexRecord::encode_compound(
                     collection, field, doc_id, &values, ttl_millis,
-                ));
+                )?);
                 continue;
             }
             if !tracks_array_values(field) {
@@ -232,7 +233,7 @@ impl IndexRecord {
                     if let Some(val) = val.into_index_value() {
                         entries.push(IndexRecord::encode(
                             collection, field, doc_id, &val, ttl_millis,
-                        ));
+                        )?);
                     }
                 }
                 continue;
@@ -243,7 +244,7 @@ impl IndexRecord {
             match RawField::get_value(doc.as_bytes(), field) {
                 Some(bson::RawBsonRef::Array(_)) => {
                     if let Some(markers) = markers.as_deref_mut() {
-                        push_array_marker(markers, collection, field, doc_id);
+                        push_array_marker(markers, collection, field, doc_id)?;
                     }
                 }
                 Some(raw) => {
@@ -252,13 +253,13 @@ impl IndexRecord {
                     {
                         entries.push(IndexRecord::encode(
                             collection, field, doc_id, &val, ttl_millis,
-                        ));
+                        )?);
                     }
                 }
                 None => {}
             }
         }
-        entries
+        Ok(entries)
     }
 
     // ── Typed accessors ─────────────────────────────────────────
@@ -482,6 +483,10 @@ pub fn is_index_expired_n(data: &[u8], n: usize, now_millis: i64) -> bool {
     }
 }
 
+/// One unique-index entry: the `u` key and its value (the owning doc_id,
+/// length-prefixed).
+pub type UniqueEntry = (Vec<u8>, Vec<u8>);
+
 /// Compute unique-index entries for a document.
 ///
 /// Returns `(u_key, entry_value)` pairs — one per unique path that resolves to
@@ -501,7 +506,7 @@ pub fn unique_entries_from_document(
     unique_paths: &[String],
     doc: &RawDocument,
     doc_id: &BsonValue<'_>,
-) -> Vec<(Vec<u8>, Vec<u8>)> {
+) -> Result<Vec<UniqueEntry>, EncodingError> {
     let mut entries = Vec::new();
     for path in unique_paths {
         if path.as_bytes().contains(&key::FIELD_SEP) {
@@ -516,7 +521,7 @@ pub fn unique_entries_from_document(
                 }
                 let unique_key = Key::encode_unique_index(collection, path, &keyed_value);
                 let mut value = Vec::with_capacity(3 + doc_id.bytes.len());
-                doc_id.write_length_prefixed(&mut value);
+                doc_id.write_length_prefixed(&mut value)?;
                 entries.push((unique_key, value));
             }
             continue;
@@ -529,12 +534,12 @@ pub fn unique_entries_from_document(
 
             // length-prefix header is 1 type byte + 2 length bytes
             let mut value = Vec::with_capacity(3 + doc_id.bytes.len());
-            doc_id.write_length_prefixed(&mut value);
+            doc_id.write_length_prefixed(&mut value)?;
 
             entries.push((unique_key, value));
         }
     }
-    entries
+    Ok(entries)
 }
 
 /// Whether `path` is a single-field, non-multikey index path — the kind that
@@ -556,17 +561,17 @@ pub fn array_markers_from_document(
     paths: &[String],
     doc: &RawDocument,
     doc_id: &BsonValue<'_>,
-) -> Vec<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>, EncodingError> {
     let mut markers = Vec::new();
     for path in paths {
         if !tracks_array_values(path) {
             continue;
         }
         if let Some(bson::RawBsonRef::Array(_)) = RawField::get_value(doc.as_bytes(), path) {
-            push_array_marker(&mut markers, collection, path, doc_id);
+            push_array_marker(&mut markers, collection, path, doc_id)?;
         }
     }
-    markers
+    Ok(markers)
 }
 
 /// Add `path`'s array marker for `doc_id`, once: the TTL path may also be a user
@@ -576,11 +581,12 @@ fn push_array_marker(
     collection: &str,
     path: &str,
     doc_id: &BsonValue<'_>,
-) {
-    let marker = Key::encode_array_marker(collection, path, doc_id);
+) -> Result<(), EncodingError> {
+    let marker = Key::encode_array_marker(collection, path, doc_id)?;
     if !markers.contains(&marker) {
         markers.push(marker);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -599,7 +605,7 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(value_bytes),
         };
-        Key::encode_index_key(collection, field, &value, doc_id)
+        Key::encode_index_key(collection, field, &value, doc_id).unwrap()
     }
 
     fn str_id(s: &str) -> BsonValue<'static> {
@@ -654,7 +660,7 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(b"Alice"),
         };
-        let record = IndexRecord::encode("users", "name", &doc_id, &value, None);
+        let record = IndexRecord::encode("users", "name", &doc_id, &value, None).unwrap();
 
         assert_eq!(record.collection().unwrap(), "users");
         assert_eq!(record.field().unwrap(), "name");
@@ -670,7 +676,7 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(b"Alice"),
         };
-        let record = IndexRecord::encode("users", "name", &doc_id, &value, Some(1_000));
+        let record = IndexRecord::encode("users", "name", &doc_id, &value, Some(1_000)).unwrap();
 
         // [type(1)] + [end:u32(4)] + [ttl:i64(8)] = 13 bytes.
         assert_eq!(record.metadata().len(), 13);
@@ -686,7 +692,7 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(b"Alice"),
         };
-        let record = IndexRecord::encode("users", "name", &doc_id, &value, None);
+        let record = IndexRecord::encode("users", "name", &doc_id, &value, None).unwrap();
 
         // [type(1)] + [end:u32(4)] = 5 bytes, no TTL.
         assert_eq!(record.metadata().len(), 5);
@@ -705,7 +711,7 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(b"Alice"),
         };
-        let encoded = IndexRecord::encode("users", "name", &doc_id, &value, None);
+        let encoded = IndexRecord::encode("users", "name", &doc_id, &value, None).unwrap();
 
         let key_bytes = make_index_key("users", "name", b"Alice", &doc_id);
         let metadata = str_meta(b"Alice".len(), None);
@@ -795,8 +801,9 @@ mod tests {
             .into_index_value()
             .unwrap();
 
-        let (key_bytes, metadata) =
-            IndexRecord::encode("nba", "priority", &doc_id, &value, None).into_parts();
+        let (key_bytes, metadata) = IndexRecord::encode("nba", "priority", &doc_id, &value, None)
+            .unwrap()
+            .into_parts();
 
         let record = IndexRecord::from_pair(key_bytes, metadata).unwrap();
         assert_eq!(record.value_bson().unwrap(), bson::RawBson::Int32(3));
@@ -821,7 +828,7 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(b"Alice"),
         };
-        let record = IndexRecord::encode("users", "name", &doc_id, &value, None);
+        let record = IndexRecord::encode("users", "name", &doc_id, &value, None).unwrap();
 
         let expected_key = record.key_bytes().to_vec();
         let expected_meta = record.metadata().to_vec();
@@ -874,7 +881,7 @@ mod tests {
         let doc_id = str_id("doc1");
         let indexes = vec!["name".into(), "age".into()];
 
-        let entries = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None);
+        let entries = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None).unwrap();
 
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].collection().unwrap(), "test");
@@ -888,7 +895,7 @@ mod tests {
         let doc_id = str_id("doc1");
         let indexes = vec!["tags.[]".into()];
 
-        let entries = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None);
+        let entries = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None).unwrap();
 
         assert_eq!(entries.len(), 3);
     }
@@ -899,7 +906,7 @@ mod tests {
         let doc_id = str_id("doc1");
         let indexes = vec!["name".into()];
 
-        let entries = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None);
+        let entries = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None).unwrap();
         assert!(entries.is_empty());
     }
 
@@ -909,7 +916,8 @@ mod tests {
         let doc_id = str_id("doc1");
         let indexes = vec!["name".into()];
 
-        let entries = IndexRecord::from_document("test", &indexes, &doc, &doc_id, Some(5_000));
+        let entries =
+            IndexRecord::from_document("test", &indexes, &doc, &doc_id, Some(5_000)).unwrap();
 
         assert_eq!(entries.len(), 1);
         // [type(1)] + [end:u32(4)] + [ttl:i64(8)] = 13 bytes.
@@ -924,8 +932,8 @@ mod tests {
         let doc_id = str_id("doc1");
         let indexes = vec!["name".into()];
 
-        let a = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None);
-        let b = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None);
+        let a = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None).unwrap();
+        let b = IndexRecord::from_document("test", &indexes, &doc, &doc_id, None).unwrap();
 
         assert_eq!(a[0].key_bytes(), b[0].key_bytes());
         assert_eq!(a[0].metadata(), b[0].metadata());
@@ -939,8 +947,8 @@ mod tests {
         let doc1 = bson::rawdoc! { "_id": "doc1", "name": "Alice" };
         let doc2 = bson::rawdoc! { "_id": "doc1", "name": "Bob" };
 
-        let a = IndexRecord::from_document("test", &indexes, &doc1, &doc_id, None);
-        let b = IndexRecord::from_document("test", &indexes, &doc2, &doc_id, None);
+        let a = IndexRecord::from_document("test", &indexes, &doc1, &doc_id, None).unwrap();
+        let b = IndexRecord::from_document("test", &indexes, &doc2, &doc_id, None).unwrap();
 
         assert_eq!(a.len(), b.len());
         assert_ne!(a[0].key_bytes(), b[0].key_bytes());
@@ -963,14 +971,15 @@ mod tests {
             tag: ElementType::String,
             bytes: Cow::Borrowed(b"Alice"),
         };
-        let single = IndexRecord::encode("users", "name", &doc_id, &value, None);
+        let single = IndexRecord::encode("users", "name", &doc_id, &value, None).unwrap();
         let compound = IndexRecord::encode_compound(
             "users",
             "name",
             &doc_id,
             std::slice::from_ref(&value),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(single.key_bytes(), compound.key_bytes());
         assert_eq!(single.metadata(), compound.metadata());
     }
@@ -982,7 +991,7 @@ mod tests {
         let identity = compound_identity(&["status", "created_at"]);
         let indexes = vec![identity.clone()];
 
-        let entries = IndexRecord::from_document("orders", &indexes, &doc, &doc_id, None);
+        let entries = IndexRecord::from_document("orders", &indexes, &doc, &doc_id, None).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].field().unwrap(), identity);
         // 2 type bytes + 2 u32 value-side end-offsets = 2 + 8 = 10 bytes.
@@ -1000,7 +1009,7 @@ mod tests {
         let identity = compound_identity(&["status", "created_at"]);
         let indexes = vec![identity];
 
-        let entries = IndexRecord::from_document("orders", &indexes, &doc, &doc_id, None);
+        let entries = IndexRecord::from_document("orders", &indexes, &doc, &doc_id, None).unwrap();
         let (key, meta) = entries.into_iter().next().unwrap().into_parts();
 
         let parsed = IndexRecord::from_pair(key, meta).unwrap();
@@ -1012,7 +1021,7 @@ mod tests {
     fn compound_components(doc: &RawDocument, fields: &[&str]) -> Vec<(u8, Vec<u8>)> {
         let doc_id = str_id("d1");
         let indexes = vec![compound_identity(fields)];
-        let entries = IndexRecord::from_document("k", &indexes, doc, &doc_id, None);
+        let entries = IndexRecord::from_document("k", &indexes, doc, &doc_id, None).unwrap();
         assert_eq!(entries.len(), 1, "exactly one compound entry: {doc:?}");
         let entry = &entries[0];
         let n = fields.len();
@@ -1116,7 +1125,8 @@ mod tests {
                 std::slice::from_ref(&identity),
                 &doc,
                 &doc_id,
-            );
+            )
+            .unwrap();
             assert!(entries.is_empty(), "{doc:?}");
         }
     }
@@ -1128,7 +1138,7 @@ mod tests {
         let doc_id = str_id("d1");
         let indexes = vec![compound_identity(&["a", "b"])];
 
-        let entries = IndexRecord::from_document("k", &indexes, &doc, &doc_id, None);
+        let entries = IndexRecord::from_document("k", &indexes, &doc, &doc_id, None).unwrap();
         let (key, meta) = entries.into_iter().next().unwrap().into_parts();
         let parsed = IndexRecord::from_pair(key, meta).unwrap();
         assert_eq!(parsed.doc_id().unwrap(), doc_id);
@@ -1145,7 +1155,8 @@ mod tests {
         let doc_id = str_id("d1");
         let indexes = vec![compound_identity(&["status", "created_at"])];
 
-        let entries = IndexRecord::from_document("orders", &indexes, &doc, &doc_id, Some(1_000));
+        let entries =
+            IndexRecord::from_document("orders", &indexes, &doc, &doc_id, Some(1_000)).unwrap();
         let entry = entries.into_iter().next().unwrap();
         // 2 type bytes + 2 u32 end-offsets (8) + 8 TTL bytes = 18 bytes.
         assert_eq!(entry.metadata().len(), 18);
@@ -1162,7 +1173,7 @@ mod tests {
         let doc_id = str_id("d1");
         let identity = compound_identity(&["org_id", "email"]);
 
-        let entries = unique_entries_from_document("members", &[identity], &doc, &doc_id);
+        let entries = unique_entries_from_document("members", &[identity], &doc, &doc_id).unwrap();
         assert_eq!(entries.len(), 1);
         // The value stores the owning doc_id.
         let (_, value) = &entries[0];
@@ -1185,9 +1196,11 @@ mod tests {
             std::slice::from_ref(&identity),
             &same_email_diff_org_a,
             &doc_id,
-        );
+        )
+        .unwrap();
         let b =
-            unique_entries_from_document("members", &[identity], &same_email_diff_org_b, &doc_id);
+            unique_entries_from_document("members", &[identity], &same_email_diff_org_b, &doc_id)
+                .unwrap();
         // Same email but different org → different unique keys (allowed).
         assert_ne!(a[0].0, b[0].0);
     }
@@ -1207,7 +1220,7 @@ mod tests {
             .iter()
             .map(|p| p.to_string())
             .collect();
-        let markers = array_markers_from_document("c", &paths, &doc, &doc_id);
+        let markers = array_markers_from_document("c", &paths, &doc, &doc_id).unwrap();
         let fields: Vec<&str> = markers
             .iter()
             .map(|k| Key::decode_array_marker(k).unwrap().1)
@@ -1231,16 +1244,17 @@ mod tests {
         for field in indexes {
             if field.as_bytes().contains(&key::FIELD_SEP) {
                 let values = compound_entry_values(field, doc);
-                entries.push(IndexRecord::encode_compound(
-                    collection, field, doc_id, &values, ttl_millis,
-                ));
+                entries.push(
+                    IndexRecord::encode_compound(collection, field, doc_id, &values, ttl_millis)
+                        .unwrap(),
+                );
                 continue;
             }
             for val in bson_value::extract_all(doc, field) {
                 if let Some(val) = val.into_index_value() {
-                    entries.push(IndexRecord::encode(
-                        collection, field, doc_id, &val, ttl_millis,
-                    ));
+                    entries.push(
+                        IndexRecord::encode(collection, field, doc_id, &val, ttl_millis).unwrap(),
+                    );
                 }
             }
         }
@@ -1272,7 +1286,8 @@ mod tests {
         for doc in &docs {
             for ttl in [None, Some(1_000)] {
                 let (entries, markers) =
-                    IndexRecord::from_document_with_markers("c", &paths, doc, &doc_id, ttl);
+                    IndexRecord::from_document_with_markers("c", &paths, doc, &doc_id, ttl)
+                        .unwrap();
                 let expected = from_document_reference("c", &paths, doc, &doc_id, ttl);
                 let pairs = |v: &[IndexRecord]| -> Vec<(Vec<u8>, Vec<u8>)> {
                     v.iter()
@@ -1281,20 +1296,20 @@ mod tests {
                 };
                 assert_eq!(pairs(&entries), pairs(&expected), "{doc:?}");
                 assert_eq!(
-                    pairs(&IndexRecord::from_document("c", &paths, doc, &doc_id, ttl)),
+                    pairs(&IndexRecord::from_document("c", &paths, doc, &doc_id, ttl).unwrap()),
                     pairs(&expected),
                     "{doc:?}"
                 );
                 assert_eq!(
                     markers,
-                    array_markers_from_document("c", &paths, doc, &doc_id),
+                    array_markers_from_document("c", &paths, doc, &doc_id).unwrap(),
                     "{doc:?}"
                 );
             }
         }
         // The duplicated `ts` path yields its marker once.
         let (_, markers) =
-            IndexRecord::from_document_with_markers("c", &paths, &docs[0], &doc_id, None);
+            IndexRecord::from_document_with_markers("c", &paths, &docs[0], &doc_id, None).unwrap();
         let fields: Vec<&str> = markers
             .iter()
             .map(|k| Key::decode_array_marker(k).unwrap().1)

@@ -156,7 +156,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             let record = Record::from_bytes(value_bytes.clone())?;
             let ttl = record.ttl_millis();
             let doc = record.doc()?;
-            let entries = IndexRecord::from_document(name, &paths, doc, &doc_id, ttl);
+            let entries = IndexRecord::from_document(name, &paths, doc, &doc_id, ttl)?;
             if !entries.is_empty() {
                 let refs: Vec<(&[u8], &[u8])> = entries
                     .iter()
@@ -164,7 +164,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                     .collect();
                 self.txn.put_batch(&cf_handle, &refs)?;
             }
-            for marker in array_markers_from_document(name, &paths, doc, &doc_id) {
+            for marker in array_markers_from_document(name, &paths, doc, &doc_id)? {
                 self.txn.put(&cf_handle, &marker, &[])?;
             }
         }
@@ -198,7 +198,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             };
             let record = Record::from_bytes(value_bytes)?;
             let doc = record.doc()?;
-            for marker in array_markers_from_document(name, &paths, doc, &doc_id) {
+            for marker in array_markers_from_document(name, &paths, doc, &doc_id)? {
                 self.txn.put(&cf_handle, &marker, &[])?;
             }
         }
@@ -241,7 +241,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             let record = Record::from_bytes(value_bytes)?;
             let ttl = record.ttl_millis();
             let doc = record.doc()?;
-            let entries = IndexRecord::from_document(name, &compound, doc, &doc_id, ttl);
+            let entries = IndexRecord::from_document(name, &compound, doc, &doc_id, ttl)?;
             let refs: Vec<(&[u8], &[u8])> = entries
                 .iter()
                 .map(|e| (e.key_bytes(), e.metadata()))

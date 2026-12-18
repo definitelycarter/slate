@@ -5,8 +5,15 @@ use bson::raw::{RawBsonRef, RawDocument};
 use bson::spec::ElementType;
 use slate_rawbson::{RawField, for_each_path_value};
 
+use crate::error::EncodingError;
+
 /// Length-prefixed header size: 1 type byte + 2 length bytes.
 const LP_HEADER: usize = 3;
+
+/// The largest value, in encoded bytes, that
+/// [`BsonValue::write_length_prefixed`] can represent: its length prefix is a
+/// `u16`. This is the limit on a document's encoded `_id`.
+pub const MAX_LENGTH_PREFIXED_LEN: usize = u16::MAX as usize;
 
 // ── Sortable encoding helpers ──────────────────────────────────
 //
@@ -212,11 +219,19 @@ impl<'a> BsonValue<'a> {
     ///
     /// Used for doc_id encoding in keys where the value sits adjacent
     /// to other variable-length data.
-    pub fn write_length_prefixed(&self, buf: &mut Vec<u8>) {
-        let len = self.bytes.len() as u16;
+    ///
+    /// The length prefix is 16 bits, so a value whose encoded bytes exceed
+    /// [`MAX_LENGTH_PREFIXED_LEN`] cannot be represented. That is an error,
+    /// returned before anything is written to `buf`, rather than a silently
+    /// wrapped length that would no longer decode back to the same value.
+    pub fn write_length_prefixed(&self, buf: &mut Vec<u8>) -> Result<(), EncodingError> {
+        let len = u16::try_from(self.bytes.len()).map_err(|_| EncodingError::DocIdTooLong {
+            len: self.bytes.len(),
+        })?;
         buf.push(self.tag as u8);
         buf.extend_from_slice(&len.to_be_bytes());
         buf.extend_from_slice(&self.bytes);
+        Ok(())
     }
 
     /// Parse a `BsonValue` from length-prefixed form at the start of `bytes`.
@@ -476,7 +491,7 @@ mod tests {
     fn length_prefixed_roundtrip() {
         let val = BsonValue::from_raw_bson_ref(RawBsonRef::String("test")).unwrap();
         let mut buf = Vec::new();
-        val.write_length_prefixed(&mut buf);
+        val.write_length_prefixed(&mut buf).unwrap();
         // [0x02][0x00][0x04][t][e][s][t]
         assert_eq!(buf.len(), 3 + 4);
         assert_eq!(buf[0], 0x02);
@@ -491,12 +506,38 @@ mod tests {
     fn length_prefixed_with_trailing_data() {
         let val = BsonValue::from_raw_bson_ref(RawBsonRef::Int32(99)).unwrap();
         let mut buf = Vec::new();
-        val.write_length_prefixed(&mut buf);
+        val.write_length_prefixed(&mut buf).unwrap();
         buf.extend_from_slice(b"trailing");
 
         let (parsed, rest) = BsonValue::parse_length_prefixed(&buf).unwrap();
         assert_eq!(parsed, val);
         assert_eq!(rest, b"trailing");
+    }
+
+    #[test]
+    fn length_prefixed_at_the_limit_roundtrips() {
+        let s = "x".repeat(MAX_LENGTH_PREFIXED_LEN);
+        let val = BsonValue::from_raw_bson_ref(RawBsonRef::String(&s)).unwrap();
+        let mut buf = Vec::new();
+        val.write_length_prefixed(&mut buf).unwrap();
+        assert_eq!(buf.len(), LP_HEADER + MAX_LENGTH_PREFIXED_LEN);
+
+        let (parsed, rest) = BsonValue::parse_length_prefixed(&buf).unwrap();
+        assert_eq!(parsed, val);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn length_prefixed_past_the_limit_is_an_error_and_writes_nothing() {
+        let s = "x".repeat(MAX_LENGTH_PREFIXED_LEN + 1);
+        let val = BsonValue::from_raw_bson_ref(RawBsonRef::String(&s)).unwrap();
+        let mut buf = b"prefix".to_vec();
+        let err = val.write_length_prefixed(&mut buf).unwrap_err();
+        assert!(
+            matches!(err, EncodingError::DocIdTooLong { len } if len == MAX_LENGTH_PREFIXED_LEN + 1),
+            "got {err:?}"
+        );
+        assert_eq!(buf, b"prefix");
     }
 
     #[test]

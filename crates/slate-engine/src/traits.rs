@@ -731,6 +731,7 @@ mod tests {
         let field = "status\u{1}created_at";
         let (key, metadata) =
             IndexRecord::encode_compound("orders", field, &doc_id, &[status, created], None)
+                .unwrap()
                 .into_parts();
 
         let prefix_len = 2 + "orders".len() + 1 + field.len() + 1;
@@ -764,6 +765,7 @@ mod tests {
         let doc = bson::rawdoc! { "_id": "d", "a": bson::RawBson::Null, "c": 3 };
         let (key, metadata) =
             IndexRecord::from_document("k", &[field.to_string()], &doc, &doc_id, None)
+                .unwrap()
                 .into_iter()
                 .next()
                 .expect("one compound entry")

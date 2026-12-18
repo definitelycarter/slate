@@ -9,6 +9,12 @@ pub enum EncodingError {
     Bson(bson::error::Error),
     MalformedRecord(String),
     MalformedIndexMeta(String),
+    /// A document id whose encoded bytes are longer than the 16-bit length
+    /// prefix used for ids in keys can hold
+    /// ([`MAX_LENGTH_PREFIXED_LEN`](crate::encoding::bson_value::MAX_LENGTH_PREFIXED_LEN)).
+    DocIdTooLong {
+        len: usize,
+    },
 }
 
 impl fmt::Display for EncodingError {
@@ -17,6 +23,11 @@ impl fmt::Display for EncodingError {
             Self::Bson(e) => write!(f, "bson: {e}"),
             Self::MalformedRecord(msg) => write!(f, "malformed record: {msg}"),
             Self::MalformedIndexMeta(msg) => write!(f, "malformed index metadata: {msg}"),
+            Self::DocIdTooLong { len } => write!(
+                f,
+                "document id is {len} bytes when encoded, over the limit of {} bytes",
+                crate::encoding::bson_value::MAX_LENGTH_PREFIXED_LEN
+            ),
         }
     }
 }
