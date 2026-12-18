@@ -272,6 +272,11 @@ is malformed; a malformed value nested inside a filter or update throws
 wrong type (`$inc` on a string, `$push` onto a non-array, a dotted path through a
 scalar) throws `SlateError.TypeMismatch` and leaves the document unchanged.
 
+`open(path:)` on a store written by a newer Slate, whose on-disk format this
+build doesn't support, throws `SlateError.UnsupportedFormatVersion` and leaves
+the store untouched; the message names the format and both versions. Open it
+with a Slate build that supports that version.
+
 ## Design Notes
 
 - **Auto-commit**: Each method runs in its own transaction. No multi-operation transactions across the FFI boundary.
