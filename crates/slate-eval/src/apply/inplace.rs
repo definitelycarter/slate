@@ -91,7 +91,11 @@ pub(crate) fn try_apply(
                     return Ok(Outcome::Fallback);
                 }
             }
-            Some(ArrayOp::Pop) => apply_pop(&mut bytes, a)?,
+            Some(ArrayOp::Pop) => {
+                if !apply_pop(&mut bytes, a)? {
+                    return Ok(Outcome::Fallback);
+                }
+            }
             // Tier 1: a scalar (or undefined) result edits/removes the slot.
             None => {
                 let val = raweval::eval(&a.value, &env)?;
@@ -384,27 +388,28 @@ fn array_append(bytes: &mut Vec<u8>, loc: RawFieldLoc, etype: ElementType, value
 }
 
 /// Apply `pop(c.field)`: array → drop the last element (empty array unchanged),
-/// non-array → a type mismatch error, missing → no-op.
-fn apply_pop(bytes: &mut Vec<u8>, a: &Assignment) -> ApplyResult<()> {
+/// non-array → a type mismatch error, missing → no-op. Returns `Ok(false)` (fall
+/// back, so the rebuild reports the corruption) only when the array doesn't
+/// parse, as [`apply_push`] does.
+fn apply_pop(bytes: &mut Vec<u8>, a: &Assignment) -> ApplyResult<bool> {
     match locate(bytes, &a.path[0]) {
-        Some(loc) if loc.element_type() == ElementType::Array => drop_last(bytes, loc),
-        Some(loc) => return Err(mismatch(a, 0, bson_type_name(loc.element_type()))),
-        None => {}
+        Some(loc) if loc.element_type() == ElementType::Array => Ok(drop_last(bytes, loc)),
+        Some(loc) => Err(mismatch(a, 0, bson_type_name(loc.element_type()))),
+        None => Ok(true),
     }
-    Ok(())
 }
 
 /// Drop the last element of the array at `loc`, shifting the array terminator
-/// left. A no-op for an empty array or an array that doesn't parse (see
-/// [`scan_array`]: a negative size header, or one that doesn't end exactly on
-/// the array's terminator).
-fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) {
+/// left; an empty array is left unchanged. Returns `false` (fall back), leaving
+/// `bytes` untouched, if the array doesn't parse (see [`scan_array`]: a negative
+/// size header, or one that doesn't end exactly on the array's terminator).
+fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) -> bool {
     let arr_start = loc.value_start();
     let Some(scan) = scan_array(bytes, arr_start) else {
-        return;
+        return false;
     };
     let Some(last_start) = scan.last_start else {
-        return;
+        return true;
     };
     let removed = scan.terminator - last_start;
     let Some(new_size) = scan
@@ -412,11 +417,12 @@ fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) {
         .checked_sub(removed)
         .and_then(|n| i32::try_from(n).ok())
     else {
-        return;
+        return false;
     };
     bytes.drain(last_start..scan.terminator);
     write_size(bytes, arr_start, new_size);
     update_doc_length(bytes);
+    true
 }
 
 /// The shape of a well-formed array, from [`scan_array`].
@@ -589,7 +595,7 @@ mod tests {
         let raw = rawdoc! { "tags": ["a", "b", "c"] };
         let mut bytes = raw.as_bytes().to_vec();
         let loc = locate(&bytes, "tags").unwrap();
-        drop_last(&mut bytes, loc);
+        assert!(drop_last(&mut bytes, loc));
         let got = to_doc(&bytes);
         let arr = got.get_array("tags").unwrap();
         assert_eq!(arr.len(), 2);
@@ -602,7 +608,10 @@ mod tests {
         let mut bytes = raw.as_bytes().to_vec();
         let before = bytes.clone();
         let loc = locate(&bytes, "tags").unwrap();
-        drop_last(&mut bytes, loc);
+        assert!(
+            drop_last(&mut bytes, loc),
+            "an empty array is not a fallback"
+        );
         assert_eq!(bytes, before);
     }
 
@@ -690,11 +699,11 @@ mod tests {
     }
 
     #[test]
-    fn drop_last_with_inconsistent_array_size_is_noop() {
+    fn drop_last_with_inconsistent_array_size_falls_back_untouched() {
         for size in bad_sizes() {
             let (mut bytes, loc) = corrupted_tags(size);
             let before = bytes.clone();
-            drop_last(&mut bytes, loc);
+            assert!(!drop_last(&mut bytes, loc), "size {size}");
             assert_eq!(bytes, before, "size {size}");
         }
     }
@@ -723,10 +732,22 @@ mod tests {
     }
 
     #[test]
-    fn pop_on_oversized_array_header_leaves_document_unchanged() {
+    fn pop_on_oversized_array_header_falls_back() {
         let bytes = oversized_tags_doc();
         let old = RawDocument::from_bytes(&bytes).unwrap();
-        let got = crate::apply_assignments(old, "c", &[array_op("pop", vec![])], &Document::new());
+        let pop = array_op("pop", vec![]);
+        assert!(is_fallback(old, std::slice::from_ref(&pop)));
+        let got = crate::apply_assignments(old, "c", &[pop], &Document::new());
+        // The rebuild then rejects the malformed bytes instead of returning a
+        // document with `x` dropped, or reporting it unchanged.
+        assert!(matches!(got, Err(ApplyError::Eval(_))), "{got:?}");
+    }
+
+    #[test]
+    fn pop_on_empty_array_is_unchanged() {
+        let raw = rawdoc! { "tags": [], "x": 1_i32 };
+        assert_eq!(done(&raw, &[array_op("pop", vec![])]), None);
+        let got = crate::apply_assignments(&raw, "c", &[array_op("pop", vec![])], &Document::new());
         assert!(matches!(got, Ok(None)), "{got:?}");
     }
 
