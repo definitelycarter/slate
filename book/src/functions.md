@@ -27,8 +27,13 @@ SELECT VALUE UPPER("hello world")
   functions treat `null` as a non-matching type (→ `undefined`).
 - **Number model.** CosmosDB treats every number as a 64-bit double, so most math
   functions **widen integer inputs and return `Double`** (`CEILING(3)` → `3.0`).
-  The exceptions are called out below: `ABS` preserves the input integer type, the
-  `INT*` integer/bitwise functions return `Int64`, and `INC` is type-preserving.
+  The exceptions are called out below: `ABS` keeps integers as integers (returning
+  `Int64`; an `Int32` widens), the `INT*` integer/bitwise functions return `Int64`,
+  and `INC` is type-preserving.
+  A stored `Decimal128` counts as a number for comparison, arithmetic operators,
+  `SUM`/`AVG`, and `IS_NUMBER`/`IS_INTEGER`/`IS_FINITE_NUMBER`, but the scalar math
+  functions, `ABS`, and `TOSTRING` don't accept it yet (they return undefined), and
+  `IS_PRIMITIVE` returns `false` for it.
 
 **Categories:** [Math](#math) · [Integer & bitwise](#integer--bitwise) ·
 [Type checking](#type-checking) · [String](#string) · [Array](#array) ·
@@ -838,7 +843,7 @@ of the wrong type with an error instead: see
 [Type mismatches](./mongo-operators.md#type-mismatches).)
 
 ### `LPUSH(arr, value)`
-Prepends a value to the front of an array; backs `$push` (prepend variant).
+Prepends a value to the front of an array; backs `$lpush`.
 - **Returns:** the updated array; a missing/undefined array becomes `[value]`, and an undefined `value` leaves the array unchanged (requires exactly 2 args).
 - **Example:** `LPUSH([2, 3], 1)` → `[1, 2, 3]`
 
@@ -847,7 +852,7 @@ SELECT VALUE LPUSH([2, 3], 1)
 ```
 
 ### `RPUSH(arr, value)`
-Appends a value to the end of an array; backs `$push` (append variant).
+Appends a value to the end of an array; backs `$push`.
 - **Returns:** the updated array; a missing/undefined array becomes `[value]`, and an undefined `value` leaves the array unchanged (requires exactly 2 args).
 - **Example:** `RPUSH([1, 2], 3)` → `[1, 2, 3]`
 

@@ -100,7 +100,7 @@ use slate_db::DatabaseBuilder;
 use slate_db::v2::IndexOptions;
 use slate_store::RocksStore; // or RedbStore for pure-Rust (no C deps)
 
-let store = RocksStore::open("/tmp/slate-data")?;
+let store = RocksStore::open(std::path::Path::new("/tmp/slate-data"))?;
 let db = DatabaseBuilder::new().open(store)?;
 
 // Insert

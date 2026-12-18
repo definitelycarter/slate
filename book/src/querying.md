@@ -246,7 +246,7 @@ db.collection("orders")
     .indexes().create(["status", "created_at"], IndexOptions::default()).execute(&txn)?;
 ```
 
-The planner applies the **leftmost-prefix rule**: an index on `(a, b, c)` serves any query that constrains a leftmost prefix of its fields, with at most a trailing range on the last constrained field. A query that skips the leading field falls back to a `Scan`. This applies to SQL only: a Mongo `find` equality doesn't use a compound index yet ([#73](https://github.com/definitelycarter/slate/issues/73)).
+The planner applies the **leftmost-prefix rule**: an index on `(a, b, c)` serves any query that constrains a leftmost prefix of its fields, with at most a trailing range on the last constrained field. A query that skips the leading field falls back to a `Scan`. A Mongo `find` equality (`{field: v}` or `$eq`) isn't served by a compound index yet ([#73](https://github.com/definitelycarter/slate/issues/73)), so a `find` uses one only through a range on the leading field.
 
 ```text
 index on (status, created_at):

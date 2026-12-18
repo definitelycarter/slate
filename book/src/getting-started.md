@@ -263,8 +263,9 @@ slate> .import /tmp/dump      # reload it (errors if a document's _id already ex
 A dump is a directory holding a `manifest.bson` (the collection definitions) plus
 one `<cf>.<collection>.bson` document-stream file per collection. The format is
 **BSON canonical and lossless** — ObjectId, DateTime, and Decimal128 all survive a
-round-trip, unlike the JSON/JSONL `.seed` path, which is lossy on those
-BSON-specific types (the same `$oid` / `$date` caveats noted above). Indexes are
+round-trip whatever the source looked like. The JSON/JSONL `.seed` path keeps them
+only when the input uses MongoDB extended JSON (`$oid`, `$date`,
+`$numberDecimal`); plain JSON has no way to express them. Indexes are
 not stored in the dump; `.import` **rebuilds them from the records**, so the
 imported database always has correctly-encoded indexes for its backend. That is
 what makes a dump portable **across backends** — export from a redb database,
@@ -274,7 +275,7 @@ import into a RocksDB one. This is distinct from `.backup`, which is a fast
 (At the API level these are `Database::export` / `Database::import`, which also
 support per-collection scope and `Overwrite` / `Skip` collision modes; the CLI
 commands are whole-database and error on collision. A JSONL interop *export* is
-not yet available ([#38](https://github.com/definitelycarter/slate/issues/38)) — use `mongoexport` / `.seed` for the lossy JSONL path.)
+not yet available ([#38](https://github.com/definitelycarter/slate/issues/38)) — use `mongoexport` / `.seed` for the JSONL path.)
 
 ## Where next
 

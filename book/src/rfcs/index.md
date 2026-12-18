@@ -20,7 +20,7 @@ status at a glance; this table is organised by theme.
 | [Unified Numeric Index Key](./unified-numeric-index-key.md) | ✅ Shipped | Collapse numeric types to one f64-sortable key to restore Eq/Range selectivity. |
 | [Index Key Value/Doc-Id Boundary](./index-key-boundary.md) | ✅ Shipped | Deterministic string-key boundary via a trailing u32 value-length suffix. |
 | [Compound Indexes](./compound-indexes.md) | ✅ Shipped | Multi-field indexes (scalar components), programmatic API, unique variants. |
-| [Unique Indexes](./unique-indexes.md) | ✅ Shipped | Single-field unique indexes with dual key format and in-snapshot enforcement. |
+| [Unique Indexes](./unique-indexes.md) | ✅ Shipped | Single-field and compound unique indexes with dual `i`/`u` key format and in-snapshot enforcement. |
 | [Vector Index & `VECTORDISTANCE`](./vector-index.md) | ✅ Shipped | `VECTORDISTANCE` (cosine/dot/euclidean) + flat exact index, `float16`/`int8` quantization with exact rescore, filtered pre-search. Phases 1–2 complete; ANN (Phase 3) explicitly uncommitted, not pending. |
 | [Covering Index Scans & Engine-Level Recheck](./covering-index-scans.md) | 🟢 Mostly shipped | Skip doc fetches when the index covers all referenced fields; Part A + Part B phases 1–2 done, phase 3 (covered aggregate) deferred ([#41](https://github.com/definitelycarter/slate/issues/41)). |
 | [Index Intersection Strategy](./index-intersection-strategy.md) | ✅ Shipped | Galloping skip-merge for AND-ed equality scans; Phase 1 done; Door B (cost-based selection) is a non-goal. |
@@ -52,7 +52,7 @@ status at a glance; this table is organised by theme.
 |-----|--------|---------|
 | [Raw BSON Robustness](./rawbson-robustness.md) | ✅ Shipped | Harden the raw BSON scanner against truncation with bounds checks + typed errors (`slate-rawbson`). |
 | [Durability & Crash Safety](./durability-and-crash-safety.md) | ✅ Shipped | Durability knob with levels, crash-test harness, verify/repair integrity ops. |
-| [On-Disk Format Versioning](./on-disk-format-versioning.md) | ✅ Shipped | Unify version tracking + migration across index, record, and catalog formats (v1). |
+| [On-Disk Format Versioning](./on-disk-format-versioning.md) | ✅ Shipped | A `_sys_` format registry with versioning and migrate-or-refuse for the index-encoding and catalog formats (v1); the record format is design-reserved. |
 | [Logical Export / Import](./logical-export-import.md) | ✅ Shipped | Manifest-driven export/import for cross-backend migration and logical recovery (BSON path); JSONL export deferred ([#38](https://github.com/definitelycarter/slate/issues/38)). |
 | [Transaction & Concurrency Contract](./transaction-concurrency-contract.md) | 🟢 Mostly shipped | Pin isolation guarantees, `DbError::Conflict`, retry helper; parts 1–3 done, savepoints deferred ([#33](https://github.com/definitelycarter/slate/issues/33)). |
 | [Encryption at Rest](./encryption-at-rest.md) | ✅ Shipped | OS-level encryption adopted as the documented at-rest story; backend crypto not planned unless a threat model needs it. |

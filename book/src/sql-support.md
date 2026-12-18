@@ -29,10 +29,11 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 - **Type-identity tests** (`IS_STRING`, …) are strict by BSON type; `IS_INTEGER`
   is a value/range test (Cosmos semantics); comparison coerces numerics by value.
 - **Number model:** every number is a 64-bit double, so math functions return a
-  `Double` (`CEILING(0)` → `0.0`) — `ABS` is the exception, preserving the input's
-  integer type, and the `INT*`/`INC` functions return integers. A stored
-  `Decimal128` reads as its double value, so it is a number everywhere:
-  comparison, `SUM`/`AVG`, and `IS_NUMBER` all treat it as one. See the
+  `Double` (`CEILING(0)` → `0.0`) — `ABS` is the exception, returning `Int64` for
+  integer input (an `Int32` widens to `Int64`); the `INT*` functions return `Int64`,
+  and `INC` is type-preserving. A stored `Decimal128` reads as its double value, so
+  comparison, arithmetic, `SUM`/`AVG`, and `IS_NUMBER` all treat it as a number;
+  the scalar math functions, `ABS`, and `TOSTRING` don't accept it yet. See the
   [Function Reference](./functions.md) for the per-function detail. Integers beyond
   2^53 can match their neighbours: see [Large integers](./querying.md#large-integers).
 - A **type mismatch yields `undefined`**, which is omitted from a projection and

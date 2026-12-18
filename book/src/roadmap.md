@@ -343,7 +343,8 @@ Targeted hardening tests, on the memory and redb stores:
 - **Index key encoding** — *covered* (`slate-db/tests/index_key_edge_cases.rs`).
   Indexed Mongo and SQL queries (equality, every range operator, sort) must
   match an unindexed scan for negative and signed-zero numbers, one value at
-  three numeric widths, integers past 2^53, NaN, empty strings, NUL and `\x01`
+  three numeric widths, integers past 2^53, a stored NaN (Mongo filters only, not
+  a NaN range bound), empty strings, NUL and `\x01`
   bytes, unicode and strings past 64 KiB, on single-field and compound indexes
   (the value in each component), including compound components that are
   missing, null, an array or a sub-document, through updates and backfill.

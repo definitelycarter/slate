@@ -98,7 +98,7 @@ Plan::Trigger { action: "updated", triggers }
         └── Filter → KeyLookup → IndexScan   (or Filter → Scan)
 ```
 
-`EXPLAIN` lists the hooks on the write's line: `Update users SET age = 5 validators=[valid_age] triggers=[audit]`.
+`EXPLAIN` lists the hooks on the write's line: `Update default_cf.users SET age = 5 validators=[valid_age] triggers=[audit]`.
 
 **Delete (no validation — nothing being written):**
 
