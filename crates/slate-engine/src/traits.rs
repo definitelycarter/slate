@@ -207,6 +207,11 @@ pub trait EngineTransaction {
 
     /// Scan an index, returning entries in sort order. Expired entries
     /// are filtered internally.
+    ///
+    /// A NaN bound (`Eq` or either `Range` side) yields no entries: no value
+    /// equals or orders against NaN, so the scan agrees with the same comparison
+    /// evaluated without an index. A null or non-scalar bound is an
+    /// [`EngineError::UnscannableBound`].
     fn scan_index<'a>(
         &'a self,
         handle: &CollectionHandle<Self::Cf>,
@@ -220,6 +225,10 @@ pub trait EngineTransaction {
     /// internally; the leading-component byte-prefix over-read is *not* — the
     /// returned [`IndexEntry`]s carry per-component values so the caller can
     /// recheck each leading equality exactly (see [`CompoundRange`]).
+    ///
+    /// As in [`scan_index`](Self::scan_index), a NaN value anywhere in `range`
+    /// yields no entries, and a null or non-scalar one is an
+    /// [`EngineError::UnscannableBound`].
     fn scan_compound_index<'a>(
         &'a self,
         handle: &CollectionHandle<Self::Cf>,
@@ -247,7 +256,8 @@ pub trait EngineTransaction {
     /// cursor yields exactly what an `Eq` `scan_index` would — but seekably, for
     /// the index-intersection skip-merge (see the Index Intersection RFC). An
     /// equality scan fixes the value bytes, so the stream is doc-id-sorted and the
-    /// cursor can `seek` within it by raw doc-id bytes.
+    /// cursor can `seek` within it by raw doc-id bytes. A NaN `value` gives a
+    /// cursor that is already exhausted.
     fn open_index_cursor<'a>(
         &'a self,
         handle: &CollectionHandle<Self::Cf>,

@@ -381,8 +381,12 @@ Targeted hardening tests, on the memory and redb stores:
   `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
   below every other number in any insertion order, both from a full scan and
   through an index on the filter field, single or compound `[g, v]`; `WHERE`
-  with a `NaN` operand is pinned as unchanged, including the error an index on the
-  field gives a NaN bound ([#69](https://github.com/definitelycarter/slate/issues/69)).
+  with a `NaN` operand is pinned as unchanged.
+- **NaN bounds** — *covered* (`slate-db/tests/nan_index_bound.rs`). Every
+  comparison against `NaN`, through SQL (literal and parameter) and `find`,
+  returns no rows with no index, a single-field index, an index intersection
+  and compound indexes with the field leading or trailing; an indexed one used to
+  error ([#69](https://github.com/definitelycarter/slate/issues/69)).
 - **`ClientPool`** — dropped: slate has no connection pool to test.
 
 Known bugs these found, each pinned by an `#[ignore]`d test until it is fixed:

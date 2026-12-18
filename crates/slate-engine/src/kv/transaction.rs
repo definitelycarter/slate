@@ -33,7 +33,6 @@ fn unscannable_bson_type(value: &bson::Bson) -> &'static str {
         Bson::Document(_) => "object",
         Bson::Binary(_) => "binary",
         Bson::Decimal128(_) => "decimal128",
-        Bson::Double(f) if f.is_nan() => "NaN",
         _ => "non-scalar",
     }
 }
@@ -68,12 +67,13 @@ struct ResolvedScan {
 /// seeks to the lower bound (no over-scan) and stops just past the upper,
 /// ignoring inclusivity — the executor's coercing `compare_bson` recheck applies
 /// the exact bounds (and cross-type) over whatever we yield. A bound the sparse
-/// index can't encode (null / non-scalar) is a contract violation → error.
+/// index can't encode (null / non-scalar) is a contract violation → error. A NaN
+/// bound matches nothing → `Ok(None)`, an empty scan (see [`encode_index_value`]).
 fn resolve_index_scan(
     collection: &str,
     field: &str,
     range: IndexRange<'_>,
-) -> Result<ResolvedScan, EngineError> {
+) -> Result<Option<ResolvedScan>, EngineError> {
     let field_prefix =
         KeyPrefix::IndexField(Cow::Borrowed(collection), Cow::Borrowed(field)).encode();
     let field_prefix_len = field_prefix.len();
@@ -97,7 +97,9 @@ fn resolve_index_scan(
             ((Bound::Included(field_prefix), end), None)
         }
         IndexRange::Eq(value) => {
-            let bv = encode_index_value(value, field)?;
+            let Some(bv) = encode_index_value(value, field)? else {
+                return Ok(None);
+            };
             // A numeric Eq accepts any numeric tag (the f64 key already collapses
             // Int32/Int64/Double); a non-numeric Eq must match its exact tag.
             let exact_tag = if is_numeric_tag(bv.tag) {
@@ -114,20 +116,23 @@ fn resolve_index_scan(
             )
         }
         IndexRange::Range { lower, upper } => {
+            // Encode both bounds before deciding anything, so an unencodable one
+            // errors even when the other is NaN.
+            let lower = encode_bound(lower, field)?;
+            let upper = encode_bound(upper, field)?;
+            let (Some(lower), Some(upper)) = (lower, upper) else {
+                return Ok(None);
+            };
             // Resolve the upper first (a borrow of `field_prefix` when unbounded)
             // so the unbounded-lower case can *move* `field_prefix` into the lower
             // bound rather than clone it.
             let hi = match upper {
                 // A single-field value is followed by the doc id.
-                Some((v, _incl)) => {
-                    range_upper(&field_prefix, &encode_index_value(v, field)?, true)
-                }
+                Some(v) => range_upper(&field_prefix, &v, true),
                 None => upper_after(&field_prefix),
             };
             let lo = match lower {
-                Some((v, _incl)) => {
-                    Bound::Included(value_key(encode_index_value(v, field)?.bytes.as_ref()))
-                }
+                Some(v) => Bound::Included(value_key(v.bytes.as_ref())),
                 None => Bound::Included(field_prefix),
             };
             ((lo, hi), None)
@@ -147,11 +152,24 @@ fn resolve_index_scan(
         }
     };
 
-    Ok(ResolvedScan {
+    Ok(Some(ResolvedScan {
         range,
         exact,
         field_prefix_len,
-    })
+    }))
+}
+
+/// Encode one optional range bound (inclusivity dropped: byte ranges ignore it).
+/// The outer `Option` is `None` when the bound is NaN, so the range matches
+/// nothing; the inner one is `None` when the side is unbounded.
+fn encode_bound(
+    bound: Option<(&bson::Bson, bool)>,
+    field: &str,
+) -> Result<Option<Option<BsonValue<'static>>>, EngineError> {
+    match bound {
+        None => Ok(Some(None)),
+        Some((v, _incl)) => Ok(encode_index_value(v, field)?.map(Some)),
+    }
 }
 
 /// What a compound index scan resolves to: the byte range to seek and the
@@ -172,21 +190,41 @@ struct ResolvedCompoundScan {
 /// successor of that prefix, narrowed by the tail's upper bound. Inclusivity is
 /// ignored at the byte level (the executor's recheck applies exact bounds), so
 /// this is a conservative superset — exactly the single-field `Range` contract,
-/// lifted to the compound prefix.
+/// lifted to the compound prefix. As there, a null / non-scalar value errors and
+/// a NaN one (in the equality prefix or the tail) matches nothing → `Ok(None)`.
 fn resolve_compound_scan(
     collection: &str,
     field: &str,
     range: CompoundRange<'_>,
-) -> Result<ResolvedCompoundScan, EngineError> {
+) -> Result<Option<ResolvedCompoundScan>, EngineError> {
     let field_prefix =
         KeyPrefix::IndexField(Cow::Borrowed(collection), Cow::Borrowed(field)).encode();
     let field_prefix_len = field_prefix.len();
     let type_byte_count = field.as_bytes().iter().filter(|&&b| b == 0x01).count() + 1;
 
+    // Encode every value before building any key, so an unencodable value errors
+    // even when another one is NaN.
+    let mut eq_values = Vec::with_capacity(range.eq_prefix.len());
+    for value in range.eq_prefix {
+        eq_values.push(encode_index_value(value, field)?);
+    }
+    let tail = match range.tail {
+        CompoundTail::Unbounded => ResolvedTail::Unbounded,
+        CompoundTail::Eq(value) => ResolvedTail::Eq(encode_index_value(value, field)?),
+        CompoundTail::Range { lower, upper } => ResolvedTail::Range {
+            lower: encode_bound(lower, field)?,
+            upper: encode_bound(upper, field)?,
+        },
+    };
+    let eq_count = eq_values.len();
+
     // Common prefix: field prefix + the equality components' value bytes.
     let mut prefix = field_prefix;
-    for value in range.eq_prefix {
-        prefix.extend_from_slice(encode_index_value(value, field)?.bytes.as_ref());
+    for value in eq_values {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        prefix.extend_from_slice(value.bytes.as_ref());
     }
 
     let upper_after = |start: &[u8]| match increment_key(start) {
@@ -194,35 +232,40 @@ fn resolve_compound_scan(
         None => Bound::Unbounded,
     };
 
-    let (lo, hi) = match range.tail {
-        CompoundTail::Unbounded => {
+    let (lo, hi) = match tail {
+        ResolvedTail::Unbounded => {
             let end = upper_after(&prefix);
             (Bound::Included(prefix), end)
         }
-        CompoundTail::Eq(value) => {
+        ResolvedTail::Eq(None)
+        | ResolvedTail::Range { lower: None, .. }
+        | ResolvedTail::Range { upper: None, .. } => return Ok(None),
+        ResolvedTail::Eq(Some(value)) => {
             let mut lower = prefix;
-            lower.extend_from_slice(encode_index_value(value, field)?.bytes.as_ref());
+            lower.extend_from_slice(value.bytes.as_ref());
             let end = upper_after(&lower);
             (Bound::Included(lower), end)
         }
-        CompoundTail::Range { lower, upper } => {
+        ResolvedTail::Range {
+            lower: Some(lower),
+            upper: Some(upper),
+        } => {
             // Upper first so the unbounded-lower case can move `prefix`.
             let mut numeric_upper = false;
             let hi = match upper {
-                Some((v, _incl)) => {
+                Some(upper) => {
                     // The ranged component is followed by the doc id only when it
                     // is the last one; otherwise the next component's bytes follow.
-                    let last = range.eq_prefix.len() + 1 == type_byte_count;
-                    let upper = encode_index_value(v, field)?;
+                    let last = eq_count + 1 == type_byte_count;
                     numeric_upper = is_numeric_tag(upper.tag);
                     range_upper(&prefix, &upper, last)
                 }
                 None => upper_after(&prefix),
             };
             let lo = match lower {
-                Some((v, _incl)) => {
+                Some(v) => {
                     let mut key = prefix;
-                    key.extend_from_slice(encode_index_value(v, field)?.bytes.as_ref());
+                    key.extend_from_slice(v.bytes.as_ref());
                     Bound::Included(key)
                 }
                 // A numeric `<` / `<=` can only match numbers, and every numeric
@@ -239,25 +282,47 @@ fn resolve_compound_scan(
         }
     };
 
-    Ok(ResolvedCompoundScan {
+    Ok(Some(ResolvedCompoundScan {
         range: (lo, hi),
         field_prefix_len,
         type_byte_count,
-    })
+    }))
 }
 
-/// Encode a value as index-key bytes, or `UnscannableBound` if the sparse index
-/// can't hold it (null / non-scalar). Shared by `Eq` and `Range` resolution.
-fn encode_index_value(value: &bson::Bson, field: &str) -> Result<BsonValue<'static>, EngineError> {
-    // Project numerics onto the f64 index key so the seek bound matches stored
-    // entries (the write path does the same); non-numerics pass through. `None`
-    // covers null / non-scalar (unencodable) and NaN (incomparable).
-    BsonValue::from_bson(value)
-        .and_then(BsonValue::into_index_value)
-        .ok_or_else(|| EngineError::UnscannableBound {
-            field: field.to_string(),
-            value_type: unscannable_bson_type(value),
-        })
+/// A [`CompoundTail`] with its values encoded ([`encode_index_value`] /
+/// [`encode_bound`]): a `None` value is a NaN, which makes the scan empty.
+enum ResolvedTail {
+    Unbounded,
+    Eq(Option<BsonValue<'static>>),
+    Range {
+        lower: Option<Option<BsonValue<'static>>>,
+        upper: Option<Option<BsonValue<'static>>>,
+    },
+}
+
+/// Encode a query bound as index-key bytes. Shared by `Eq` and `Range`
+/// resolution, single-field and compound.
+///
+/// - `Ok(Some(_))`: the bound's key. Numerics are projected onto the f64 index
+///   key so the seek matches stored entries (the write path does the same);
+///   non-numerics pass through.
+/// - `Ok(None)`: the bound is NaN. NaN has no key, and no value compares equal
+///   to, below or above it (`WHERE` treats it as incomparable), so a scan bounded
+///   by it matches nothing. The caller scans an empty range: an index must never
+///   change a query's result, and the same query without an index returns no
+///   rows (#69).
+/// - `Err(UnscannableBound)`: null or a non-scalar value, which the sparse index
+///   can't hold — a contract violation (the planner never sends one).
+fn encode_index_value(
+    value: &bson::Bson,
+    field: &str,
+) -> Result<Option<BsonValue<'static>>, EngineError> {
+    let encoded = BsonValue::from_bson(value).ok_or_else(|| EngineError::UnscannableBound {
+        field: field.to_string(),
+        value_type: unscannable_bson_type(value),
+    })?;
+    // `into_index_value` drops only NaN (every other value has a key).
+    Ok(encoded.into_index_value())
 }
 
 /// The highest type tag a doc id can carry (`BsonValue::from_raw_bson_ref`
@@ -786,11 +851,15 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
         reverse: bool,
     ) -> Result<Box<dyn Iterator<Item = Result<IndexEntry, EngineError>> + 'b>, EngineError> {
         let ttl = self.now_millis;
-        let ResolvedScan {
+        let Some(ResolvedScan {
             range,
             exact,
             field_prefix_len,
-        } = resolve_index_scan(handle.name(), field, range)?;
+        }) = resolve_index_scan(handle.name(), field, range)?
+        else {
+            // A NaN bound matches nothing.
+            return Ok(Box::new(std::iter::empty()));
+        };
 
         // `scan_range` seeks straight to the lower bound (no lower-bound
         // over-scan) and stops past the upper, so the per-entry work is only the
@@ -834,11 +903,15 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
         reverse: bool,
     ) -> Result<Box<dyn Iterator<Item = Result<IndexEntry, EngineError>> + 'b>, EngineError> {
         let ttl = self.now_millis;
-        let ResolvedCompoundScan {
+        let Some(ResolvedCompoundScan {
             range,
             field_prefix_len,
             type_byte_count,
-        } = resolve_compound_scan(handle.name(), field, range)?;
+        }) = resolve_compound_scan(handle.name(), field, range)?
+        else {
+            // A NaN value matches nothing.
+            return Ok(Box::new(std::iter::empty()));
+        };
 
         let mut iter = self.txn.scan_range(handle.cf(), range, reverse)?;
         let mut done = false;
@@ -886,11 +959,15 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
         reverse: bool,
     ) -> Result<Box<dyn IndexCursor + 'b>, EngineError> {
         let ttl = self.now_millis;
-        let ResolvedScan {
+        let Some(ResolvedScan {
             range,
             exact,
             field_prefix_len,
-        } = resolve_index_scan(handle.name(), field, IndexRange::Eq(value))?;
+        }) = resolve_index_scan(handle.name(), field, IndexRange::Eq(value))?
+        else {
+            // A NaN value matches nothing.
+            return Ok(Box::new(EmptyIndexCursor));
+        };
         let (lower, upper) = range;
         // An `Eq` scan always resolves to an inclusive value-prefix lower bound;
         // the cursor seeks by appending raw doc-id bytes onto that prefix.
@@ -1073,6 +1150,23 @@ struct KvIndexCursor<'t, 'a: 't, S: Store + 'a> {
     current: Option<IndexEntry>,
 }
 
+/// The cursor over an equality range that matches nothing (a NaN value).
+struct EmptyIndexCursor;
+
+impl IndexCursor for EmptyIndexCursor {
+    fn peek(&self) -> Option<&IndexEntry> {
+        None
+    }
+
+    fn advance(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    fn seek(&mut self, _doc_id: &[u8]) -> Result<(), EngineError> {
+        Ok(())
+    }
+}
+
 impl<'t, 'a: 't, S: Store + 'a> KvIndexCursor<'t, 'a, S> {
     /// Pull the next kept entry from the open iterator into `current` (skipping
     /// expired / `Eq`-mismatched entries), or `None` at the range's end.
@@ -1190,6 +1284,7 @@ mod tests {
                 },
             },
         )
+        .unwrap()
         .unwrap();
         let mut want = prefix.clone();
         want.extend_from_slice(&encode_f64_sortable(f64::NEG_INFINITY));
@@ -1218,6 +1313,7 @@ mod tests {
                 },
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(resolved.range.0, Bound::Included(prefix));
     }
