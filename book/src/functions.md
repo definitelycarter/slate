@@ -54,7 +54,7 @@ SELECT VALUE UPPER("hello world")
 
 ### `ABS(num)`
 Absolute value of a numeric expression.
-- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined. `ABS` of the minimum `Int64` overflows ([#78](https://github.com/definitelycarter/slate/issues/78)).
+- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined. The one exception is `ABS` of the minimum `Int64` (`-9223372036854775808`), whose absolute value doesn't fit in an `Int64`: it returns the `Double` `9223372036854775808`, as Cosmos's all-double model does.
 - **Example:** `ABS(-5)` → `5`
 
 ```slate-sql

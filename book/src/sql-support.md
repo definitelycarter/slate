@@ -30,7 +30,8 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
   is a value/range test (Cosmos semantics); comparison coerces numerics by value.
 - **Number model:** every number is a 64-bit double, so math functions return a
   `Double` (`CEILING(0)` → `0.0`). The exceptions: `ABS` returns `Int64` for
-  integer input (an `Int32` widens to `Int64`); `+`, `-`, `*` and `%` on two
+  integer input (an `Int32` widens to `Int64`; `ABS(i64::MIN)` doesn't fit, so it
+  returns a `Double`); `+`, `-`, `*` and `%` on two
   integers return `Int64` (an overflow of `+`, `-` or `*`, or negating
   `i64::MIN`, yields `undefined`; `i64::MIN % -1` is `0`), while `/` always
   returns `Double`; the `INT*` functions return `Int64`,

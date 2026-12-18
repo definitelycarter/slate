@@ -13,7 +13,8 @@
 //! - **Math** functions follow Cosmos's numeric model — every number is an
 //!   IEEE-754 double — so they widen integer inputs via [`f64_arg`] and return a
 //!   `Double` (`CEILING(0)` → `0.0`). `ABS` is the exception: it preserves the
-//!   input's integer type.
+//!   input's integer type, except that `ABS(i64::MIN)` widens to a `Double`
+//!   because the result doesn't fit in an `i64`.
 //! - Each function's tests mirror the worked example on its Cosmos doc page
 //!   (`learn.microsoft.com/en-us/cosmos-db/query/<name>`), cited in the test, so
 //!   we track the spec rather than our own guesses.
