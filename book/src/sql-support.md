@@ -36,8 +36,9 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
   `i64::MIN`, yields `undefined`; `i64::MIN % -1` is `0`), while `/` always
   returns `Double`; the `INT*` functions return `Int64`,
   and `INC` is type-preserving. A stored `Decimal128` reads as its double value, so
-  comparison, arithmetic, `SUM`/`AVG`, and `IS_NUMBER` all treat it as a number;
-  the scalar math functions, `ABS`, and `TOSTRING` don't accept it yet ([#80](https://github.com/definitelycarter/slate/issues/80)). See the
+  comparison, arithmetic, `SUM`/`AVG`, the type tests, and the scalar math
+  functions (including `ABS`) all treat it as a number and return a `Double`;
+  `TOSTRING` prints the decimal's own string. See the
   [Function Reference](./functions.md) for the per-function detail. Integers beyond
   2^53 can match their neighbours: see [Large integers](./querying.md#large-integers).
 - A **type mismatch yields `undefined`**, which is omitted from a projection and

@@ -11,8 +11,8 @@
 //!   matching Cosmos). Comparison still coerces numerics by value (`5 = 5.0`);
 //!   that is a separate concern from a type test.
 //! - **Math** functions follow Cosmos's numeric model — every number is an
-//!   IEEE-754 double — so they widen integer inputs via [`f64_arg`] and return a
-//!   `Double` (`CEILING(0)` → `0.0`). `ABS` is the exception: it preserves the
+//!   IEEE-754 double — so they widen integer and `Decimal128` inputs via
+//!   [`f64_arg`] and return a `Double` (`CEILING(0)` → `0.0`). `ABS` is the exception: it preserves the
 //!   input's integer type, except that `ABS(i64::MIN)` widens to a `Double`
 //!   because the result doesn't fit in an `i64`.
 //! - Each function's tests mirror the worked example on its Cosmos doc page
@@ -29,6 +29,7 @@ use std::cmp::Ordering;
 use bson::Bson;
 
 use crate::error::{EvalError, Result};
+use crate::eval::decimal_to_f64;
 use crate::value::Value;
 
 pub use regexmatch::InvalidRegex;
@@ -320,12 +321,15 @@ fn map_str(v: &Value, f: impl Fn(&str) -> String) -> Value {
     }
 }
 
-/// Normalize a numeric argument to either `Int64` or `Double`.
+/// Normalize a numeric argument to either `Int64` or `Double`. A `Decimal128`
+/// becomes a `Double` of its f64 value, or `None` if it has none.
 fn num_arg(v: &Value) -> Option<Bson> {
     match v {
         Value::Defined(Bson::Int32(i)) => Some(Bson::Int64(*i as i64)),
         Value::Defined(Bson::Int64(i)) => Some(Bson::Int64(*i)),
         Value::Defined(Bson::Double(f)) => Some(Bson::Double(*f)),
+        // A decimal reads as its f64 value, as it does for `+` and comparison.
+        Value::Defined(Bson::Decimal128(d)) => decimal_to_f64(d).map(Bson::Double),
         _ => None,
     }
 }
@@ -333,11 +337,14 @@ fn num_arg(v: &Value) -> Option<Bson> {
 /// Extract a numeric argument as `f64`. The math functions follow Cosmos's
 /// numeric model — every number is an IEEE-754 double — so they widen any
 /// integer input through here and return a `Double` (e.g. `CEILING(0)` → `0.0`).
+/// A `Decimal128` widens to its f64 value too (via [`decimal_to_f64`]), the
+/// same way arithmetic operators read it; one with no f64 value is `None`.
 fn f64_arg(v: &Value) -> Option<f64> {
     match v {
         Value::Defined(Bson::Int32(i)) => Some(*i as f64),
         Value::Defined(Bson::Int64(i)) => Some(*i as f64),
         Value::Defined(Bson::Double(f)) => Some(*f),
+        Value::Defined(Bson::Decimal128(d)) => decimal_to_f64(d),
         _ => None,
     }
 }
@@ -477,6 +484,17 @@ mod tests {
     use super::{DISPATCHED, call, def, is_builtin};
 
     // Cross-function conventions (see the module docs).
+
+    #[test]
+    fn numeric_helpers_widen_decimal_to_f64() {
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+        assert_eq!(super::f64_arg(&dec("-2.5")), Some(-2.5));
+        assert_eq!(super::f64_arg(&dec("4")), Some(4.0));
+        assert_eq!(super::f64_arg(&dec("Infinity")), Some(f64::INFINITY));
+        assert!(super::f64_arg(&dec("NaN")).is_some_and(f64::is_nan));
+        assert_eq!(super::num_arg(&dec("4")), Some(bson::Bson::Double(4.0)));
+        assert_eq!(super::num_arg(&dec("-2.5")), Some(bson::Bson::Double(-2.5)));
+    }
 
     #[test]
     fn type_mismatch_is_undefined_not_error() {

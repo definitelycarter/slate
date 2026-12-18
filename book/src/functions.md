@@ -35,10 +35,11 @@ SELECT VALUE UPPER("hello world")
   The exceptions are called out below: `ABS` keeps integers as integers (returning
   `Int64`; an `Int32` widens), the `INT*` integer/bitwise functions return `Int64`,
   and `INC` is type-preserving.
-  A stored `Decimal128` counts as a number for comparison, arithmetic operators,
-  `SUM`/`AVG`, and `IS_NUMBER`/`IS_INTEGER`/`IS_FINITE_NUMBER`, but the scalar math
-  functions, `ABS`, and `TOSTRING` don't accept it yet (they return undefined), and
-  `IS_PRIMITIVE` returns `false` for it ([#80](https://github.com/definitelycarter/slate/issues/80)).
+  A stored `Decimal128` counts as a number everywhere: comparison, arithmetic
+  operators, `SUM`/`AVG`, the type tests (`IS_NUMBER`, `IS_PRIMITIVE`, …) and the
+  scalar math functions, which read it as its `f64` value and return a `Double`
+  (`FLOOR` of decimal `-2.5` → `-3.0`). `ABS` of a decimal returns a `Double` too,
+  and `TOSTRING` prints the decimal's own string (`"-2.5"`).
 - **Fractional counts and indexes are truncated.** `ARRAY_SLICE`, `CHOOSE`,
   `SUBSTRING`, `LEFT`, `RIGHT`, `INDEX_OF` and `REPLICATE` currently truncate a
   fractional number argument (`CHOOSE(1.9, "a", "b")` → `"a"`) rather than
@@ -54,7 +55,7 @@ SELECT VALUE UPPER("hello world")
 
 ### `ABS(num)`
 Absolute value of a numeric expression.
-- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined. The one exception is `ABS` of the minimum `Int64` (`-9223372036854775808`), whose absolute value doesn't fit in an `Int64`: it returns the `Double` `9223372036854775808`, as Cosmos's all-double model does.
+- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles and `Decimal128` — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined. The one exception is `ABS` of the minimum `Int64` (`-9223372036854775808`), whose absolute value doesn't fit in an `Int64`: it returns the `Double` `9223372036854775808`, as Cosmos's all-double model does.
 - **Example:** `ABS(-5)` → `5`
 
 ```slate-sql
@@ -470,7 +471,7 @@ SELECT VALUE IS_OBJECT({ "name": "Tecozow coat" })
 
 ### `IS_PRIMITIVE(expr)`
 Whether the value is a primitive: string, boolean, number, or null.
-- **Returns:** `Boolean`; arrays, objects, and undefined return `false`.
+- **Returns:** `Boolean`; any number type (including `Decimal128`) returns `true`; arrays, objects, and undefined return `false`.
 - **Example:** `IS_PRIMITIVE("value")` → `true`
 
 ```slate-sql
@@ -712,7 +713,7 @@ SELECT VALUE SUBSTRING("AdventureWorks", 9, 5)
 
 ### `TOSTRING(value)`
 Returns a string representation of a value (strings verbatim, numbers/booleans/null as JSON tokens, arrays/objects as compact JSON).
-- **Returns:** String; `undefined` stays `undefined`.
+- **Returns:** String; a `Decimal128` prints as its own decimal string (`"-2.5"`, trailing zeros kept), not its `f64` value; `undefined` stays `undefined`.
 - **Example:** `TOSTRING(125)` → `"125"`
 
 ```slate-sql
