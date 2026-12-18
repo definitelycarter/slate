@@ -1,8 +1,10 @@
 //! A document id is length-prefixed with a `u16` inside every key that holds
 //! it, so its encoded form is limited to 65,535 bytes (#91). An id at the limit
 //! is stored and indexed normally; one past it is rejected with
-//! `InvalidDocument` on every write path, before anything is staged, instead of
-//! wrapping the length and corrupting the collection's index entries.
+//! `InvalidDocument` on every write path, before the document or its index
+//! entries are written, instead of wrapping the length and corrupting the
+//! collection's index entries. (As with a duplicate key, `inserting` triggers
+//! have already fired by then; see #54.)
 //!
 //! Every test runs on the memory and the redb store.
 
