@@ -658,7 +658,7 @@ mod tests {
     }
 
     /// Every key/value in the default CF and the sys CF, in key order.
-    fn dump(engine: &KvEngine<MemoryStore>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fn dump<S: Store>(engine: &KvEngine<S>) -> Vec<(Vec<u8>, Vec<u8>)> {
         let tx = engine.begin(true).unwrap();
         let mut all = Vec::new();
         for cf in [tx.txn.cf(DEFAULT_CF).unwrap(), tx.sys_cf().unwrap()] {
@@ -675,12 +675,15 @@ mod tests {
     }
 
     /// Stamp the index-encoding marker as `version`.
-    fn stamp(engine: &KvEngine<MemoryStore>, version: u8) {
+    fn stamp<S: Store>(engine: &KvEngine<S>, version: u8) {
+        stamp_format(engine, Format::IndexEncoding, version);
+    }
+
+    /// Stamp `format`'s marker as `version`.
+    fn stamp_format<S: Store>(engine: &KvEngine<S>, format: Format, version: u8) {
         let tx = engine.begin(false).unwrap();
         let sys = tx.sys_cf().unwrap();
-        tx.txn
-            .put(&sys, Format::IndexEncoding.sys_key(), &[version])
-            .unwrap();
+        tx.txn.put(&sys, format.sys_key(), &[version]).unwrap();
         tx.commit().unwrap();
     }
 
@@ -798,8 +801,11 @@ mod tests {
     /// rules refuses the upgrade with a unique violation naming the index and
     /// the document holding the slot, and leaves the store byte-for-byte as it
     /// was (still at v3, so the next open tries again).
-    #[test]
-    fn migrate_refuses_unique_clash_and_leaves_store_unchanged() {
+    ///
+    /// The store is a v3-era one (index encoding v3, catalog v2) opened through
+    /// [`KvEngine::check_and_migrate_formats`]; `make` gives a fresh store, kept
+    /// alive by its guard.
+    fn check_unique_clash_refused<S: Store, G>(make: impl Fn() -> (S, G)) {
         // (index identity, fields, documents, the clashing value as reported;
         // a compound key's value isn't rendered).
         type Case<'a> = (
@@ -844,8 +850,9 @@ mod tests {
             ),
         ];
         for (identity, fields, docs, value) in cases {
-            let engine = KvEngine::new(MemoryStore::new());
-            engine.migrate_index_encoding().unwrap();
+            let (store, _guard) = make();
+            let engine = KvEngine::new(store);
+            engine.check_and_migrate_formats().unwrap();
             {
                 // v3 accepted this data; v4 can't create the index over it, so
                 // write the documents first and the unique config key by hand.
@@ -870,9 +877,10 @@ mod tests {
                 tx.commit().unwrap();
             }
             stamp(&engine, 3);
+            stamp_format(&engine, Format::Catalog, 2);
             let before = dump(&engine);
 
-            let err = engine.migrate_index_encoding().unwrap_err();
+            let err = engine.check_and_migrate_formats().unwrap_err();
             match &err {
                 EngineError::UniqueViolation {
                     index,
@@ -890,8 +898,23 @@ mod tests {
             assert_eq!(dump(&engine), before, "{identity}: store changed");
             let tx = engine.begin(true).unwrap();
             assert_eq!(tx.index_encoding_version().unwrap(), 3);
+            assert_eq!(tx.format_version(Format::Catalog).unwrap(), 2);
             tx.rollback().unwrap();
         }
+    }
+
+    #[test]
+    fn migrate_refuses_unique_clash_and_leaves_store_unchanged_memory() {
+        check_unique_clash_refused(|| (MemoryStore::new(), ()));
+    }
+
+    #[test]
+    fn migrate_refuses_unique_clash_and_leaves_store_unchanged_redb() {
+        check_unique_clash_refused(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = slate_store::RedbStore::open(&dir.path().join("db.redb")).unwrap();
+            (store, dir)
+        });
     }
 
     /// A v1 store (written before array markers existed) gains its markers on

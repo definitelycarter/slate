@@ -8,7 +8,7 @@
 > one read-only transaction before it migrates any format, so a refused open
 > writes nothing (a store with an old index encoding and a too-new catalog is
 > not reindexed on its way to the refusal). The catalog carries a version
-> (`CATALOG_VERSION`, now 2 — v2 added vector-index config — store-level marker + a `#[serde(default)]`
+> (`CATALOG_VERSION`, now 3 — v2 added vector-index config, v3 the sparse flag on unique indexes — store-level marker + a `#[serde(default)]`
 > `CollectionMeta.version`); a too-new store on disk refuses cleanly with the
 > typed `EngineError::UnsupportedFormatVersion`, which at the `Database` API
 > surfaces as the matching `DbError::UnsupportedFormatVersion { format, found,

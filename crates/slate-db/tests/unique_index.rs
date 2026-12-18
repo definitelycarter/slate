@@ -3,12 +3,30 @@
 //! `sparse` index skips a document missing the field (every field, for a
 //! compound index) but not an explicit `null` — MongoDB's rules. Each pair runs
 //! through every write path: insert, update, replace, upsert and the backfill of
-//! a new index over existing documents.
+//! a new index over existing documents, on the memory store; insert, update and
+//! backfill also run on redb.
 
 use bson::{Bson, Document, doc};
 use slate_db::v2::IndexOptions;
 use slate_db::{Database, DatabaseBuilder, DatabaseTransaction, DbError};
-use slate_store::MemoryStore;
+use slate_store::{MemoryStore, RedbStore, Store};
+use tempfile::TempDir;
+
+/// A fresh store, plus the directory that must outlive it (if any).
+type MakeStore<S> = fn() -> (S, Option<TempDir>);
+
+fn memory() -> (MemoryStore, Option<TempDir>) {
+    (MemoryStore::new(), None)
+}
+
+fn redb() -> (RedbStore, Option<TempDir>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RedbStore::open(&dir.path().join("db.redb")).unwrap();
+    (store, Some(dir))
+}
+
+/// A write that must turn document 2 into the case's `b`.
+type Write<S> = dyn Fn(&Case, &Database<S>, &DatabaseTransaction<'_, S>) -> Result<(), DbError>;
 
 /// One pair of documents and whether a unique index on `fields` (sparse or
 /// not) must reject the second.
@@ -169,21 +187,26 @@ impl Case {
     }
 
     /// A fresh database with collection `t`, optionally with the index.
-    fn db(&self, indexed: bool) -> Database<MemoryStore> {
-        let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    fn db<S: Store + Send + Sync + 'static>(
+        &self,
+        make: MakeStore<S>,
+        indexed: bool,
+    ) -> (Database<S>, Option<TempDir>) {
+        let (store, dir) = make();
+        let db = DatabaseBuilder::new().open(store).unwrap();
         let txn = db.begin(false).unwrap();
         db.collections().create("t").execute(&txn).unwrap();
         if indexed {
             self.create_index(&db, &txn).unwrap();
         }
         txn.commit().unwrap();
-        db
+        (db, dir)
     }
 
-    fn create_index(
+    fn create_index<S: Store>(
         &self,
-        db: &Database<MemoryStore>,
-        txn: &DatabaseTransaction<'_, MemoryStore>,
+        db: &Database<S>,
+        txn: &DatabaseTransaction<'_, S>,
     ) -> Result<(), DbError> {
         db.collection("t")
             .indexes()
@@ -205,21 +228,19 @@ impl Case {
 
     /// Store `a` as document 1, then run `write` (which must make document 2
     /// equal to `b`) and check the outcome.
-    fn check(
+    fn check<S: Store + Send + Sync + 'static>(
         &self,
+        make: MakeStore<S>,
         path: &str,
-        write: impl FnOnce(
-            &Database<MemoryStore>,
-            &DatabaseTransaction<'_, MemoryStore>,
-        ) -> Result<(), DbError>,
+        write: &Write<S>,
     ) {
-        let db = self.db(true);
+        let (db, _dir) = self.db(make, true);
         let txn = db.begin(false).unwrap();
         db.collection("t")
             .insert_one(Self::with_id(1, &self.a))
             .execute(&txn)
             .unwrap();
-        let result = write(&db, &txn);
+        let result = write(self, &db, &txn);
         self.assert_outcome(path, result);
     }
 
@@ -258,75 +279,80 @@ impl Case {
     }
 }
 
-#[test]
-fn insert() {
+fn insert_b<S: Store>(
+    case: &Case,
+    db: &Database<S>,
+    txn: &DatabaseTransaction<'_, S>,
+) -> Result<(), DbError> {
+    db.collection("t")
+        .insert_one(Case::with_id(2, &case.b))
+        .execute(txn)
+        .map(|_| ())
+}
+
+fn update_to_b<S: Store>(
+    case: &Case,
+    db: &Database<S>,
+    txn: &DatabaseTransaction<'_, S>,
+) -> Result<(), DbError> {
+    db.collection("t")
+        .insert_one(Case::placeholder())
+        .execute(txn)?;
+    db.collection("t")
+        .find(doc! { "_id": 2 })
+        .update(case.update_to_b())
+        .execute(txn)
+        .map(|_| ())
+}
+
+fn replace_with_b<S: Store>(
+    case: &Case,
+    db: &Database<S>,
+    txn: &DatabaseTransaction<'_, S>,
+) -> Result<(), DbError> {
+    db.collection("t")
+        .insert_one(Case::placeholder())
+        .execute(txn)?;
+    db.collection("t")
+        .find(doc! { "_id": 2 })
+        .replace(case.b.clone())
+        .execute(txn)
+        .map(|_| ())
+}
+
+fn upsert_b<S: Store>(
+    case: &Case,
+    db: &Database<S>,
+    txn: &DatabaseTransaction<'_, S>,
+) -> Result<(), DbError> {
+    db.collection("t")
+        .upsert_many(vec![Case::with_id(2, &case.b)])
+        .execute(txn)
+        .map(|_| ())
+}
+
+fn upsert_over_placeholder<S: Store>(
+    case: &Case,
+    db: &Database<S>,
+    txn: &DatabaseTransaction<'_, S>,
+) -> Result<(), DbError> {
+    db.collection("t")
+        .insert_one(Case::placeholder())
+        .execute(txn)?;
+    upsert_b(case, db, txn)
+}
+
+/// Run `write` over every case on `make`'s store.
+fn check_all<S: Store + Send + Sync + 'static>(make: MakeStore<S>, path: &str, write: &Write<S>) {
     for case in cases() {
-        case.check("insert", |db, txn| {
-            db.collection("t")
-                .insert_one(Case::with_id(2, &case.b))
-                .execute(txn)
-                .map(|_| ())
-        });
+        case.check(make, path, write);
     }
 }
 
-#[test]
-fn update() {
+/// Create the index over both documents already stored.
+fn check_backfill<S: Store + Send + Sync + 'static>(make: MakeStore<S>) {
     for case in cases() {
-        case.check("update", |db, txn| {
-            db.collection("t")
-                .insert_one(Case::placeholder())
-                .execute(txn)?;
-            db.collection("t")
-                .find(doc! { "_id": 2 })
-                .update(case.update_to_b())
-                .execute(txn)
-                .map(|_| ())
-        });
-    }
-}
-
-#[test]
-fn replace() {
-    for case in cases() {
-        case.check("replace", |db, txn| {
-            db.collection("t")
-                .insert_one(Case::placeholder())
-                .execute(txn)?;
-            db.collection("t")
-                .find(doc! { "_id": 2 })
-                .replace(case.b.clone())
-                .execute(txn)
-                .map(|_| ())
-        });
-    }
-}
-
-#[test]
-fn upsert() {
-    for case in cases() {
-        case.check("upsert (insert)", |db, txn| {
-            db.collection("t")
-                .upsert_many(vec![Case::with_id(2, &case.b)])
-                .execute(txn)
-                .map(|_| ())
-        });
-        case.check("upsert (replace)", |db, txn| {
-            db.collection("t")
-                .insert_one(Case::placeholder())
-                .execute(txn)?;
-            db.collection("t")
-                .upsert_many(vec![Case::with_id(2, &case.b)])
-                .execute(txn)
-                .map(|_| ())
-        });
-    }
-}
-
-#[test]
-fn backfill() {
-    for case in cases() {
-        let db = case.db(false);
+        let (db, _dir) = case.db(make, false);
         let txn = db.begin(false).unwrap();
         db.collection("t")
             .insert_many(vec![Case::with_id(1, &case.a), Case::with_id(2, &case.b)])
@@ -335,6 +361,47 @@ fn backfill() {
         let result = case.create_index(&db, &txn);
         case.assert_outcome("backfill", result);
     }
+}
+
+#[test]
+fn insert_memory() {
+    check_all(memory, "insert", &insert_b);
+}
+
+#[test]
+fn insert_redb() {
+    check_all(redb, "insert", &insert_b);
+}
+
+#[test]
+fn update_memory() {
+    check_all(memory, "update", &update_to_b);
+}
+
+#[test]
+fn update_redb() {
+    check_all(redb, "update", &update_to_b);
+}
+
+#[test]
+fn replace_memory() {
+    check_all(memory, "replace", &replace_with_b);
+}
+
+#[test]
+fn upsert_memory() {
+    check_all(memory, "upsert (insert)", &upsert_b);
+    check_all(memory, "upsert (replace)", &upsert_over_placeholder);
+}
+
+#[test]
+fn backfill_memory() {
+    check_backfill(memory);
+}
+
+#[test]
+fn backfill_redb() {
+    check_backfill(redb);
 }
 
 /// Freeing a slot works for the null slot too: once the document missing the

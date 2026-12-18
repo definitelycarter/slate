@@ -408,17 +408,10 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             .scan_prefix(&cf_handle, &record_prefix)?
             .collect::<Result<_, _>>()?;
 
-        let indexes = vec![identity.clone()];
-        let unique_paths = if options.unique {
-            vec![identity.clone()]
-        } else {
-            Vec::new()
-        };
-        let sparse_paths = if options.sparse {
-            vec![identity.clone()]
-        } else {
-            Vec::new()
-        };
+        // The one new index, borrowed as the path lists the encoders take.
+        let indexes = std::slice::from_ref(&identity);
+        let unique_paths: &[String] = if options.unique { indexes } else { &[] };
+        let sparse_paths: &[String] = if options.sparse { indexes } else { &[] };
         // Tracks unique slots claimed during backfill (u_key → owning entry
         // value). A fresh index has no pre-existing `u` keys, so this in-memory
         // map is authoritative for collision detection.
@@ -434,7 +427,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
 
             // Regular `i` entries, written for every indexed path (compound
             // identities produce one combined entry; see `from_document`).
-            let entries = IndexRecord::from_document(collection, &indexes, doc, &doc_id, ttl)?;
+            let entries = IndexRecord::from_document(collection, indexes, doc, &doc_id, ttl)?;
             if !entries.is_empty() {
                 let refs: Vec<(&[u8], &[u8])> = entries
                     .iter()
@@ -445,7 +438,7 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
 
             // Array markers for a document whose value at a single-field path
             // is an array (which the scalar index above holds no entry for).
-            for marker in array_markers_from_document(collection, &indexes, doc, &doc_id)? {
+            for marker in array_markers_from_document(collection, indexes, doc, &doc_id)? {
                 self.txn.put(&cf_handle, &marker, &[])?;
             }
 
@@ -454,8 +447,8 @@ impl<'a, S: Store + 'a> Catalog for KvTransaction<'a, S> {
             if options.unique {
                 for (u_key, u_val) in unique_entries_from_document(
                     collection,
-                    &unique_paths,
-                    &sparse_paths,
+                    unique_paths,
+                    sparse_paths,
                     doc,
                     &doc_id,
                 )? {

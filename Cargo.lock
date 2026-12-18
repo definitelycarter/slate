@@ -1409,6 +1409,7 @@ dependencies = [
  "serde",
  "slate-rawbson",
  "slate-store",
+ "tempfile",
 ]
 
 [[package]]

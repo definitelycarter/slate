@@ -307,7 +307,7 @@ A dump is a directory:
 
 ```
 dump/
-  manifest.bson   ← versioned collection definitions (format v3)
+  manifest.bson   ← versioned collection definitions (format v4)
   0001.bson       ← one streamed document file per collection (concatenated raw BSON),
   0002.bson         named by the manifest in manifest order
 ```
@@ -341,7 +341,7 @@ backends (e.g. redb → RocksDB), which physical backup cannot do.
 
 Each collection definition (`CollectionDef`) records every secondary index as an
 `IndexDef` (its component fields in key order, so compound indexes are explicit,
-plus `unique`), every vector index as its full `VectorIndexSpec` (path, dims,
+plus `unique` and `sparse`), every vector index as its full `VectorIndexSpec` (path, dims,
 metric, element width), and the validator / trigger / UDF bindings as
 `BindingDef { name, func }` pairs. Native code is never dumped: the importing
 process registers the same functions, and a binding whose target is missing is
