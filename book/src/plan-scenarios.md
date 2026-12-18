@@ -8,7 +8,7 @@ The following scenarios show how the planner chooses a scan source (sargability 
 indexed_fields: ["user_id", "status"]
 ```
 
-> **Reading these trees.** Each query is written as SQL (the same trees serve a Mongo `find` — both surfaces lower to one planner). Every plan is wrapped in a top-level `Project(c)` (the identity projection) over a single inline-bound alias; both are omitted below to focus on source selection. `KeyLookup` fetches documents for an ID stream produced by an index source. The planner uses **every** applicable index — multiple indexed equalities intersect via `IndexIntersect` rather than picking one (an `AND` that also has a range, prefix, compound or `OR` part uses `IndexMerge(And)`) — and a sargable equality that fully covers its index is *consumed* (no residual recheck).
+> **Reading these trees.** Each query is written as SQL (the same trees serve a Mongo `find` — both surfaces lower to one planner). Every plan has a `Project` near the root (the identity `Project(c)` for `SELECT *` / `find`, under any `Limit`) over a single inline-bound alias; both are omitted below to focus on source selection. `KeyLookup` fetches documents for an ID stream produced by an index source. The planner uses **every** applicable index — multiple indexed equalities intersect via `IndexIntersect` rather than picking one (an `AND` that also has a range, prefix, compound or `OR` part uses `IndexMerge(And)`) — and a sargable equality that fully covers its index is *consumed* (no residual recheck).
 
 ---
 

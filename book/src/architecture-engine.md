@@ -68,9 +68,9 @@ Two opt-in instruments sit beside the planner/executor; both are zero-cost on th
 
 ### Mutations (`slate-eval`, `slate-rawbson`)
 
-`UPDATE` assignments are applied by `slate_eval::apply_assignments`: a raw byte-edit fast path splices each evaluated value into the document in place for the simple shapes (single-segment scalar writes, `$push`/`$pop` on the field's own array), falling back to a deserialize-mutate-reserialize rebuild for dotted paths, whole document/array values, and `$lpush`. Upsert *merges* — overlaying an update document's fields onto an existing one — use `slate_rawbson::raw_merge`, which overwrites in place when a value keeps its BSON type and width and splices otherwise. Both paths return "unchanged" so the write node can drop an untouched row. An update operator that meets a stored value of the wrong type (e.g. `$inc` on a string) fails the whole document with `DbError::TypeMismatch`: none of its changes are written, so a document is updated all or nothing.
+`UPDATE` assignments are applied by `slate_eval::apply_assignments`: a raw byte-edit fast path splices each evaluated value into the document in place for the simple shapes (single-segment scalar writes, `$push`/`$pop` on the field's own array), falling back to a deserialize-mutate-reserialize rebuild for dotted paths, whole document/array values, and `$lpush`. Upsert *merges* — overlaying an update document's fields onto an existing one — use `slate_rawbson::raw_merge`, which overwrites in place when a value keeps its BSON type and width and splices otherwise. Both paths return "unchanged" so the write node can drop an untouched row: `.iter`/`.iter_raw` on an update yield only documents actually written, but `.execute`'s `WriteResult.affected` still counts every matched document, unchanged ones included. An update operator that meets a stored value of the wrong type (e.g. `$inc` on a string) fails the whole document with `DbError::TypeMismatch`: none of its changes are written, so a document is updated all or nothing.
 
-## Tier 2.5: Native Hooks (`slate-udf`, `slate-validator`, `slate-trigger`)
+## Native Hooks (`slate-udf`, `slate-validator`, `slate-trigger`)
 
 ### Overview
 
@@ -96,12 +96,12 @@ Resolution links the two — a binding's target name is looked up in the bag onc
 At the database layer (`slate-db`), hooks are managed by a `HookRegistry` backed by `ArcSwap<HookSnapshot>`:
 
 - **`HookSnapshot`** — a frozen per-collection map, built by scanning the catalog: `(name, native_function)` bindings for triggers and validators (the code lives in the respective bag, not here), plus UDF bindings. All three are native — the snapshot holds name mappings, never code.
-- **`HookRegistry`** — wraps `ArcSwap` for lock-free snapshot reads. Transactions capture a snapshot at `begin()` time and see a consistent view regardless of concurrent hook modifications.
-- **Invalidation** — when a transaction that modified hooks (register/drop) commits, a fresh snapshot is loaded and swapped in. Subsequent transactions see the updated hooks.
+- **`HookRegistry`** — wraps `ArcSwap` for lock-free snapshot reads. Transactions capture a snapshot of the bindings at `begin()` time and see a consistent view regardless of concurrent binding changes.
+- **Invalidation** — when a transaction that changed bindings (`create`/`remove`) commits, a fresh snapshot is loaded and swapped in. Subsequent transactions see the updated bindings.
 
-This gives snapshot isolation for hook resolution — a long-running read transaction won't see hooks that were registered after it began.
+This gives snapshot isolation for **bindings** only — a long-running transaction never sees a binding created or removed after it began. The bags are not snapshotted: each transaction reads the live bags, so `register`/`unregister` take effect at once, even for transactions already open (re-registering a validator's function changes what an open transaction's next write runs).
 
-## Tier 2.5: Engine Layer (`slate-engine`)
+## Tier 1.5: Engine Layer (`slate-engine`)
 
 ### Overview
 
@@ -154,8 +154,9 @@ TTL filtering is handled inside the engine. The transaction captures `now_millis
 creation time. `get()`, `scan()`, and `scan_index()` skip expired records
 transparently — callers never see expired data. `EngineTransaction::purge` deletes a
 collection's expired records and their index entries; `slate-db` calls it from
-`Database::purge_expired` and from a periodic background sweep thread (behind its
-default `runtime` feature, so not in the wasm build).
+`Database::purge_expired` and from an optional periodic sweep thread (opt-in via
+`DatabaseBuilder::with_sweep(interval)`, behind its default `runtime` feature, so
+not in the wasm build).
 
 ### Index Maintenance
 
@@ -179,6 +180,7 @@ path (non-covered queries), only `doc_id()` is called, avoiding unnecessary work
 The `Catalog` trait provides collection and index lifecycle: `create_collection`,
 `drop_collection`, `create_index` (with backfill), `drop_index`, `collection`
 handle resolution, and function management (`create_function`, `drop_function`,
-`load_functions`). All methods take a `cf` parameter — collections are scoped per
+`load_functions`). The methods take a `cf` parameter (`list_collections` takes an
+`Option`, `None` listing every column family) — collections are scoped per
 column family, so the pair `(cf, name)` is the unique identity.
 

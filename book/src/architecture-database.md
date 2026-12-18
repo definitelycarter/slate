@@ -32,9 +32,12 @@ transaction you pass to its terminal. Operations are **lazy builders** — nothi
 runs until a terminal (`.execute(&txn)`, `.iter::<T>(&txn)`, `.iter_raw(&txn)`).
 
 ```rust
-use slate_db::{DatabaseBuilder, SortDirection};
-use slate_db::v2::IndexOptions;
+use slate_db::DatabaseBuilder;
+use slate_db::v2::{IndexOptions, TriggerFunction, ValidatorFunction};
 use bson::doc;
+
+#[derive(serde::Deserialize)]
+struct User { name: String }
 
 let db = DatabaseBuilder::new().open(store)?;
 
@@ -46,6 +49,7 @@ db.collections().create("users").execute(&txn)?;
 let users = db.collection("users");
 
 // Insert — builders finished with .execute(&txn) → WriteResult { affected }
+// (for an update, `affected` also counts matched documents it left unchanged)
 users.insert_one(doc! { "name": "Alice", "status": "active" }).execute(&txn)?;
 users.insert_many(vec![
     doc! { "_id": "bob",   "name": "Bob" },
@@ -67,30 +71,29 @@ let one = users.find(doc! { "_id": "bob" }).iter::<User>(&txn)?.next().transpose
 // Count — the std Iterator's own count (usize)
 let n = users.find(doc! {}).iter_raw(&txn)?.count();
 
-let filter = doc! { "status": "active" };
-
 // Update (merge — preserves unspecified fields). Defaults to ALL matches;
 // .one() restricts to the first.
-users.find(filter.clone())
+users.find(doc! { "status": "active" })
     .update(doc! { "$set": { "status": "archived" } }).execute(&txn)?;
-users.find(filter.clone())
+users.find(doc! { "_id": "bob" })
     .update(doc! { "$set": { "status": "archived" } }).one().execute(&txn)?;
 
 // Replace (full document swap, single row, pk preserved)
-users.find(filter.clone())
-    .replace(doc! { "name": "Alice", "status": "inactive" }).execute(&txn)?;
+users.find(doc! { "_id": "carol" })
+    .replace(doc! { "name": "Carol", "status": "inactive" }).execute(&txn)?;
 
 // Delete — ALL matches, or .one() for the first
-users.find(filter.clone()).delete().execute(&txn)?;
-users.find(filter).delete().one().execute(&txn)?;
+users.find(doc! { "status": "inactive" }).delete().execute(&txn)?;
+users.find(doc! { "status": "archived" }).delete().one().execute(&txn)?;
 
 // Index management
 users.indexes().create("email", IndexOptions::default()).execute(&txn)?; // backfills
 users.indexes().remove("email").execute(&txn)?;
-users.indexes().list(&txn)?;                       // -> Vec<String>
+users.indexes().list(&txn)?;                       // -> Vec<String> (includes the automatic "ttl" index)
 
 // Triggers — native: register a Rust fn in the bag (with_trigger /
-// triggers().register), then bind it to the collection here.
+// triggers().register), then bind it to the collection here. `audit` and
+// `require_name` must be registered, or later writes to `users` are refused.
 users.triggers()
     .create("audit_trigger", TriggerFunction::from_name("audit"))
     .execute(&txn)?;
@@ -174,7 +177,7 @@ attempts out injects a sleep/backoff via `RetryPolicy::with_backoff` and
 budget is exhausted.
 
 **`delete_range` is the one non-transactional operation.** `Store::delete_range`
-prunes a key range *outside* any transaction: in-flight read transactions
+(store tier only; `Database` does not expose it) prunes a key range *outside* any transaction: in-flight read transactions
 (holding a snapshot) won't see the deletes. On memory and redb it takes its turn
 as a writer, so it waits for an open write transaction to finish; calling it on
 the thread that holds one deadlocks. On RocksDB it doesn't wait and takes no part
@@ -250,7 +253,7 @@ an index) so it streams instead of materializing.
 **Scope.** A per-query override (`.deadline(..)` / `.materialization_cap(..)`) exists
 only on the read builders. Writes have no override but inherit the database-wide
 limits, so a default deadline still bounds an update or delete over a full scan. The
-out-of-band `delete_range` is not deadline-checked. Input-size limits (max document / key /
+store-level `delete_range` is not deadline-checked. Input-size limits (max document / key /
 value size → `DbError::TooLarge`, [#36](https://github.com/definitelycarter/slate/issues/36))
 and a rows-*examined* cap ([#37](https://github.com/definitelycarter/slate/issues/37))
 are designed in the [Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md)
@@ -276,7 +279,7 @@ For a join-free query the planner binds the whole row to a single alias (`RowBin
 **Key properties:**
 
 - **No deserialization** — the entire pipeline stays in raw bytes. Rows that fail a filter are never cloned or materialized.
-- **Compiled expressions** — `Filter`/`Project` compile their expression once per query (`raweval::compile`) and evaluate the resolved form per row, rather than re-walking the AST.
+- **Compiled expressions** — `Filter`/`Project` compile their expression once per node execution (`raweval::compile`; once per outer row inside a correlated subquery) and evaluate the resolved form per row, rather than re-walking the AST.
 - **Sargability** — equality/range conjuncts on indexed fields push into an `IndexScan`; primary-key equality becomes a direct `KeyLookup`; the rest stays a residual `Filter`.
 - **Index union for OR** — OR queries with indexed branches use `IndexMerge(Or)` to combine ID sets, avoiding full scans.
 - **Dot-notation field access** — filters, sorts, and projections support nested paths like `"address.city"`.
@@ -299,6 +302,12 @@ dump/
   manifest.bson            ← versioned collection definitions (format v2)
   <cf>.<collection>.bson   ← one streamed document file per collection (concatenated raw BSON)
 ```
+
+File names are not escaped, so a `.` in a column-family or collection name can
+make two collections share a file: cf `a.b` + collection `c` and cf `a` +
+collection `b.c` both write `a.b.c.bson`. The export still succeeds, but the
+second file overwrites the first, and import then loads the surviving
+collection's documents into both. Avoid such names when exporting.
 
 `export` walks each collection through a read-only snapshot and streams native raw
 BSON. `import` recreates collections from the manifest, reloads documents, and
@@ -353,7 +362,7 @@ const docs = db.find("users", { name: "Alice" });
 
 - **Auto-commit** — each method creates a transaction, executes, and commits/rolls back. Same pattern as `slate-uniffi`.
 - **JS-native interface** — `JsValue` in/out via `serde-wasm-bindgen`. No `Uint8Array` encoding required.
-- **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count.
+- **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count (an update omits documents it left unchanged, which a Rust `WriteResult.affected` would count).
 - **MemoryStore only** — no filesystem access on wasm32. Persistent storage (OPFS, IndexedDB) is future work: see the [MemoryStore Persistence RFC](./rfcs/memorystore-persistence.md) ([#50](https://github.com/definitelycarter/slate/issues/50)).
 - **Clock injection** — uses `Date.now()` via `js_sys` since `SystemTime::now()` panics on wasm32. Injected through `DatabaseBuilder::with_clock()`; `RAND()` likewise gets `Math.random` through `with_rand()`.
 - **No native runtime deps** — `slate-db` is pulled with `default-features = false`, excluding the native PRNG/TTL pieces (`rand`/`getrandom`, which don't target wasm32). Triggers, validators, and UDFs are native Rust functions with no embedded VM, so `slate-db` compiles to wasm32 with them intact — a Rust crate built for wasm registers them via `with_trigger` / `with_validator` / `with_udf` like any other build. The `SlateDb` JS binding doesn't expose hook registration yet. The `wasm32-unknown-unknown` build of this crate is guarded in CI.

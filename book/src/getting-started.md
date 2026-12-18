@@ -17,6 +17,7 @@ Slate is a Rust workspace; add the database crate plus a storage backend:
 slate-db = { path = "…/crates/slate-db" }
 slate-store = { path = "…/crates/slate-store" }   # backends
 bson = "3"
+serde_json = "1"                                   # used by the examples below
 ```
 
 Pick a backend via `slate-store`'s features:
@@ -76,7 +77,10 @@ concurrently depends on the [store](#choosing-a-store).
 ## Collections and the primary key
 
 Documents live in **collections**. A collection has a **primary key path**
-(default `_id`) and an optional TTL path. Create one through the `collections()`
+(default `_id`) and a TTL path (default `ttl`, always indexed). A document whose
+TTL field holds a BSON DateTime in the past is treated as expired and hidden;
+choose another path with `.ttl_path(..)` if your documents use a field named
+`ttl` for something else. Create a collection through the `collections()`
 namespace:
 
 ```rust

@@ -22,7 +22,8 @@ the collection from the first name in `FROM`. So:
 
 ```text
 SELECT c.name FROM products c WHERE c.price > 100
-            row alias ─┘  └─ collection the playground runs against
+                   └──┬───┘ └─ row alias
+                      └─ collection the playground runs against
 ```
 
 means "run against the `products` collection, binding each document to `c`".
@@ -159,8 +160,9 @@ Two SQL functions can't be answered from the data alone: `GETCURRENTTIMESTAMP()`
 needs a clock, and `RAND()` needs a random source. The native build supplies
 both: the clock from the system time, and `RAND()` from a seeded PRNG behind
 slate-db's `runtime` feature. That feature is deliberately turned **off** in the
-wasm build so the `getrandom`/OS entropy machinery never reaches
+wasm build so slate-db's own PRNG (and its OS-entropy path) stays out of
 `wasm32-unknown-unknown`, and `SystemTime::now` isn't available there either.
+(bson still pulls in `getrandom`'s JavaScript backend to generate ObjectIds.)
 Instead the wasm host
 — exactly the one running this playground — injects both from JavaScript when it
 opens the database:
@@ -178,7 +180,8 @@ let db = DatabaseBuilder::new()
 ```
 
 The two differ in shape, and you can see it in a single query. The clock is the
-same for every row (it's threaded in once, as the `$now` parameter), while
+same for every row (it's read once when the transaction begins and shared by
+every row), while
 `RAND()` is drawn afresh per call:
 
 ```slate-sql

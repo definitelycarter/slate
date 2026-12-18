@@ -252,7 +252,7 @@ file is protected exactly as well as the platform's encryption protects it:
 
 Because protection lives **below** the key/value layer, it covers *everything* on
 disk uniformly — record values, the index keyspace, the `_id`s embedded in record
-keys, the WAL, and the redb backup file alike.
+keys, RocksDB's WAL, and the redb backup file alike.
 
 **Why below the keyspace, and why not value-only encryption.** Slate is an *indexed*
 store, and that rules out the obvious application-level approach. Index entries are

@@ -78,6 +78,8 @@ Each mutation type fires before/after trigger pairs:
 
 Upsert and merge fire the insert or update pair, depending on whether the document exists.
 
+An update or merge that leaves the document unchanged stores nothing: it fires the before-trigger (`updating`) but not the after-trigger (`updated`), so a trigger that expects pairs will see an unmatched `updating`.
+
 Before-triggers see the **source** document (old state for updates, new doc for inserts, including a generated `_id`). After-triggers see the **result** document (the doc as written to storage).
 
 ### Plan Trees

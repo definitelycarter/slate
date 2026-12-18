@@ -206,9 +206,12 @@ element to null, which Slate can't do yet ([#53](https://github.com/definitelyca
 { "$inc": { "views": 1, "score": -2 } }
 ```
 Type-preserving numeric increment — desugars to [`INC(c.field, delta)`](./functions.md#inccurrent-delta).
-Unlike SQL `+` (which widens to double), `$inc` keeps the field's integer type, and
+Unlike SQL `+` (which returns `Int64` for any two integers, so an `Int32` field
+would become `Int64`), `$inc` keeps integer results integral (an `Int32` stays
+`Int32` unless the amount is an `Int64` or the sum overflows; see
+[`INC`](./functions.md#inccurrent-delta)), and
 a missing field starts from zero. The amount must be an int, long or double (a
-Decimal128 amount is rejected), and the stored value must be a number: `$inc` on a string, bool, null or any other non-number is a type
+Decimal128 amount is rejected, [#79](https://github.com/definitelycarter/slate/issues/79)), and the stored value must be a number: `$inc` on a string, bool, null or any other non-number is a type
 mismatch. Overflowing an Int64 isn't handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
 
 ### `$push` / `$lpush`
@@ -278,13 +281,15 @@ own earlier documents is an open decision ([#54](https://github.com/definitelyca
 
 **Known difference:** `$inc` on a stored Decimal128 value is rejected as a type
 mismatch; MongoDB supports it (`1.5` → `2.5`). Slate's `INC` handles int, long
-and double only.
+and double only ([#79](https://github.com/definitelycarter/slate/issues/79)).
 
 **Known difference:** an update whose operators touch the same field, or a field and
-a path inside it, is not rejected as a conflict the way MongoDB rejects it. The
-operators are applied in order, so the result depends on that order, and a later
-operator can fail on the value an earlier one wrote:
-`{ "$set": { "d": 5 }, "$inc": { "d.e": 1 } }` is a type mismatch on `d`
+a path inside it, is not rejected as a conflict the way MongoDB rejects it. Each operator's value
+is computed from the stored document, and the results are written in order: for
+the same field the last operator wins (`{ "$set": { "v": 10 }, "$inc": { "v": 1 } }`
+on `v: 1` leaves `v: 2`), and a later operator whose path runs through an earlier
+write can fail on it: `{ "$set": { "d": 5 }, "$inc": { "d.e": 1 } }` is a type
+mismatch on `d`
 ([#64](https://github.com/definitelycarter/slate/issues/64)).
 
 The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still

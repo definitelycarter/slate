@@ -1,10 +1,10 @@
 # Benchmarks
 
-Snapshot from the criterion benchmark suite — run on Apple Silicon (M-series) in release mode. Each record has 9 fields (7 required, 2 nullable). The tables below come from an earlier suite (10k and 100k records); today's `cargo bench -p slate-db --features bench-internals` sweeps 1k and 10k.
+Snapshot from the criterion benchmark suite — run on Apple Silicon (M-series) in release mode. Each record has 9 fields (7 always present, 2 optional). The tables below come from an earlier suite (10k and 100k records); today's `cargo bench -p slate-db --features bench-internals` sweeps 1k and 10k.
 
-The read benchmarks use the **embedded MemoryStore** backend — no persistence layer, no TCP overhead. This isolates query engine performance from storage-specific noise (RocksDB compaction, block cache warmup, etc.), making benchmark-to-benchmark comparisons reliable. The `write` harness runs each operation on both MemoryStore and redb (ids `…/memory/<n>` and `…/redb/<n>`). For raw storage throughput across all three backends (MemoryStore, RocksDB, redb), see the `slate-store` benches (`cargo bench -p slate-store --bench memory`, or `--features redb --bench redb`).
+The read benchmarks use the **embedded MemoryStore** backend — no persistence layer, no TCP overhead. This isolates query engine performance from storage-specific noise (RocksDB compaction, block cache warmup, etc.), making benchmark-to-benchmark comparisons reliable. The `write` harness's write-path groups run each operation on both MemoryStore and redb (ids `…/memory/<n>` and `…/redb/<n>`); its bulk-insert and hook benches are MemoryStore-only. For raw storage throughput across all three backends (MemoryStore, RocksDB, redb), see the `slate-store` benches (`cargo bench -p slate-store --bench memory`, or `--features redb --bench redb`).
 
-> **These numbers predate the current engine.** The 10k and 100k tables below were captured on an earlier engine (its `ReadRecord` / `Projection` plan tree, index-ordered sorts and `d:{_id}` record keys are gone). They need a re-run before they describe today's code. For how queries are planned and executed now, see [Plan Scenarios](./plan-scenarios.md) and [Architecture](./architecture.md).
+> **These numbers predate the current engine.** The 10k, 100k, Scaling and Concurrency tables below were captured on an earlier engine (its `ReadRecord` / `Projection` plan tree, index-ordered sorts and `d:{_id}` record keys are gone). They need a re-run before they describe today's code (the concurrency harness no longer exists). For how queries are planned and executed now, see [Plan Scenarios](./plan-scenarios.md) and [Architecture](./architecture.md).
 
 ## Per-node isolation (`slate-executor`)
 
@@ -38,12 +38,12 @@ Node iterators are lazy, so every scenario constructs the iterator **and** fully
 | product_recommendation2 | String | No | Random: ProductX / ProductY / ProductZ |
 | product_recommendation3 | String | No | Random: Widget1 / Widget2 / Widget3 |
 | tags | Array(String) | No | 2-4 random tags from 5 values |
-| last_contacted_at | Date | No | ~30% null |
-| notes | String | No | ~50% null |
+| last_contacted_at | Date | No | ~30% absent |
+| notes | String | No | ~50% absent |
 
 ## 10k Records
 
-Results from a single collection (10,000 records). Times are consistent across all 3 users.
+Results from a single collection (10,000 records).
 
 ### Bulk Insert
 
@@ -105,7 +105,7 @@ Results from a single collection (10,000 records). Times are consistent across a
 
 ## 100k Records
 
-Results from a single collection (100,000 records). Times are consistent across all 3 users.
+Results from a single collection (100,000 records).
 
 ### Bulk Insert
 
@@ -190,7 +190,7 @@ Results from a single collection (100,000 records). Times are consistent across 
 | merge_many: 1k merge | 3.7ms | 3.8ms | 1.0x |
 | merge_many: 1k insert | 3.8ms | 4.3ms | 1.1x |
 
-Queries scale ~10x for 10x data — near-linear. Point lookups are nearly constant regardless of dataset size. Streaming `take(200)` without sort scales ~1.6x — nearly constant since only 200 records are fetched regardless of dataset size. Distinct now scales linearly across all cardinalities thanks to `HashSet<u64>` O(1) dedup (previously quadratic at high cardinality: ~95x for 10x data). Write operations (upsert/merge) scale ~1.0–1.2x — nearly constant since they operate on a fixed batch of 1,000 records regardless of dataset size. The slight increase at 100k reflects deeper tree traversal in the underlying OrdMap.
+On the earlier engine, queries scaled ~10x for 10x data — near-linear. Point lookups are nearly constant regardless of dataset size. Streaming `take(200)` without sort scales ~1.6x — nearly constant since only 200 records are fetched regardless of dataset size. Distinct now scales linearly across all cardinalities thanks to `HashSet<u64>` O(1) dedup (previously quadratic at high cardinality: ~95x for 10x data). Write operations (upsert/merge) scale ~1.0–1.2x — nearly constant since they operate on a fixed batch of 1,000 records regardless of dataset size. The slight increase at 100k reflects deeper tree traversal in the underlying OrdMap.
 
 ## Concurrency
 
@@ -212,8 +212,8 @@ Cortex-A76, `performance` governor); the *relative* shape is what matters.
 A `float32` index scans the exact vector and emits the top-k directly. A quantized
 index (`float16` / `int8`) stores a smaller **approximate** copy: the scan ranks by
 the approximate distance, then **rescores** an over-sampled shortlist
-(`max(4·k, 64)` candidates) against each document's exact `float32` — so the
-returned ranking is identical to a full scan over the shortlist. Quantization
+(`max(4·k, 64)` candidates) against each document's stored full-precision vector (scored in `f64`) — so
+the shortlist is ranked exactly. Quantization
 therefore costs only *recall* (did a true neighbour reach the shortlist), measured
 ≈ 1.0 for both widths (see the [quantization spike](./rfcs/vector-index.md)).
 

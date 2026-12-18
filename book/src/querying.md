@@ -58,7 +58,7 @@ SELECT [DISTINCT] [TOP <n>]
   VALUE <expr>                              -- one value per row
   | *                                       -- the whole document
   | <expr> [AS <key>], ...                  -- a document of projected fields
-FROM <alias>
+FROM [<name>] <alias>
 [JOIN <alias> IN <array-expr>]*
 [WHERE <expr>]
 [GROUP BY <expr>, ...]
@@ -67,7 +67,7 @@ FROM <alias>
 [OFFSET <n>] [LIMIT <n>]
 ```
 
-The `FROM` clause names only the row alias; the container is the collection the handle names (matching Cosmos, where the container is external to the query text). SQL is read-only. See [SQL Support](./sql-support.md) for the full grammar.
+The `FROM` clause binds the row alias; the container is the collection the handle names (matching Cosmos, where the container is external to the query text). A name before the alias (`FROM products c`) is accepted for Cosmos compatibility and ignored. SQL is read-only. See [SQL Support](./sql-support.md) for the full grammar.
 
 These run live against the playground's `products` and `families` collections —
 edit and run them (see the [Playground](./playground.md) for the data):
@@ -109,8 +109,8 @@ for doc in people.query("SELECT c.name, c.age FROM c").iter::<Document>(&txn)? {
 **Tabular projection keys** follow Cosmos: the last path segment of a member access (`c.address.city` → `"city"`), an explicit `AS <key>`, or a positional `$1`, `$2`, … for an unnamed computed column (`c.age + 1` → `"$1"`). Two columns that resolve to the **same key** are a parse error (use `AS` to disambiguate) — slate rejects the collision rather than silently dropping a value.
 
 Two deliberate differences from a Mongo `find` projection:
-- **No auto primary key.** `find(columns: [...])` prepends `_id`; SQL returns *exactly* the selected columns. Ask for the pk explicitly (`SELECT c._id, c.name`) or use `SELECT *`.
-- **Member values are not trimmed.** `SELECT c.address` yields `{ "address": <the whole sub-document> }`, whereas `find(columns: ["address.city"])` builds a trimmed, nested `{ address: { city } }`.
+- **No auto primary key.** `find(f).project([...])` prepends `_id`; SQL returns *exactly* the selected columns. Ask for the pk explicitly (`SELECT c._id, c.name`) or use `SELECT *`.
+- **Member values are not trimmed.** `SELECT c.address` yields `{ "address": <the whole sub-document> }`, whereas `find(f).project(["address.city"])` builds a trimmed, nested `{ address: { city } }`.
 
 **Aggregates and `GROUP BY`.** `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX` in a `SELECT` collapse the matching rows to one result row — `SELECT VALUE COUNT(1) FROM c` → `[3]`, `SELECT MAX(c.age) AS oldest FROM c` → `[{ "oldest": 44 }]`. `COUNT` over an empty set is `0`; `SUM`/`AVG`/`MIN`/`MAX` over no values are undefined. With `GROUP BY <expr>, …` the rows collapse to one per distinct group instead — `SELECT c.kind, COUNT(c.tags) AS n FROM c GROUP BY c.kind` yields a row per `kind`. `SELECT` and `ORDER BY` may reference only the group-key expressions or aggregates (`ORDER BY` sorts the resulting group rows); an ungrouped non-aggregate column is rejected, as in Cosmos.
 
@@ -139,7 +139,7 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 - **Store large IDs as strings** (snowflake IDs, 64-bit hashes, external keys). Strings compare exactly.
 - The stored integer is never rounded; only comparisons are. The one exception is a [covered scan](#covered-scans), which answers from the index and returns the rounded value.
 - **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v`), which looks up the stored key directly. Ranges, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
-- That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types.
+- That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types. SQL integer literals are `Int64`, so `WHERE c._id = 1` misses a document inserted with `doc! { "_id": 1 }` (an `Int32`, Rust's default); insert integer ids as `i64`, or store ids as strings.
 - A [unique index](#unique-indexes) currently accepts two such neighbours as different values, even though a filter can't tell them apart ([#20](https://github.com/definitelycarter/slate/issues/20)).
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable, so a `WHERE` over them matches nothing. One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
@@ -151,7 +151,7 @@ Sorting and filtering treat `NaN` differently, on purpose:
 - **Ordering follows MongoDB.** In `ORDER BY` / `.sort(...)`, `GROUP BY` and `MIN`/`MAX`, `NaN` equals `NaN` and sorts below every other number, `-Infinity` included (and above `null`). Ascending, `[5, NaN, 1, -Infinity, null]` sorts as `null, NaN, -Infinity, 1, 5`. All `NaN`s form one `GROUP BY` group; over numbers, `MIN` is `NaN` when one is present and `MAX` ignores `NaN` unless every value is `NaN`. `MIN`/`MAX` still rank other types by type, so `null` (which sorts below every number) wins `MIN`: `MIN` over `null`, `NaN` and `5` is `null`.
 - **`DISTINCT` compares exact stored values.** It dedups by type and bits rather than by the sort order's equality, so two `NaN`s with different bit patterns stay distinct, as do `1` and `1.0` — where `GROUP BY` merges each pair into one group.
 - **Comparisons in `WHERE` don't match `NaN`.** `NaN` is incomparable there, as in IEEE 754: `c.v = NaN`, `c.v < NaN` and even `c.v = c.v` are false for a `NaN` value, and `c.v != NaN` is true. The same goes for `find` (`{v: NaN}` and `{v: {$in: [NaN]}}` match nothing), which differs from MongoDB, where `{v: NaN}` matches `NaN`.
-- **A `NaN` bound on an indexed field is an error.** `NaN` is never an index key, so with an index on `v` the query fails with an error for `{v: {$lt: NaN}}` (any range operator) and SQL `c.v = NaN`, `c.v < NaN` or `c.v IN (NaN)` instead of returning no rows. `find`'s `{v: NaN}` and `{v: {$in: [NaN]}}` still return no rows.
+- **A `NaN` bound on an indexed field is an error.** `NaN` is never an index key, so with an index on `v` the query fails with an error for `{v: {$lt: NaN}}` (any range operator) and SQL `c.v = NaN`, `c.v < NaN` or `c.v IN (NaN)` instead of returning no rows. `find`'s `{v: NaN}` and `{v: {$in: [NaN]}}` still return no rows. ([#69](https://github.com/definitelycarter/slate/issues/69))
 
 ### Iterating results
 
@@ -295,7 +295,7 @@ index on (user.id, status):
     → Sort → CompoundIndexScan … covering                 -- sort key is a component, still covered
 ```
 
-The rule is **exact-path match**: a referenced path is served only if it string-equals an indexed component or the pk. Covering therefore fires for any combination of indexed columns and the pk — including a *subset* of a compound index's columns — and a dotted index (`meta.note`) reconstructs the nested shape (`{meta: {note}}`). It **bails to a normal fetch** the moment a query touches anything the entry can't reproduce — the whole row (`SELECT c`), an unindexed field, or a parent / sibling / extension of an indexed path (`c.meta`, `c.meta.tag`, `c.meta.note.x` against an index on `meta.note`). A reference *anywhere* the query reads — projection, residual `WHERE`, `ORDER BY`, — counts, so a sort or filter on a non-indexed field keeps the fetch.
+The rule is **exact-path match**: a referenced path is served only if it string-equals an indexed component or the pk. Covering therefore fires for any combination of indexed columns and the pk — including a *subset* of a compound index's columns — and a dotted index (`meta.note`) synthesizes the nested value the path reads, so `c.meta.note` resolves as it would against the fetched document. It **bails to a normal fetch** the moment a query touches anything the entry can't reproduce — the whole row (`SELECT c`), an unindexed field, or a parent / sibling / extension of an indexed path (`c.meta`, `c.meta.tag`, `c.meta.note.x` against an index on `meta.note`). A reference *anywhere* the query reads — projection, residual `WHERE`, `ORDER BY`, — counts, so a sort or filter on a non-indexed field keeps the fetch.
 
 `EXPLAIN` surfaces the decision: a covered scan prints `covering` and has no `KeyLookup` line. Covering is a physical-plan choice, invisible to results — a covered query returns exactly what the same query returns without the index. The one exception is an integer beyond 2^53, which a covered scan returns [rounded](#large-integers).
 
@@ -355,7 +355,7 @@ Project c.name rows=8 examined=8
 
 The gap between a node's `examined=` and `rows=` is exactly what it filtered out — so a `Filter` examining 120 to emit 8 (or an `IndexScan` that seeks instead of scanning) is visible at a glance, which is what makes this the instrument for debugging a slow query and for the bench loop's rows-scanned / index-hit-rate questions.
 
-The `.analyze(&txn)` terminal honors any bound `@parameters`, so a parameterized query can be analyzed (the plan shape never depends on a parameter's *value*, only its presence). The instrumentation is on *only* for this path: the normal `query`/`find` execution never builds the counting wrappers, so ordinary queries pay zero per-row cost. For programmatic access to the raw counters, `Executor::execute_analyze(plan)` returns `(Vec<RawBson>, Rc<PlanStats>)`.
+The `.analyze(&txn)` terminal honors any bound `@parameters`, so a parameterized query can be analyzed (the plan shape never depends on a parameter's *value*, only its presence). The instrumentation is on *only* for this path: the normal `query`/`find` execution never builds the counting wrappers, so ordinary queries pay zero per-row cost. For programmatic access to the raw counters, `Executor::execute_analyze(plan)` (which consumes the executor) returns `Result<(Vec<RawBson>, Rc<PlanStats>), ExecError>`.
 
 A separate, off-by-default `trace` cargo feature (on `slate-executor` and `slate-db`) emits `tracing` spans/events at the execution seams for a host that wires its own subscriber; with it off, `tracing` is not even a dependency. See [Architecture — Query Stack](architecture-engine.md) and the [Observability RFC](rfcs/observability-and-introspection.md).
 
@@ -453,6 +453,8 @@ It runs eagerly (a blocking node) so the result stream borrows only the transact
 
 ### Plan Trees
 
+These trees are schematic: `.explain` prints the source child before the subplan, without the `subplan:`/`source:` labels, and names the nodes as `Subquery $sub0 (scalar)` and `Aggregate group=[] aggregates=[COUNT(1) AS $agg0]`.
+
 **Scalar — `SELECT VALUE (SELECT VALUE COUNT(1) FROM t IN c.tags) FROM c`** (count each doc's tags):
 
 ```
@@ -534,12 +536,12 @@ Filters, sorts, and projections support nested field access via dot notation:
 ```
 filter: address.city = "Austin"
 sort: address.zip ASC
-columns: ["name", "address.city"]
+project: ["name", "address.city"]
 ```
 
 Path resolution scans raw BSON bytes directly (via the `slate-rawbson` field scanner) — it walks `address` then `city` without deserializing the document.
 
-A dotted projection column rebuilds the nested shape: `columns: ["address.city"]` projects `{ address: { city } }`, not a flat `"address.city"` key. Columns sharing a prefix merge under one sub-object (matching Mongo).
+A dotted projection column rebuilds the nested shape: `.project(["address.city"])` projects `{ address: { city } }`, not a flat `"address.city"` key. Columns sharing a prefix merge under one sub-object (matching Mongo). Unlike Mongo, a document with no `address` gets an empty sub-object (`{ address: {} }`) rather than no field.
 
 
 ## Performance Characteristics

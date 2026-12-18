@@ -63,7 +63,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **[On-Disk Format Versioning](./rfcs/on-disk-format-versioning.md)** — *v1 done.*
   The index-encoding version marker is generalised into a `_sys_` format registry
   (`index_encoding` + `catalog`); the catalog now carries a version with a
-  refuse-too-new gate and the typed `EngineError::UnsupportedFormatVersion` (which `Database` open currently surfaces as `DbError::InvalidQuery` with its message), so a newer
+  refuse-too-new gate and the typed `EngineError::UnsupportedFormatVersion` (which `Database` open currently surfaces as `DbError::InvalidQuery` with its message, [#77](https://github.com/definitelycarter/slate/issues/77)), so a newer
   binary migrates an older store forward or refuses cleanly — never silently
   mis-reads. The record-blob version is design-reserved (seam in place, the tag
   byte stays the backstop) until a second record format needs it.
@@ -249,9 +249,11 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   triggers done; `slate-vm` removed.* Native Rust hooks behind one model — a
   database-scoped code bag (`register` / `with_udf` / `with_validator` /
   `with_trigger`) plus per-collection durable bindings (`functions().create` /
-  `validators().create` / `triggers().create`), resolved once per query (UDFs when each
-  node compiles its expressions — per outer row inside a correlated subquery;
-  validators and triggers) and run under `catch_unwind`. The binding
+  `validators().create` / `triggers().create`). UDF bindings are checked at plan
+  build and the UDF code is looked up each time a node compiles its expressions
+  (once per query, or once per outer row inside a correlated subquery);
+  validators and triggers are resolved once per statement. All native code runs
+  under `catch_unwind`. The binding
   maps a name to a native function; the bag supplies the code.
   `dangling_bindings()` reports unresolved symbols (tagged `Udf` / `Validator` /
   `Trigger`). **Validators** are `dyn Validator` (`Pure`, a write-path gate
@@ -370,8 +372,9 @@ Targeted hardening tests, on the memory and redb stores:
 - **NaN ordering** — *covered* (`slate-db/tests/nan_ordering.rs`). `ORDER BY`,
   `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
   below every other number in any insertion order, both from a full scan and
-  through an index on the filter field (a compound `[g, v]` case is ignored
-  until the compound-index bug below is fixed); `WHERE` with a `NaN` operand
+  through an index on the filter field, including a compound `[g, v]` index
+  (that test still carries an `#[ignore]` from the compound-index bug
+  [#18](https://github.com/definitelycarter/slate/issues/18), which is fixed, and passes when run); `WHERE` with a `NaN` operand
   is pinned as unchanged.
 - **`ClientPool`** — dropped: slate has no connection pool to test.
 

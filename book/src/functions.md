@@ -18,7 +18,8 @@ SELECT VALUE UPPER("hello world")
 - **Case-insensitive.** `ABS(x)`, `abs(x)`, and `Abs(x)` are identical — names are
   upper-cased before dispatch.
 - **Two failure modes.** A call with the *wrong number of arguments* is a **query
-  error**. A call with the *wrong argument type* returns **`undefined`** — and an
+  error**, raised when a row reaches the call, so on an empty collection the query
+  succeeds with no rows (like an unknown function name, [#21](https://github.com/definitelycarter/slate/issues/21)). A call with the *wrong argument type* returns **`undefined`** — and an
   `undefined` value is omitted from its document (in a projection) or excludes the
   row (in a `WHERE`), matching CosmosDB. So `UPPER(123)` doesn't error; it simply
   yields nothing.
@@ -33,7 +34,11 @@ SELECT VALUE UPPER("hello world")
   A stored `Decimal128` counts as a number for comparison, arithmetic operators,
   `SUM`/`AVG`, and `IS_NUMBER`/`IS_INTEGER`/`IS_FINITE_NUMBER`, but the scalar math
   functions, `ABS`, and `TOSTRING` don't accept it yet (they return undefined), and
-  `IS_PRIMITIVE` returns `false` for it.
+  `IS_PRIMITIVE` returns `false` for it ([#80](https://github.com/definitelycarter/slate/issues/80)).
+- **Fractional counts and indexes are truncated.** `ARRAY_SLICE`, `CHOOSE`,
+  `SUBSTRING`, `LEFT`, `RIGHT`, `INDEX_OF` and `REPLICATE` currently truncate a
+  fractional number argument (`CHOOSE(1.9, "a", "b")` → `"a"`) rather than
+  returning undefined ([#82](https://github.com/definitelycarter/slate/issues/82)).
 
 **Categories:** [Math](#math) · [Integer & bitwise](#integer--bitwise) ·
 [Type checking](#type-checking) · [String](#string) · [Array](#array) ·
@@ -45,7 +50,7 @@ SELECT VALUE UPPER("hello world")
 
 ### `ABS(num)`
 Absolute value of a numeric expression.
-- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined.
+- **Returns:** `Int64` for integer input (`Int32` widens to `Int64`), `Double` for doubles — unlike the other math functions it does not widen to `Double`; non-numeric input yields undefined. `ABS` of the minimum `Int64` overflows ([#78](https://github.com/definitelycarter/slate/issues/78)).
 - **Example:** `ABS(-5)` → `5`
 
 ```slate-sql
@@ -189,7 +194,7 @@ SELECT VALUE RADIANS(180)
 
 ### `RAND()`
 A random number, drawn fresh on every call — so two `RAND()`s in one query need not agree. A deliberate non-Cosmos extension; see [Non-deterministic functions](./sql-support.md#non-deterministic-functions) for where the random source comes from.
-- **Returns:** `Double` in `[0, 1)`; undefined if the host injected no random source.
+- **Returns:** `Double` in `[0, 1)`; undefined only when no random source exists (native builds default to a seeded PRNG; wasm hosts inject one with `with_rand`).
 - **Example:** `RAND()` → `0.7275636800328681` (varies)
 
 ```slate-sql
@@ -261,8 +266,9 @@ SELECT VALUE TRUNC(2.37)
 
 ## Integer & bitwise
 
-These operate on integers and return `Int64`. A fractional or non-numeric argument
-yields `undefined`.
+The `INT*` functions operate on integers and return `Int64`; a fractional or
+non-numeric argument yields `undefined`. `NUMBERBIN` and `INC` are listed here too
+but follow their own rules below.
 
 ### `INTADD(num1, num2)`
 Integer sum of two integers (wrapping).
@@ -373,7 +379,7 @@ SELECT VALUE NUMBERBIN(37.752, 10)
 ```
 
 ### `INC(current, delta)`
-Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which widens to double per Cosmos's model).
+Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which returns `Int64` for any two integers, so an `Int32` would become `Int64`).
 - **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). Int64 overflow is not handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
 - **Example:** `INC(6, 1)` → `7`
 
@@ -701,7 +707,7 @@ SELECT VALUE SUBSTRING("AdventureWorks", 9, 5)
 ```
 
 ### `TOSTRING(value)`
-Returns a string representation of a scalar value (strings verbatim, numbers/booleans/null as JSON tokens, arrays/objects as compact JSON).
+Returns a string representation of a value (strings verbatim, numbers/booleans/null as JSON tokens, arrays/objects as compact JSON).
 - **Returns:** String; `undefined` stays `undefined`.
 - **Example:** `TOSTRING(125)` → `"125"`
 
@@ -781,7 +787,7 @@ SELECT VALUE ARRAY_LENGTH([1, "a"])
 
 ### `ARRAY_SLICE(arr, start[, length])`
 Returns a subset of an array starting at a zero-based index.
-- **Returns:** Array; a negative `start` counts from the end and the optional `length` caps the count; a non-integer `start`/`length` yields undefined.
+- **Returns:** Array; a negative `start` counts from the end and the optional `length` caps the count; a fractional `start`/`length` is currently truncated ([#82](https://github.com/definitelycarter/slate/issues/82)).
 - **Example:** `ARRAY_SLICE(["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf"], -2)` → `["Foxtrot", "Golf"]`
 
 ```slate-sql
@@ -810,7 +816,7 @@ SELECT VALUE SETUNION([1, 2, 3, 4], [3, 4, 5, 6])
 
 ### `CHOOSE(index, v1, v2, …)`
 Returns the value at the given one-based index in the value list.
-- **Returns:** the selected value; an out-of-range or non-integer index yields undefined (requires at least 2 args).
+- **Returns:** the selected value; an out-of-range index yields undefined, and a fractional one is currently truncated ([#82](https://github.com/definitelycarter/slate/issues/82)) (requires at least 2 args).
 - **Example:** `CHOOSE(1, "Vimero", "Hydration", "Pack")` → `"Vimero"`
 
 ```slate-sql
@@ -875,7 +881,9 @@ Cosmos models an instant three ways: a **DateTime** ISO 8601 string
 (`YYYY-MM-DDTHH:MM:SS.fffffffZ`, UTC, 7 fractional digits = 100ns precision), a
 **Timestamp** (Unix epoch milliseconds), and **Ticks** (100-nanosecond intervals
 since the Unix epoch). Part arguments use the abbreviations `yyyy`, `mm`, `dd`,
-`hh`, `mi`, `ss`, `ms`, `mcs`; `DATETIMEPART` also accepts `ns`.
+`hh`, `mi`, `ss`, `ms`, `mcs`; `DATETIMEPART` also accepts `ns`. Cosmos's long
+names and other abbreviations (`year`, `yy`, `nanosecond`, …) and `ns` in the other
+functions currently yield undefined ([#81](https://github.com/definitelycarter/slate/issues/81)).
 
 ### `DATETIMEADD(part, amount, dateTime)`
 Adds an integer `amount` of the given date part to a DateTime string.
@@ -969,7 +977,7 @@ SELECT VALUE { "dt": GETCURRENTDATETIME(), "ts": GETCURRENTTIMESTAMP(), "ticks":
 
 ## Spatial
 
-GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`. The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE`, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet ([#43](https://github.com/definitelycarter/slate/issues/43)) — these are scalar functions.
+GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`. The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE` between two points, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet ([#43](https://github.com/definitelycarter/slate/issues/43)) — these are scalar functions.
 
 ### `ST_ISVALID(geometry)`
 Whether a value is a valid GeoJSON geometry — coordinate ranges, ring closure, and minimum ring size.
@@ -1015,7 +1023,7 @@ SELECT VALUE ST_INTERSECTS(
 
 ### `ST_DISTANCE(geometry1, geometry2)`
 Distance in **meters** between two geometries, on the WGS84 ellipsoid (Vincenty geodesic).
-- **Returns:** Double (meters); cross-type or invalid input → undefined.
+- **Returns:** Double (meters); undefined if either argument is not a valid geometry. Only point-to-point is exact. For any other pair Slate currently returns the shortest distance between the two geometries' *vertices*, which is too large for a point inside a polygon or near an edge (a point inside a polygon gets a positive distance, where CosmosDB returns 0).
 - **Example:** two points 0.1° of latitude apart → `≈ 11118.35` (≈ 11.1 km)
 
 ```slate-sql
@@ -1027,7 +1035,7 @@ SELECT VALUE ST_DISTANCE(
 
 ### `ST_AREA(geometry)`
 Area in **square meters** of a polygonal geometry, on the WGS84 ellipsoid.
-- **Returns:** Double (m²); non-polygonal or invalid input → undefined.
+- **Returns:** Double (m²); a valid non-polygonal geometry (Point, LineString, …) gives `0`; invalid or non-geometry input → undefined.
 - **Example:** a ~0.1°×0.1° box near Seattle → `83530723.92923811` (m²)
 
 ```slate-sql

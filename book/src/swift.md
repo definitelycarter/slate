@@ -131,7 +131,7 @@ try db.dropCollection(collection: "users")
 
 try db.createIndex(collection: "users", field: "name")
 try db.dropIndex(collection: "users", field: "name")
-let indexes: [String] = try db.listIndexes(collection: "users")
+let indexes: [String] = try db.listIndexes(collection: "users") // includes the automatic "ttl" index
 ```
 
 ### Insert
