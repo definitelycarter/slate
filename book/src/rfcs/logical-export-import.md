@@ -154,7 +154,7 @@ records each collection's full definition:
 | Field | Contents |
 |---|---|
 | `cf`, `name`, `pk_path`, `ttl_path` | Collection identity and key paths. |
-| `file` | The collection's document-stream file in the dump directory (`0001.bson`, …). Import requires a plain file name, not the manifest, and unique within the manifest ignoring case. |
+| `file` | The collection's document-stream file in the dump directory (`0001.bson`, …). Import requires a plain file name and a regular file (never a link), and refuses two collections (or a collection and the manifest) whose files are one file on disk. |
 | `indexes` | `[{ fields: [..], unique }]` — every secondary index. `fields` lists the components in key order, so a compound index is explicit rather than a joined identity. Includes the TTL path's index, which import skips (the collection recreates it). |
 | `vector_indexes` | `[{ path, dims, metric, dtype }]` — every flat vector index with its full options (`Float32` / `Float16` / `Int8`). |
 | `validators`, `triggers`, `functions` | `[{ name, func }]` — bindings by name to a native function. |

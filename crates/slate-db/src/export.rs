@@ -23,7 +23,17 @@
 //! collide (cf `a.b` + collection `c` and cf `a` + collection `b.c`) or leave
 //! the dump directory (a collection named `/../x`). Import checks every stream
 //! name the manifest gives it before touching the database: each must be a
-//! plain file name inside the dump directory, and no two may be the same.
+//! plain file name inside the dump directory, and no two may name the same file
+//! (the same name, or two names the file system stores as one file).
+//!
+//! ## Links are never followed
+//!
+//! The manifest and every stream file must be regular files: import refuses a
+//! symbolic link (or any other special file) in their place, so a planted link
+//! cannot make it read from outside the dump directory. Export removes whatever
+//! entry already has a file's name and creates the file afresh, failing if
+//! something appears there in between, so it never writes through a link or into
+//! a file shared by a hard link.
 //!
 //! A document-stream file is the concatenation of each document's raw BSON bytes.
 //! BSON is self-framing — its first four little-endian bytes are the document's
@@ -327,7 +337,7 @@ impl Manifest {
     /// stream file it names is safe to open (see [`check_stream_files`]).
     fn read(dir: &Path) -> Result<Self, DbError> {
         let manifest = Self::decode(dir)?;
-        check_stream_files(&manifest.collections)?;
+        check_stream_files(dir, &manifest.collections)?;
         Ok(manifest)
     }
 
@@ -335,8 +345,8 @@ impl Manifest {
     fn decode(dir: &Path) -> Result<Self, DbError> {
         let path = dir.join(MANIFEST_FILE);
         let mut bytes = Vec::new();
-        File::open(&path)
-            .and_then(|mut f| f.read_to_end(&mut bytes))
+        open_regular_file(&path)?
+            .read_to_end(&mut bytes)
             .map_err(|e| {
                 DbError::InvalidDocument(format!("cannot read {}: {e}", path.display()))
             })?;
@@ -377,7 +387,7 @@ impl Manifest {
     fn write(&self, dir: &Path) -> Result<(), DbError> {
         let bytes = bson::serialize_to_vec(self)?;
         let path = dir.join(MANIFEST_FILE);
-        File::create(&path)
+        create_fresh_file(&path)
             .and_then(|mut f| f.write_all(&bytes))
             .map_err(|e| {
                 DbError::InvalidDocument(format!("cannot write {}: {e}", path.display()))
@@ -400,17 +410,46 @@ fn legacy_stream_file_name(cf: &str, collection: &str) -> String {
     format!("{cf}.{collection}.{STREAM_EXTENSION}")
 }
 
-/// Check every stream file a manifest names before import opens any of them.
+/// Check every stream file a manifest in `dir` names before import opens any of
+/// them.
 ///
 /// Each name must be a single plain path component — not empty, not `.` or
 /// `..`, and with no `/`, `\\` or NUL — so the file is inside the dump
-/// directory, and it must not be the manifest. No two collections may name the
-/// same file, compared without case because a case-insensitive file system
-/// (the macOS and Windows default) stores `A.bson` and `a.bson` as one file.
-/// Any of these means the dump cannot have stored each collection's documents
-/// separately, so import refuses it rather than load the wrong documents.
-fn check_stream_files(defs: &[CollectionDef]) -> Result<(), DbError> {
-    let mut seen: HashMap<String, &CollectionDef> = HashMap::with_capacity(defs.len());
+/// directory. A stream file that exists must be a regular file, not a symbolic
+/// link or other special file. No two collections may name the same file, and
+/// none may name the manifest: not the same name, and not two names the file
+/// system stores as one file (`A.bson` and `a.bson` on a case-insensitive file
+/// system, or two hard links). On unix that is decided by file identity
+/// (device and inode), so `A.bson` and `a.bson` that really are two files on a
+/// case-sensitive file system are fine; elsewhere names are compared without
+/// case. Any of these means the dump cannot have stored each collection's
+/// documents separately, or would read from outside it, so import refuses it
+/// rather than load the wrong documents.
+///
+/// A stream file that does not exist is left for the import to report when it
+/// opens it, so a dump missing a collection that is not imported still loads.
+fn check_stream_files(dir: &Path, defs: &[CollectionDef]) -> Result<(), DbError> {
+    let shared = |file: &str, first: &str, second: &CollectionDef| {
+        DbError::InvalidDocument(format!(
+            "dump stream file {file:?} for collection {:?} in column family {:?} is the \
+             same file as {first}; the dump cannot hold both",
+            second.name, second.cf
+        ))
+    };
+    let describe = |def: &CollectionDef| {
+        format!(
+            "the stream of collection {:?} in column family {:?}",
+            def.name, def.cf
+        )
+    };
+
+    // By exact name, then by what the file system stores.
+    let mut names: HashMap<&str, &CollectionDef> = HashMap::with_capacity(defs.len());
+    let mut files: HashMap<FileIdentity, Option<&CollectionDef>> =
+        HashMap::with_capacity(defs.len() + 1);
+    if let Some(meta) = regular_file_metadata(&dir.join(MANIFEST_FILE))? {
+        files.insert(file_identity(MANIFEST_FILE, &meta), None);
+    }
     for def in defs {
         if !is_plain_file_name(&def.file) {
             return Err(DbError::InvalidDocument(format!(
@@ -419,22 +458,109 @@ fn check_stream_files(defs: &[CollectionDef]) -> Result<(), DbError> {
                 def.file, def.name, def.cf
             )));
         }
-        if def.file.eq_ignore_ascii_case(MANIFEST_FILE) {
-            return Err(DbError::InvalidDocument(format!(
-                "dump stream file for collection {:?} in column family {:?} is the manifest",
-                def.name, def.cf
-            )));
+        if def.file == MANIFEST_FILE {
+            return Err(shared(&def.file, "the manifest", def));
         }
-        if let Some(other) = seen.insert(def.file.to_lowercase(), def) {
-            return Err(DbError::InvalidDocument(format!(
-                "dump stream file {:?} is shared by collection {:?} in column family {:?} \
-                 and collection {:?} in column family {:?}; the dump cannot hold both \
-                 collections' documents",
-                def.file, other.name, other.cf, def.name, def.cf
-            )));
+        if let Some(other) = names.insert(&def.file, def) {
+            return Err(shared(&def.file, &describe(other), def));
+        }
+        let Some(meta) = regular_file_metadata(&dir.join(&def.file))? else {
+            continue;
+        };
+        match files.insert(file_identity(&def.file, &meta), Some(def)) {
+            None => {}
+            Some(None) => return Err(shared(&def.file, "the manifest", def)),
+            Some(Some(other)) => return Err(shared(&def.file, &describe(other), def)),
         }
     }
     Ok(())
+}
+
+/// What makes two directory entries one file. On unix, the device and inode.
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+
+/// What makes two directory entries one file. Without inode numbers, the name
+/// compared without case, as the default Windows file system stores it.
+#[cfg(not(unix))]
+type FileIdentity = String;
+
+#[cfg(unix)]
+fn file_identity(_name: &str, meta: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_identity(name: &str, _meta: &std::fs::Metadata) -> FileIdentity {
+    name.to_lowercase()
+}
+
+/// The metadata of the regular file at `path`, read without following a link;
+/// `None` if nothing is there. A symbolic link or any other non-regular entry
+/// is an error, so a dump cannot point import at a file outside it.
+fn regular_file_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, DbError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(Some(meta)),
+        Ok(_) => Err(DbError::InvalidDocument(format!(
+            "{} is not a regular file; a dump file is never read through a link",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(DbError::InvalidDocument(format!(
+            "cannot read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Open the regular file at `path` for reading, never through a link: the
+/// entry must be a regular file ([`regular_file_metadata`]), and on unix the
+/// opened file must be that same file, so a link swapped in between the check
+/// and the open is refused too.
+fn open_regular_file(path: &Path) -> Result<File, DbError> {
+    let Some(expected) = regular_file_metadata(path)? else {
+        return Err(DbError::InvalidDocument(format!(
+            "cannot open {}: no such file",
+            path.display()
+        )));
+    };
+    let file = File::open(path)
+        .map_err(|e| DbError::InvalidDocument(format!("cannot open {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        let opened = file.metadata().map_err(|e| {
+            DbError::InvalidDocument(format!("cannot read {}: {e}", path.display()))
+        })?;
+        if file_identity("", &opened) != file_identity("", &expected) {
+            return Err(DbError::InvalidDocument(format!(
+                "{} changed while it was being opened",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected;
+    Ok(file)
+}
+
+/// Create `path` as a new, empty regular file for export, never writing
+/// through what was there. Any existing entry with that name is removed first
+/// (a link is removed, not its target), then the file is created with
+/// `create_new`, which fails rather than follow a link that appeared in
+/// between. Creating over the old entry instead (`File::create`) would follow a
+/// planted link out of the dump directory, and would truncate a file shared by
+/// a hard link with one outside it.
+fn create_fresh_file(path: &Path) -> std::io::Result<File> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 /// Whether `name` is one plain file-name component: joined onto a directory, it
@@ -695,7 +821,7 @@ fn write_collection_stream<S: Store>(
     file: &str,
 ) -> Result<u64, DbError> {
     let path: PathBuf = dir.join(file);
-    let file = File::create(&path)
+    let file = create_fresh_file(&path)
         .map_err(|e| DbError::InvalidDocument(format!("cannot write {}: {e}", path.display())))?;
     let mut writer = BufWriter::new(file);
 
@@ -734,8 +860,7 @@ fn read_collection_stream<S: Store>(
 ) -> Result<u64, DbError> {
     let (cf, collection) = (def.cf.as_str(), def.name.as_str());
     let path = dir.join(&def.file);
-    let file = File::open(&path)
-        .map_err(|e| DbError::InvalidDocument(format!("cannot open {}: {e}", path.display())))?;
+    let file = open_regular_file(&path)?;
     let mut reader = DocStreamReader::new(BufReader::new(file), path);
 
     let mut count = 0u64;
@@ -1390,11 +1515,18 @@ mod tests {
         std::fs::write(path, stream).unwrap();
     }
 
-    /// Assert an import was refused as an invalid dump and created nothing.
+    /// Assert an import was refused as a dump with a bad stream file name and
+    /// created nothing.
     fn assert_refused_without_writes(dst: &Database<MemoryStore>, dir: &Path) {
+        assert_refused_with(dst, dir, "dump stream file");
+    }
+
+    /// Assert an import was refused as an invalid dump, with `needle` in the
+    /// message, and created nothing.
+    fn assert_refused_with(dst: &Database<MemoryStore>, dir: &Path, needle: &str) {
         let err = dst.import(dir, ImportOptions::default());
         assert!(
-            matches!(&err, Err(DbError::InvalidDocument(m)) if m.contains("dump stream file")),
+            matches!(&err, Err(DbError::InvalidDocument(m)) if m.contains(needle)),
             "{err:?}"
         );
         assert!(dst.list_collections().unwrap().is_empty());
@@ -1524,14 +1656,115 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_version_2_manifest_whose_names_collide_only_in_case() {
+    fn version_2_names_that_differ_only_in_case() {
+        // `s.Users.bson` and `s.users.bson`: two files on a case-sensitive file
+        // system (a dump made on Linux, which imports), one file on a
+        // case-insensitive one (the second write overwrote the first, so the
+        // dump lost a collection's documents and is refused).
         let dir = tempfile::tempdir().unwrap();
         write_manifest_doc(
             dir.path(),
             &doc! { "version": 2, "collections": [v2_def("s", "Users"), v2_def("s", "users")] },
         );
-        write_stream(&dir.path().join("s.users.bson"), &[doc! { "_id": 1 }]);
+        write_stream(
+            &dir.path().join("s.Users.bson"),
+            &[doc! { "_id": 1, "from": "Users" }],
+        );
+        write_stream(
+            &dir.path().join("s.users.bson"),
+            &[doc! { "_id": 1, "from": "users" }],
+        );
+        let one_file = std::fs::read_dir(dir.path()).unwrap().count() == 2;
+
+        let dst = mem_db();
+        if one_file {
+            assert_refused_without_writes(&dst, dir.path());
+            return;
+        }
+        dst.import(dir.path(), ImportOptions::default()).unwrap();
+        for name in ["Users", "users"] {
+            let txn = dst.begin(true).unwrap();
+            let docs: Vec<bson::Document> = dst
+                .cf("s")
+                .collection(name)
+                .find(doc! {})
+                .iter::<bson::Document>(&txn)
+                .unwrap()
+                .map(|d| d.unwrap())
+                .collect();
+            assert_eq!(docs, vec![doc! { "_id": 1, "from": name }]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_version_2_manifest_whose_streams_are_one_file() {
+        // Different names, one file: hard links, as a case-insensitive file
+        // system would make of `A.bson` and `a.bson`.
+        let dir = tempfile::tempdir().unwrap();
+        write_manifest_doc(
+            dir.path(),
+            &doc! { "version": 2, "collections": [v2_def("s", "x"), v2_def("s", "y")] },
+        );
+        write_stream(&dir.path().join("s.x.bson"), &[doc! { "_id": 1 }]);
+        std::fs::hard_link(dir.path().join("s.x.bson"), dir.path().join("s.y.bson")).unwrap();
         assert_refused_without_writes(&mem_db(), dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_does_not_write_through_planted_links() {
+        let outer = tempfile::tempdir().unwrap();
+        let dump = outer.path().join("dump");
+        std::fs::create_dir(&dump).unwrap();
+        for (link, victim) in [("0001.bson", "victim.txt"), (MANIFEST_FILE, "victim2.txt")] {
+            std::fs::write(outer.path().join(victim), "keep").unwrap();
+            std::os::unix::fs::symlink(outer.path().join(victim), dump.join(link)).unwrap();
+        }
+
+        let src = populated();
+        src.export(&dump, ExportOptions::default()).unwrap();
+
+        for victim in ["victim.txt", "victim2.txt"] {
+            assert_eq!(
+                std::fs::read_to_string(outer.path().join(victim)).unwrap(),
+                "keep"
+            );
+        }
+        for file in ["0001.bson", MANIFEST_FILE] {
+            let meta = std::fs::symlink_metadata(dump.join(file)).unwrap();
+            assert!(meta.file_type().is_file(), "{file}");
+        }
+        let dst = mem_db();
+        let report = dst.import(&dump, ImportOptions::default()).unwrap();
+        assert_eq!(report.total_documents(), 5);
+    }
+
+    /// Export `populated()` to `outer/dump`, then replace `dump/<file>` with a
+    /// link to the same bytes moved outside the dump directory.
+    #[cfg(unix)]
+    fn dump_with_linked(file: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let outer = tempfile::tempdir().unwrap();
+        let dump = outer.path().join("dump");
+        populated().export(&dump, ExportOptions::default()).unwrap();
+        let moved = outer.path().join("outside.bson");
+        std::fs::rename(dump.join(file), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, dump.join(file)).unwrap();
+        (outer, dump)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_a_linked_stream_file() {
+        let (_outer, dump) = dump_with_linked("0001.bson");
+        assert_refused_with(&mem_db(), &dump, "not a regular file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_a_linked_manifest() {
+        let (_outer, dump) = dump_with_linked(MANIFEST_FILE);
+        assert_refused_with(&mem_db(), &dump, "not a regular file");
     }
 
     #[test]

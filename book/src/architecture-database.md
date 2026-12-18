@@ -318,7 +318,18 @@ names are unrestricted, so the old `<cf>.<collection>.bson` rule let two
 collections share a file (cf `a.b` + `c` and cf `a` + `b.c`) and let a name such
 as `/../x` write outside the dump directory. Import checks every stream name before
 it writes anything: each must be a plain file name inside the dump directory, and
-no two may match (compared without case, for case-insensitive file systems).
+no two may name the same file. That covers the same name, and two names the file
+system stores as one file (`A.bson` and `a.bson` on a case-insensitive file system,
+or hard links). On unix this is decided by device and inode, so a dump made on a
+case-sensitive file system with collections `Users` and `users` still imports;
+elsewhere names are compared without case.
+
+Dump files are never read or written through a link. Import refuses a manifest or
+stream file that is a symbolic link (or any other non-regular file), before it
+writes anything. Export removes whatever entry already has a file's name and
+creates the file with `create_new`, which fails rather than follow a link planted
+in between, so a link left in the target directory cannot redirect a write outside
+it.
 
 `export` walks each collection through a read-only snapshot and streams native raw
 BSON. `import` recreates collections from the manifest, reloads documents, and
