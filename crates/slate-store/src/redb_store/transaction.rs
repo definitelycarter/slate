@@ -8,13 +8,13 @@ use redb::{Database, ReadableTable, TableDefinition};
 use crate::error::StoreError;
 use crate::store::{Durability, Transaction, increment_prefix};
 
-/// Map a slate [`Durability`] level onto redb's native durability.
 /// One `(key, value)` pair, as a scan yields it.
 type Entry = (Vec<u8>, Vec<u8>);
 
 /// The boxed iterator the `Transaction` scan methods return.
 type ScanIter<'a> = Box<dyn Iterator<Item = Result<Entry, StoreError>> + 'a>;
 
+/// Map a slate [`Durability`] level onto redb's native durability.
 fn redb_durability(durability: Durability) -> redb::Durability {
     match durability {
         Durability::Strict => redb::Durability::Immediate,
@@ -275,12 +275,20 @@ fn copy_entries<'r>(
     limit: usize,
     buffer: &mut VecDeque<Entry>,
 ) -> Result<usize, StoreError> {
-    let mut read = 0;
-    for entry in range.take(limit) {
-        let (k, v) = entry.map_err(|e| StoreError::Storage(e.to_string()))?;
-        buffer.push_back((k.value().to_vec(), v.value().to_vec()));
-        read += 1;
-    }
+    // Collect the chunk before touching `buffer`: if redb fails part-way, the
+    // scan's buffer and cursor stay as they were, so a caller that keeps
+    // iterating after the error re-reads from the same place instead of
+    // yielding the partial chunk and then reading it again.
+    let chunk = range
+        .take(limit)
+        .map(|entry| {
+            entry
+                .map(|(k, v)| (k.value().to_vec(), v.value().to_vec()))
+                .map_err(|e| StoreError::Storage(e.to_string()))
+        })
+        .collect::<Result<Vec<Entry>, StoreError>>()?;
+    let read = chunk.len();
+    buffer.extend(chunk);
     Ok(read)
 }
 

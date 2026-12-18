@@ -5,6 +5,12 @@
 //! scan as it goes. These tests pin the behaviour the chunking must keep:
 //! read-your-writes, and write queries that touch every row exactly once even
 //! when each write lands in the range being scanned.
+//!
+//! They are end-to-end guards, not the proof that a scan is bounded: the limit,
+//! deadline and cap tests here would also pass with the old eager copy, since
+//! those checks run in the executor after the store returns. That a `LIMIT 1`
+//! reads only one small chunk is proven by the store's own unit tests
+//! (`first_row_reads_one_small_chunk` in `redb_store/transaction.rs`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
