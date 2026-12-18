@@ -152,7 +152,7 @@ pub fn validate_udfs(query: &Query, udfs: &HashMap<String, String>) -> Result<()
 /// the typo would pass. Builtin names come from
 /// [`slate_eval::functions::is_builtin`], the list the evaluator dispatches on,
 /// plus the planner-only `DOCUMENTID` (desugared during lowering). Only the name
-/// is checked: a wrong argument count is still reported per row. The message
+/// is checked: a wrong argument count is still reported per row (#104). The message
 /// upper-cases the name, as the evaluator's does.
 pub fn validate_functions(query: &Query) -> Result<(), PlanError> {
     check_query_calls(query, &accept_known_function).map_err(|name| PlanError {
@@ -527,6 +527,7 @@ mod tests {
     #[test]
     fn validate_functions_does_not_check_arity() {
         // A wrong argument count for a known name is still reported per row.
+        // Rejecting it at plan time is tracked in #104.
         assert_eq!(functions("SELECT VALUE ABS(1, 2) FROM c"), Ok(()));
     }
 

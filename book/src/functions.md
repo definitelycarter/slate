@@ -22,7 +22,7 @@ SELECT VALUE UPPER("hello world")
   upper-cased before dispatch.
 - **Two failure modes.** A call with the *wrong number of arguments* is a **query
   error**, raised when a row reaches the call, so on an empty collection the query
-  succeeds with no rows. (An unknown function *name* is rejected when the query is
+  succeeds with no rows ([#104](https://github.com/definitelycarter/slate/issues/104)). (An unknown function *name* is rejected when the query is
   planned, before any row is read, [#21](https://github.com/definitelycarter/slate/issues/21).) A call with the *wrong argument type* returns **`undefined`** — and an
   `undefined` value is omitted from its document (in a projection) or excludes the
   row (in a `WHERE`), matching CosmosDB. So `UPPER(123)` doesn't error; it simply
