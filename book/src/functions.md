@@ -1115,7 +1115,7 @@ SELECT VALUE MIN(c.price) FROM products c
 ```
 
 ### `MAX(expr)`
-Largest value of `expr` in the group, by Slate's total order across types.
+Largest value of `expr` in the group, by Slate's total order across scalar types.
 - **Returns:** the winning value, with its type preserved; same rules as `MIN`.
 - **Example:** `MAX(c.price)` over `products` → `1299.99`
 
