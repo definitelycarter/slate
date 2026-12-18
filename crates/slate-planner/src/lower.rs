@@ -1419,8 +1419,8 @@ mod tests {
 
     #[test]
     fn having_without_aggregate_still_rejects_an_ungrouped_column() {
-        // Grouping is on, so a bare row column in the projection is rejected —
-        // the validator's existing behavior, now consistent with the lowering.
+        // Regression pin (this already held before #76): grouping is on, so a
+        // bare row column in the projection is rejected.
         assert!(validate_grouping(&parse("SELECT VALUE c._id FROM c HAVING 1 = 0")).is_err());
     }
 
