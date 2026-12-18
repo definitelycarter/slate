@@ -199,10 +199,15 @@ slate(sample)> SELECT c.city, COUNT(1) AS n
           ...> FROM c GROUP BY c.city;
 slate(sample)> .explain SELECT VALUE c.name FROM c WHERE c.city = 'London'
 slate(sample)> .schema sample
-slate(sample)> .backup /tmp/snapshot      # physical snapshot; rocksdb/redb only
-slate(sample)> .export /tmp/dump          # logical dump; any backend
-slate(sample)> .import /tmp/dump          # reload a dump (errors if an _id already exists)
+slate(sample)> .backup /tmp/snapshot
+slate(sample)> .export /tmp/dump
+slate(sample)> .import /tmp/dump
 ```
+
+`.backup` takes a physical snapshot (rocksdb/redb only); `.export` writes a
+logical dump on any backend; `.import` reloads one and errors if an `_id`
+already exists. The shell has no comment syntax, so these commands take the
+whole rest of the line as the path.
 
 ## Loading data
 
@@ -210,9 +215,12 @@ slate(sample)> .import /tmp/dump          # reload a dump (errors if an _id alre
 realistic data, point `.seed` at a file:
 
 ```
-slate> .seed movies.jsonl          # JSONL: one JSON document per line
-slate(movies)> .seed cities.json   # or a single [ … ] array of documents
+slate> .seed movies.jsonl
+slate(movies)> .seed cities.json
 ```
+
+`movies.jsonl` holds one JSON document per line; `cities.json` holds a single
+`[ … ]` array of documents.
 
 The format is auto-detected: a leading `[` is read as one JSON array of
 documents, a leading `{` as **JSONL/NDJSON** (one document per line —
@@ -260,14 +268,19 @@ database** — every collection, with its indexes, `pk_path`, and `ttl_path` —
 `.export` / `.import`:
 
 ```
-slate> .export /tmp/dump      # write a portable dump directory
-slate> .import /tmp/dump      # reload it (errors if a document's _id already exists)
+slate> .export /tmp/dump
+slate> .import /tmp/dump
 ```
+
+`.export` writes a portable dump directory; `.import` reloads it and errors if a
+document's `_id` already exists.
 
 A dump is a directory holding a `manifest.bson` (the collection definitions) plus
 one `<cf>.<collection>.bson` document-stream file per collection. The format is
 **BSON canonical and lossless** — ObjectId, DateTime, and Decimal128 all survive a
-round-trip whatever the source looked like. The JSON/JSONL `.seed` path keeps them
+round-trip whatever the source looked like (but see
+[#85](https://github.com/definitelycarter/slate/issues/85): a `.` in a column-family
+or collection name can make two collections share a dump file). The JSON/JSONL `.seed` path keeps them
 only when the input uses MongoDB extended JSON (`$oid`, `$date`,
 `$numberDecimal`); plain JSON has no way to express them. Indexes are
 not stored in the dump; `.import` **rebuilds them from the records**, so the

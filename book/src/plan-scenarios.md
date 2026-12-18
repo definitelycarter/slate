@@ -1,6 +1,6 @@
 # Plan Scenarios
 
-The planner chooses a query's source — an `IndexScan`, a `CompoundIndexScan`, an `IndexIntersect`, an `IndexMerge`, or a full `Scan` — from the filter shape and the collection's indexes. These worked examples show the plan chosen for each common filter (including the known fallbacks), plus a full pipeline and how `LIMIT` is placed. See [Querying](./querying.md) for the query model.
+The planner chooses a query's source — an `IndexScan`, a `CompoundIndexScan`, an `IndexIntersect`, an `IndexMerge`, a `VectorTopK` (for `ORDER BY VECTORDISTANCE(...) LIMIT k` over a vector index), or a full `Scan` — from the filter shape and the collection's indexes. These worked examples show the plan chosen for each common filter (including the known fallbacks), plus a full pipeline and how `LIMIT` is placed. See [Querying](./querying.md) for the query model.
 
 The following scenarios show how the planner chooses a scan source (sargability and index selection) for different filter combinations. All examples assume:
 
@@ -8,7 +8,7 @@ The following scenarios show how the planner chooses a scan source (sargability 
 indexed_fields: ["user_id", "status"]
 ```
 
-> **Reading these trees.** Each query is written as SQL (the same trees serve a Mongo `find` — both surfaces lower to one planner). Every plan has a `Project` near the root (the identity `Project(c)` for `SELECT *` / `find`, under any `Limit`) over a single inline-bound alias; both are omitted below to focus on source selection. `KeyLookup` fetches documents for an ID stream produced by an index source. The planner uses **every** applicable index — multiple indexed equalities intersect via `IndexIntersect` rather than picking one (an `AND` that also has a range, prefix, compound or `OR` part uses `IndexMerge(And)`) — and a sargable equality that fully covers its index is *consumed* (no residual recheck).
+> **Reading these trees.** Each query is written as SQL (a Mongo `find` gets the same source — both surfaces lower to one planner — though its residual `Filter` shows the implicit-equality idiom; see scenario 19). Every plan has a `Project` near the root (the identity `Project(c)` for `SELECT *` / `find`, under any `Limit`) over a single inline-bound alias; both are omitted below to focus on source selection. `KeyLookup` fetches documents for an ID stream produced by an index source. The planner uses **every** applicable index — multiple indexed equalities intersect via `IndexIntersect` rather than picking one (an `AND` that also has a range, prefix, compound or `OR` part uses `IndexMerge(And)`) — and a sargable equality that fully covers its index is *consumed* (no residual recheck).
 
 ---
 
@@ -307,7 +307,7 @@ Filter(ARRAY_CONTAINS(tags, "renewal_due"))
   └── Scan
 ```
 
-`ARRAY_CONTAINS` tests whether an array holds a value. The evaluator iterates the array elements, delegating each to the shared scalar comparison (so cross-type coercion works within elements). With **no** `.[]` index on `tags`, this stays a `Scan`: a scalar index holds no array entries, so the containment can't be served from one — add a `tags.[]` multikey index to reach an `IndexScan` (scenario 20). The Mongo `find` form `{ "tags": "renewal_due" }` is equivalent, lowering to the implicit-equality idiom `tags = v OR ARRAY_CONTAINS(tags, v)` so it *also* matches a scalar `tags` — MongoDB's behavior without `$elemMatch`. ORDER BY on an array field is accepted, but arrays don't yet sort among themselves: they compare equal and come back in read order ([#71](https://github.com/definitelycarter/slate/issues/71)).
+`ARRAY_CONTAINS` tests whether an array holds a value. The evaluator iterates the array elements, delegating each to the shared scalar comparison (so cross-type coercion works within elements). With **no** `.[]` index on `tags`, this stays a `Scan`: a scalar index holds no array entries, so the containment can't be served from one — add a `tags.[]` multikey index to reach an `IndexScan` (scenario 20). The Mongo `find` form `{ "tags": "renewal_due" }` is equivalent, lowering to the implicit-equality idiom `tags = v OR ARRAY_CONTAINS(tags, v)` so it *also* matches a scalar `tags` — MongoDB's behavior without `$elemMatch`. Because a `tags.[]` index doesn't hold scalars, that form stays a `Scan` even with the index; use `{ "tags.[]": v }` to reach the multikey index. ORDER BY on an array field is accepted, but arrays don't yet sort among themselves: they compare equal and come back in read order ([#71](https://github.com/definitelycarter/slate/issues/71)).
 
 ---
 
@@ -324,7 +324,7 @@ Filter(ARRAY_CONTAINS(tags, "renewal_due"))
 
 The `tags.[]` multikey index has one entry per array element, so a containment test becomes an element `IndexScan`. Two details make this correct:
 
-- **Dedup.** A document whose array has the value more than once (`tags: ["db", "db"]`) yields its doc-id once per matching element, and `KeyLookup` doesn't deduplicate — so a `Distinct` collapses the id stream before the lookup, or the same document would return as two rows. (Every multikey access deduplicates this way, which also fixes the same latent bug in the Mongo `{tags.[]: v}` / `MultikeyEq` form.)
+- **Dedup.** A document whose array has the value more than once (`tags: ["db", "db"]`) yields its doc-id once per matching element, and `KeyLookup` doesn't deduplicate — so a `Distinct` collapses the id stream before the lookup, or the same document would return as two rows. (Every multikey `IndexScan` is deduplicated this way, including the Mongo `{tags.[]: v}` / `MultikeyEq` form; `ARRAY_CONTAINS_ALL`'s `IndexIntersect` already yields each id once.)
 - **Retained recheck.** The predicate stays as a residual `Filter`: the element index is a conservative superset (numeric needles scan cross-type, then the recheck keeps it exact), never a false negative.
 
 The index name is derived — SQL carries the bare path `tags`, matched against the registered `tags.[]` index. The Mongo `{tags.[]: v}` form (a `MultikeyEq`) lowers to the identical deduped `IndexScan`. The set forms fan out per value: `ARRAY_CONTAINS_ANY(c.tags, 'a', 'b')` is an `IndexMerge(Or)` of per-value element scans (union), and `ARRAY_CONTAINS_ALL` an `IndexIntersect` of per-value element scans (intersection). A non-scalar or non-literal needle, or the 3-arg `partial` form, is not sargable and stays a `Scan`.
@@ -371,7 +371,7 @@ Execution flow (data flows bottom-to-top):
 
 ## Limit Placement
 
-`Limit` is a lazy `skip()` + `take()` over the row stream. It always sits at the top of the pipeline (above `Project`); whether work is saved depends on whether a `Sort` is present.
+`Limit` is a lazy `skip()` + `take()` over the row stream. It sits at the top of the pipeline (above `Project`), except that a kNN `ORDER BY VECTORDISTANCE … LIMIT k` over a vector index folds the limit into `VectorTopK`; whether work is saved depends on whether a `Sort` is present.
 
 ### Scenario A: Limit with Sort
 

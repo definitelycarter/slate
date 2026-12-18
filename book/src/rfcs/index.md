@@ -53,7 +53,7 @@ status at a glance; this table is organised by theme.
 | [Raw BSON Robustness](./rawbson-robustness.md) | ✅ Shipped | Harden the raw BSON scanner against truncation with bounds checks + typed errors (`slate-rawbson`). |
 | [Durability & Crash Safety](./durability-and-crash-safety.md) | ✅ Shipped | Durability knob with levels, crash-test harness, verify/repair integrity ops. |
 | [On-Disk Format Versioning](./on-disk-format-versioning.md) | ✅ Shipped | A `_sys_` format registry with versioning and migrate-or-refuse for the index-encoding and catalog formats (v1); the record format is design-reserved. |
-| [Logical Export / Import](./logical-export-import.md) | ✅ Shipped | Manifest-driven export/import for cross-backend migration and logical recovery (BSON path); JSONL export deferred ([#38](https://github.com/definitelycarter/slate/issues/38)). |
+| [Logical Export / Import](./logical-export-import.md) | ✅ Shipped | Manifest-driven export/import for cross-backend migration and logical recovery (BSON path); JSONL export deferred ([#38](https://github.com/definitelycarter/slate/issues/38)); file-name collisions and path escape ([#85](https://github.com/definitelycarter/slate/issues/85)). |
 | [Transaction & Concurrency Contract](./transaction-concurrency-contract.md) | 🟢 Mostly shipped | Pin isolation guarantees, `DbError::Conflict`, retry helper; parts 1–3 done, savepoints deferred ([#33](https://github.com/definitelycarter/slate/issues/33)). |
 | [Encryption at Rest](./encryption-at-rest.md) | ✅ Shipped | OS-level encryption adopted as the documented at-rest story; backend crypto not planned unless a threat model needs it. |
 | [MemoryStore Persistence](./memorystore-persistence.md) | 📋 Proposed | Write-behind persistence for MemoryStore with pluggable flush backends ([#50](https://github.com/definitelycarter/slate/issues/50)). |
@@ -62,7 +62,7 @@ status at a glance; this table is organised by theme.
 
 | RFC | Status | Summary |
 |-----|--------|---------|
-| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs run in every query position ([#46](https://github.com/definitelycarter/slate/issues/46)); a UDF in a watch filter never resolves yet. |
+| [Native Functions](./native-functions.md) | ✅ Shipped | Role-typed native Rust hooks — UDFs, validators, triggers — replacing the scripted VM (`slate-vm` deleted); UDFs run in every query position ([#46](https://github.com/definitelycarter/slate/issues/46)); a UDF in a watch filter never resolves yet ([#87](https://github.com/definitelycarter/slate/issues/87)). |
 | [User-Defined Logic](./user-defined-logic.md) | 🟡 Partial | Umbrella for user-defined logic; triggers/validators/UDFs shipped native (via Native Functions); computed fields, key extractors, partial-index filters, and transform pipelines remain ([#47](https://github.com/definitelycarter/slate/issues/47); partial-index filters [#42](https://github.com/definitelycarter/slate/issues/42)). |
 
 ## Public API
@@ -75,4 +75,4 @@ status at a glance; this table is organised by theme.
 
 | RFC | Status | Summary |
 |-----|--------|---------|
-| [Change Detection (Watch Queries)](./watch-queries.md) | 🟡 Partial | Change-event core with BSON/SQL filters, callback + cursor delivery, set-transition recasting shipped; the reactive result-set fold and durable delivery remain ([#51](https://github.com/definitelycarter/slate/issues/51)). |
+| [Change Detection (Watch Queries)](./watch-queries.md) | 🟡 Partial | Change-event core with BSON/SQL filters, callback + cursor delivery, set-transition recasting shipped; the reactive result-set fold and durable delivery remain ([#51](https://github.com/definitelycarter/slate/issues/51)); a UDF in a watch filter never resolves ([#87](https://github.com/definitelycarter/slate/issues/87)). |

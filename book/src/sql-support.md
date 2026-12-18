@@ -31,8 +31,9 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 - **Number model:** every number is a 64-bit double, so math functions return a
   `Double` (`CEILING(0)` → `0.0`). The exceptions: `ABS` returns `Int64` for
   integer input (an `Int32` widens to `Int64`); `+`, `-`, `*` and `%` on two
-  integers return `Int64` (an overflow of `+`, `-` or `*` is undefined, but the
-  one overflowing remainder, `i64::MIN % -1`, currently panics), while `/` always
+  integers return `Int64` (an overflow of `+`, `-` or `*` yields `undefined`, but
+  the one overflowing remainder, `i64::MIN % -1`, currently panics
+  ([#86](https://github.com/definitelycarter/slate/issues/86))), while `/` always
   returns `Double`; the `INT*` functions return `Int64`,
   and `INC` is type-preserving. A stored `Decimal128` reads as its double value, so
   comparison, arithmetic, `SUM`/`AVG`, and `IS_NUMBER` all treat it as a number;

@@ -7,7 +7,10 @@ catalog; for the grammar that calls them, see [Querying](./querying.md).
 Slate is embedded in this page as WebAssembly, so the examples are **live** —
 every function below carries a `Run ▸` cell you can execute and edit, seeded with
 the playground's `products` and `families` collections (see the
-[Playground](./playground.md) for the data). Here's one to start:
+[Playground](./playground.md) for the data). The playground currently runs an
+older build of the engine ([#90](https://github.com/definitelycarter/slate/issues/90)), so a few cells (`ARRAY_AGG`/`COLLECT`,
+`DOCUMENTID`, `VECTORDISTANCE`) may fail or differ from the results shown here.
+Here's one to start:
 
 ```slate-sql
 SELECT VALUE UPPER("hello world")
@@ -561,7 +564,7 @@ SELECT VALUE LTRIM("AdventureWorks", "Adventure")
 ### `REGEXMATCH(str, pattern[, modifiers])`
 Reports whether a string matches a regular expression.
 - **Returns:** Boolean; undefined for an unknown modifier or invalid pattern. The optional modifiers string accepts `i`, `m`, `s`, and `x`.
-- **Compiled once per query** in `WHERE` filters and projections (and other expressions the executor compiles ahead of time) when the pattern and modifiers are string literals, including a translated Mongo `$regex`. Elsewhere — `ORDER BY` keys, `GROUP BY` keys and aggregate arguments, `JOIN … IN` unwinding — and for a pattern or modifiers that come from a parameter (`@p`) or the row, the regex is compiled on each call.
+- **Compiled once per execution** when the pattern and modifiers are string literals, including a translated Mongo `$regex`. This holds wherever the executor evaluates expressions: `WHERE`, projections, `ORDER BY` and `GROUP BY` keys, aggregate arguments and `JOIN … IN` unwinding. Inside a correlated subquery that means once per outer row. A pattern or modifiers that come from a parameter (`@p`) or the row are compiled on each call.
 - **Index-accelerated** when the pattern has a `^`-anchored literal prefix and is case-sensitive: the prefix becomes a `[pre, pre⁺)` range `IndexScan` with the full pattern rechecked. This is how `LIKE 'pre%'` is accelerated — it desugars to `REGEXMATCH(x, "^pre.*$")`. A non-anchored or case-insensitive (`i`) pattern stays a full scan. See [Plan Scenarios](./plan-scenarios.md).
 - **Example:** `REGEXMATCH("abcd", "ABC", "i")` → `true`
 
@@ -967,7 +970,7 @@ SELECT VALUE TIMESTAMPTODATETIME(0)
 ```
 
 ### `GETCURRENTDATETIME()` / `GETCURRENTTIMESTAMP()` / `GETCURRENTTICKS()`
-The current time, as a DateTime string, a Timestamp, or Ticks. "Now" is read from the host's injected clock once per transaction, so every call in a query agrees; the `…STATIC` forms (`GETCURRENTDATETIMESTATIC()` and so on) are accepted and return the same value. See [Non-deterministic functions](./sql-support.md#non-deterministic-functions).
+The current time, as a DateTime string, a Timestamp, or Ticks. "Now" is read once per transaction from the clock the host injects (the system clock on native builds when none is injected), so every call in a query agrees; the `…STATIC` forms (`GETCURRENTDATETIMESTATIC()` and so on) are accepted and return the same value. See [Non-deterministic functions](./sql-support.md#non-deterministic-functions).
 - **Returns:** DateTime string, `Int64` epoch milliseconds, or `Int64` ticks respectively.
 - **Example:** `GETCURRENTTIMESTAMP()` → `1781654400000` (varies)
 
@@ -977,7 +980,7 @@ SELECT VALUE { "dt": GETCURRENTDATETIME(), "ts": GETCURRENTTIMESTAMP(), "ticks":
 
 ## Spatial
 
-GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`. The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE` between two points, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet ([#43](https://github.com/definitelycarter/slate/issues/43)) — these are scalar functions.
+GeoJSON geometries are ordinary documents — `{ "type": "Point", "coordinates": [lng, lat] }`, plus `LineString`/`Polygon`/`Multi*` — so no new type is needed; they reach functions as a `Document`. Invalid or non-geometry input yields `undefined`, except from `ST_ISVALID`/`ST_ISVALIDDETAILED`, which report it (`false`, or `valid: false` with a reason). The boolean predicates (`ST_ISVALID*`, `ST_WITHIN`, `ST_INTERSECTS`) match CosmosDB exactly; the metric functions (`ST_DISTANCE` between two points, `ST_AREA`) compute on the WGS84 ellipsoid and land within ~cm / ~1 ppm of CosmosDB (which uses a proprietary spatial library). There is no spatial index yet ([#43](https://github.com/definitelycarter/slate/issues/43)) — these are scalar functions.
 
 ### `ST_ISVALID(geometry)`
 Whether a value is a valid GeoJSON geometry — coordinate ranges, ring closure, and minimum ring size.

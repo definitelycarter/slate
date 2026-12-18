@@ -3,7 +3,8 @@
 The query blocks on this page are **live**. They run real slate queries in your
 browser — the engine is compiled to WebAssembly and seeded with the sample
 dataset below. Edit any query and press **Run** (or `Ctrl`/`Cmd`+`Enter`) to see
-the result.
+the result. The committed WebAssembly build predates the current engine
+([#90](https://github.com/definitelycarter/slate/issues/90)), so newer functions and fixes may be missing from it.
 
 Everything runs client-side against an in-memory database; there is no backend
 and nothing leaves the page. Each page load starts from a fresh copy of the

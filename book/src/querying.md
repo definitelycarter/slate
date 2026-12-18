@@ -13,7 +13,7 @@ Value tier:      Limit (skip/take on the result stream)
                    ↑
                  Filter (residual WHERE — lazy field access on raw bytes)
                    ↑
-                 [Bind / Unwind]  (joins only; a join-free find binds one alias inline)
+                 [Bind / Unwind]  (joins and subqueries; a plain find binds one alias inline)
                    ↑
                  KeyLookup (fetch raw BSON bytes for an ID stream)
                    ↑
@@ -70,7 +70,8 @@ FROM [<name>] <alias>
 The `FROM` clause binds the row alias; the container is the collection the handle names (matching Cosmos, where the container is external to the query text). A name before the alias (`FROM products c`) is accepted for Cosmos compatibility and ignored. SQL is read-only. See [SQL Support](./sql-support.md) for the full grammar.
 
 These run live against the playground's `products` and `families` collections —
-edit and run them (see the [Playground](./playground.md) for the data):
+edit and run them (see the [Playground](./playground.md) for the data; it runs an
+older build of the engine, [#90](https://github.com/definitelycarter/slate/issues/90)):
 
 ```slate-sql
 SELECT c.name, c.price FROM products c WHERE c.price > 100 ORDER BY c.price DESC
@@ -118,7 +119,7 @@ Two deliberate differences from a Mongo `find` projection:
 
 ### Numbers and comparison
 
-slate evaluates all numbers — `Int32`, `Int64`, `Double`, and `Decimal128` (`$numberDecimal`) — in one `f64` tower, matching Cosmos's single JSON number model. A stored decimal is therefore fully queryable: `SELECT c.price`, `WHERE c.price > 100`, `ORDER BY c.price`, and aggregates all work. One gap: an index on a field holding a `Decimal128` currently misses those documents, so an indexed query doesn't return them ([#65](https://github.com/definitelycarter/slate/issues/65)). The contract:
+slate compares and orders all numbers — `Int32`, `Int64`, `Double`, and `Decimal128` (`$numberDecimal`) — as `f64`, matching Cosmos's single JSON number model. Arithmetic is not all `f64`: integer arithmetic stays an integer (`Int64`), and arithmetic involving a double or decimal yields a double. A stored decimal is therefore fully queryable: `SELECT c.price`, `WHERE c.price > 100`, `ORDER BY c.price`, and aggregates all work. One gap: an index on a field holding a `Decimal128` currently misses those documents, so an indexed query doesn't return them ([#65](https://github.com/definitelycarter/slate/issues/65)). The contract:
 
 - **The stored value is preserved.** A projected decimal comes back as the original `Decimal128`, and `find` round-trips it byte-for-byte — only *computed* results are ever `f64`.
 - **`SUM`/`AVG` return a double; `MIN`/`MAX` return the original `Decimal128`.**
@@ -139,10 +140,10 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 - **Store large IDs as strings** (snowflake IDs, 64-bit hashes, external keys). Strings compare exactly.
 - The stored integer is never rounded; only comparisons are. The one exception is a [covered scan](#covered-scans), which answers from the index and returns the rounded value.
 - **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v`), which looks up the stored key directly. Ranges, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
-- That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types. SQL integer literals are `Int64`, so `WHERE c._id = 1` misses a document inserted with `doc! { "_id": 1 }` (an `Int32`, Rust's default); insert integer ids as `i64`, or store ids as strings.
+- That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types. SQL integer literals are `Int64`, so `WHERE c._id = 1` misses a document inserted with `doc! { "_id": 1 }` (an `Int32`, Rust's default); insert integer ids as `i64`, or store ids as strings ([#88](https://github.com/definitelycarter/slate/issues/88)).
 - A [unique index](#unique-indexes) currently accepts two such neighbours as different values, even though a filter can't tell them apart ([#20](https://github.com/definitelycarter/slate/issues/20)).
 
-Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable, so a `WHERE` over them matches nothing. One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
+Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable: across domains `=` is false and `!=` is true, while `<`, `>`, `<=` and `>=` are undefined, so a `WHERE` with an ordering comparison across domains matches nothing (even under `NOT`). One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
 #### NaN
 
@@ -234,7 +235,7 @@ target isn't registered — to check at startup rather than at query time.
 > **Watch filters are the exception.** A watch's filter is compiled without the
 > collection's bindings, so a `udf.*` call in it never resolves: the filter
 > errors on every change, and a watch treats an evaluation error as a non-match,
-> so it never fires.
+> so it never fires ([#87](https://github.com/definitelycarter/slate/issues/87)).
 
 ## Index Configuration
 

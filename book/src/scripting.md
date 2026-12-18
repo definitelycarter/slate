@@ -61,7 +61,7 @@ match users.insert_many(docs).execute(&txn) {
 
 A validator is `Fn(&ValidatorCtx) -> Result<Verdict, ValidatorError>`; if any returns `Verdict::Reject(reason)` — or errors, or panics — the document is not written and the statement fails. Validators are `Pure`: `ValidatorCtx` exposes only the candidate document (`ctx.doc()`), so a validator structurally cannot touch the database. Hooks are `(hook_name, native_function)` bindings; the executor resolves each against its live bag once per statement — a dangling binding (bound but unregistered) aborts the statement up front.
 
-**`Node::Trigger`** — a tap, used before a delete. Fires each bound native trigger as a side effect, passing the document through unchanged. A trigger is `Fn(&TriggerCtx) -> Result<(), TriggerError>`: `ctx.action()` is the firing event, `ctx.doc()` the candidate document, and it has read-write access to *other* documents via `ctx.get`/`ctx.put`/`ctx.delete`/`ctx.merge` (the last a field-merge upsert: overlay a document's fields onto the row with the same pk, inserting it if absent). That access is **confined to the firing column family** — the context names a collection, never a cf, so cross-cf access is structurally impossible. An error or panic aborts the write (fail-safe). Like validators, the node carries `(trigger_name, native_function)` bindings, resolved against the live trigger bag once per query — a dangling binding aborts the write up front.
+**`Node::Trigger`** — a tap, used before a delete. Fires each bound native trigger as a side effect, passing the document through unchanged. A trigger is `Fn(&TriggerCtx) -> Result<(), TriggerError>`: `ctx.action()` is the firing event, `ctx.doc()` the candidate document, and it has read-write access to *other* documents via `ctx.get`/`ctx.put`/`ctx.delete`/`ctx.merge` (the last a field-merge upsert: overlay a document's fields onto the row with the same pk, inserting it if absent). That access is **confined to the firing column family** — the context names a collection, never a cf, so cross-cf access is structurally impossible. An error or panic aborts the write (fail-safe). Like validators, the node carries `(trigger_name, native_function)` bindings, resolved against the live trigger bag once per statement — a dangling binding aborts the write up front.
 
 **`Plan::Trigger`** — identical behavior to `Node::Trigger`, but wraps an entire `Plan` instead of a `Node`. Used for after-mutation triggers that need to see the result of the mutation.
 
@@ -119,10 +119,10 @@ Upsert's trigger actions are runtime-conditional: `inserting`/`inserted` for new
 
 ### Hook Resolution
 
-Hooks are not discovered at execution time. The planner resolves them from the `HookSnapshot`:
+Hooks are not discovered at execution time. They come from the `HookSnapshot`:
 
 1. `HookSnapshot` is captured at `begin()` time via `ArcSwap` (lock-free load).
-2. The planner calls `snapshot.validators_for(cf, collection)` and `snapshot.triggers_for(cf, collection)`. Each yields its `(name, native_function)` bindings — the code resolves from the live bag at exec time.
+2. slate-db's write builders read `snapshot.validators_for(cf, collection)` and `snapshot.triggers_for(cf, collection)` and pass the bindings to the planner in its `PlanContext`. Each binding is a `(name, native_function)` pair — the code resolves from the live bag at exec time.
 3. The planner puts the validators and before-triggers in the write's `WriteHooks`, and wraps the plan for after-triggers.
 4. If no hooks exist, `WriteHooks` is empty and no wrapper is added.
 

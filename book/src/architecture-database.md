@@ -93,7 +93,8 @@ users.indexes().list(&txn)?;                       // -> Vec<String> (includes t
 
 // Triggers — native: register a Rust fn in the bag (with_trigger /
 // triggers().register), then bind it to the collection here. `audit` and
-// `require_name` must be registered, or later writes to `users` are refused.
+// `require_name` must be registered, or writes to `users` in later transactions
+// are refused (a binding applies from the next transaction on).
 users.triggers()
     .create("audit_trigger", TriggerFunction::from_name("audit"))
     .execute(&txn)?;
@@ -126,6 +127,10 @@ A transaction makes the same guarantee on **every** backend:
 > writers are serialized **or** detected as conflicts at commit; in the conflict
 > case `commit()` returns `DbError::Conflict` and the transaction may be
 > retried.
+
+Hook bindings are the exception to read-your-writes: a transaction runs the
+validator and trigger bindings as of its `begin`, so one it creates applies only
+to later transactions.
 
 The conflict possibility is part of the contract **on every backend**, even
 those where it can't fire today — so a program written and tested against one
@@ -236,7 +241,7 @@ reads the same injectable clock that backs TTL and `GETCURRENT*`
 
 **B — materialization cap (the OOM guard).** A ceiling on the rows a *blocking*
 node may buffer before aborting with `DbError::LimitExceeded`. It bounds every
-unbounded-memory path: `Sort`, `IndexMerge`, `Distinct`, `Aggregate` (GROUP BY; it caps the
+unbounded-memory path in the executor: `Sort`, `IndexMerge`, `Distinct`, `Aggregate` (GROUP BY; it caps the
 rows *consumed*, so an `ARRAY_AGG` folding every row into a single group is bounded
 too), and the vector kNN's `WHERE` pre-filter candidate set. The cap is checked *as
 each buffer grows*, so it trips before the memory is spent, not after.
@@ -253,7 +258,9 @@ an index) so it streams instead of materializing.
 **Scope.** A per-query override (`.deadline(..)` / `.materialization_cap(..)`) exists
 only on the read builders. Writes have no override but inherit the database-wide
 limits, so a default deadline still bounds an update or delete over a full scan. The
-store-level `delete_range` is not deadline-checked. Input-size limits (max document / key /
+store-level `delete_range` is not deadline-checked, and on redb neither limit covers
+the copy a scan makes inside a write transaction (see
+[Storage](./architecture-storage.md#implementation-redb-redbstore)). Input-size limits (max document / key /
 value size → `DbError::TooLarge`, [#36](https://github.com/definitelycarter/slate/issues/36))
 and a rows-*examined* cap ([#37](https://github.com/definitelycarter/slate/issues/37))
 are designed in the [Resource Limits RFC](./rfcs/resource-limits-and-safety-valves.md)
@@ -307,7 +314,9 @@ File names are not escaped, so a `.` in a column-family or collection name can
 make two collections share a file: cf `a.b` + collection `c` and cf `a` +
 collection `b.c` both write `a.b.c.bson`. The export still succeeds, but the
 second file overwrites the first, and import then loads the surviving
-collection's documents into both. Avoid such names when exporting.
+collection's documents into both. Names are not checked for path separators
+either, so a name containing `../` writes outside the dump directory. Avoid such
+names when exporting ([#85](https://github.com/definitelycarter/slate/issues/85)).
 
 `export` walks each collection through a read-only snapshot and streams native raw
 BSON. `import` recreates collections from the manifest, reloads documents, and
@@ -331,7 +340,9 @@ reused as is: the manifest's definition and bindings are not applied, and the
 collection's own validators and triggers run on the imported documents. Version-1 dumps (index identities + unique subset only) still import.
 
 Scope is whole-DB or per-collection in both directions. `OnCollision::Error` (default) /
-`Overwrite` / `Skip` decides what happens to a document whose `_id` already exists. The BSON
+`Overwrite` / `Skip` decides what happens to a document whose primary key already exists.
+`Skip` covers only that collision: a document that clashes with an existing one on a
+unique index still fails with `UniqueViolation` and aborts the import. The BSON
 canonical format is lossless — ObjectId, DateTime, and Decimal128 survive a
 round-trip. Public types (`Manifest`, `CollectionDef`, `IndexDef`, `BindingDef`, `ExportOptions`,
 `ImportOptions`, `ExportReport`, `ImportReport`, `OnCollision`) are re-exported
@@ -362,7 +373,7 @@ const docs = db.find("users", { name: "Alice" });
 
 - **Auto-commit** — each method creates a transaction, executes, and commits/rolls back. Same pattern as `slate-uniffi`.
 - **JS-native interface** — `JsValue` in/out via `serde-wasm-bindgen`. No `Uint8Array` encoding required.
-- **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count (an update omits documents it left unchanged, which a Rust `WriteResult.affected` would count).
+- **Mutations return documents** — insert, update, delete all return the affected documents as an `Array` of JS objects. Use `.length` for count (an update omits documents it left unchanged, which a Rust `WriteResult.affected` would count, [#89](https://github.com/definitelycarter/slate/issues/89)).
 - **MemoryStore only** — no filesystem access on wasm32. Persistent storage (OPFS, IndexedDB) is future work: see the [MemoryStore Persistence RFC](./rfcs/memorystore-persistence.md) ([#50](https://github.com/definitelycarter/slate/issues/50)).
 - **Clock injection** — uses `Date.now()` via `js_sys` since `SystemTime::now()` panics on wasm32. Injected through `DatabaseBuilder::with_clock()`; `RAND()` likewise gets `Math.random` through `with_rand()`.
 - **No native runtime deps** — `slate-db` is pulled with `default-features = false`, excluding the native PRNG/TTL pieces (`rand`/`getrandom`, which don't target wasm32). Triggers, validators, and UDFs are native Rust functions with no embedded VM, so `slate-db` compiles to wasm32 with them intact — a Rust crate built for wasm registers them via `with_trigger` / `with_validator` / `with_udf` like any other build. The `SlateDb` JS binding doesn't expose hook registration yet. The `wasm32-unknown-unknown` build of this crate is guarded in CI.

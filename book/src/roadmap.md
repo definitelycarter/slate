@@ -71,8 +71,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   — *done (parts 1–3; savepoints deferred).* The cross-backend guarantee is pinned
   and written down in [Database → Concurrency and the Transaction Contract](./architecture-database.md#concurrency-and-the-transaction-contract):
   snapshot isolation at `begin` + read-your-writes + atomic commit, with a
-  commit-time write-write conflict possible on **every** backend so a redb-tested
-  app stays correct on RocksDB. Backed by a first-class `DbError::Conflict`
+  commit-time write-write conflict part of the contract on **every** backend (only
+  RocksDB raises one today) so a redb-tested app stays correct on RocksDB. Backed by a first-class `DbError::Conflict`
   (RocksDB's optimistic `Busy`/`TryAgain` mapped onto it at the store layer, with
   the seam left for redb/memory) and a `db.transact(|txn| …)` retry helper
   (bounded retries, `wasm32`-safe by default, optional injectable backoff via
@@ -121,7 +121,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   One `sargable()` recogniser; multikey containment, prefix range, and
   `STRINGEQUALS` → `Eq` all push down to index access.
 - **[Unified Numeric Index Key](./rfcs/unified-numeric-index-key.md)** — *done.* All
-  numbers project to one order-preserving `f64` key; numeric `Eq` −93% at 10k rows.
+  numbers except `Decimal128` ([#65](https://github.com/definitelycarter/slate/issues/65)) project to one order-preserving `f64` key; numeric `Eq` −93% at 10k rows.
   Follow-ups: unique-index numeric collapse *decided* (matches Cosmos; impl pending, [#20](https://github.com/definitelycarter/slate/issues/20));
   `into_index_value` micro-opt deferred.
 - **[Compound Indexes](./rfcs/compound-indexes.md)** — *done (Phase 1).* Multi-field
@@ -131,8 +131,9 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   per-component sortable values (component boundaries live in the metadata), so
   single-field is the byte-identical N=1 case. Every document gets one entry, with
   null and *undefined* markers for null and missing / array / sub-document
-  components (Cosmos DB parity, index-encoding v3). The planner seeks the
-  leftmost equality prefix as a conservative superset; the executor rechecks the
+  components (Cosmos DB parity, index-encoding v3). For SQL the planner seeks the
+  leftmost equality prefix as a conservative superset (a Mongo `find` equality
+  doesn't use a compound index yet, [#73](https://github.com/definitelycarter/slate/issues/73)); the executor rechecks the
   leading equalities + trailing range exactly. Scalar components only — multikey
   (`[]`) components are rejected at creation. Remaining: multikey compound
   components (see [Multikey RFC](./rfcs/multikey-indexes.md), [#39](https://github.com/definitelycarter/slate/issues/39)); a SQL `CREATE INDEX`
@@ -231,7 +232,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   (parameters, random source, clock, watch, UDFs) travel in one execution environment.
 - **[Decimal128 in Query Evaluation](./rfcs/decimal128-evaluation.md)** — *done.*
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes
-  untouched.
+  untouched. Known gap: an indexed query misses documents whose field holds a
+  `Decimal128` ([#65](https://github.com/definitelycarter/slate/issues/65)).
 - **Array-element update paths** — *planned* ([#53](https://github.com/definitelycarter/slate/issues/53)). `$set`/`$inc`/`$unset` on
   `"tags.0"` (set the element, pad past the end with nulls, `$unset` to null, as
   MongoDB does). Until then an update path into an array is a
@@ -271,7 +273,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   error, a bound-but-unregistered one errors when the call is evaluated. Whether
   to make the unregistered case a plan error everywhere is a separate, open
   decision. **Follow-up:** watch filters compile without the collection's
-  bindings, so a `udf.*` call in one never resolves (the watch never fires).
+  bindings, so a `udf.*` call in one never resolves (the watch never fires,
+  [#87](https://github.com/definitelycarter/slate/issues/87)).
 
 ## Public API
 
@@ -306,7 +309,9 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   the *target* backend gets correctly-encoded indexes. That makes it the
   cross-backend migration path (redb→RocksDB round-trip test). Whole-DB and
   per-collection scope; collision modes `Error`/`Overwrite`/`Skip`; BSON canonical
-  is lossless (ObjectId/DateTime/Decimal128 preserved). JSONL interop export is
+  is lossless (ObjectId/DateTime/Decimal128 preserved). Known bug: dump file names
+  come from cf/collection names, so colliding names lose data and `../` escapes
+  the dump directory ([#85](https://github.com/definitelycarter/slate/issues/85)). JSONL interop export is
   deferred ([#38](https://github.com/definitelycarter/slate/issues/38)) — `.seed` already ingests JSONL.
 - **[MemoryStore Persistence](./rfcs/memorystore-persistence.md)** — *proposed* ([#50](https://github.com/definitelycarter/slate/issues/50)).
   Write-behind flush of MemoryStore to a durable backend (disk/IndexedDB/S3) without
@@ -343,7 +348,8 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   inspector, multi-statement transactions, and Mongo-style `.find` ([#52](https://github.com/definitelycarter/slate/issues/52)).
 - **Browser Playground** — *shipped.* Runnable query cells in the book, running
   `slate-wasm` client-side over a seeded sample dataset (no backend). See the live
-  [Playground](./playground.md).
+  [Playground](./playground.md). The committed bundle predates the current engine
+  ([#90](https://github.com/definitelycarter/slate/issues/90)).
 
 ## Test Coverage
 
@@ -373,7 +379,8 @@ Targeted hardening tests, on the memory and redb stores:
   `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
   below every other number in any insertion order, both from a full scan and
   through an index on the filter field, single or compound `[g, v]`; `WHERE`
-  with a `NaN` operand is pinned as unchanged.
+  with a `NaN` operand is pinned as unchanged, including the error an index on the
+  field gives a NaN bound ([#69](https://github.com/definitelycarter/slate/issues/69)).
 - **`ClientPool`** — dropped: slate has no connection pool to test.
 
 Known bugs these found, each pinned by an `#[ignore]`d test until it is fixed:

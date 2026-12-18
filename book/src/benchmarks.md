@@ -2,7 +2,7 @@
 
 Snapshot from the criterion benchmark suite — run on Apple Silicon (M-series) in release mode. Each record has 9 fields (7 always present, 2 optional). The tables below come from an earlier suite (10k and 100k records); today's `cargo bench -p slate-db --features bench-internals` sweeps 1k and 10k.
 
-The read benchmarks use the **embedded MemoryStore** backend — no persistence layer, no TCP overhead. This isolates query engine performance from storage-specific noise (RocksDB compaction, block cache warmup, etc.), making benchmark-to-benchmark comparisons reliable. The `write` harness's write-path groups run each operation on both MemoryStore and redb (ids `…/memory/<n>` and `…/redb/<n>`); its bulk-insert and hook benches are MemoryStore-only. For raw storage throughput across all three backends (MemoryStore, RocksDB, redb), see the `slate-store` benches (`cargo bench -p slate-store --bench memory`, or `--features redb --bench redb`).
+The read benchmarks use the **embedded MemoryStore** backend — no persistence layer, no TCP overhead. This isolates query engine performance from storage-specific noise (RocksDB compaction, block cache warmup, etc.), making benchmark-to-benchmark comparisons reliable. The `write` harness's write-path groups run each operation on both MemoryStore and redb (ids `…/memory/<n>` and `…/redb/<n>`); its bulk-insert and hook benches are MemoryStore-only. For raw storage throughput across all three backends (MemoryStore, RocksDB, redb), see the `slate-store` benches (`cargo bench -p slate-store --bench memory`, `--features redb --bench redb`, or `--features rocksdb --bench rocks`, which is slow to build).
 
 > **These numbers predate the current engine.** The 10k, 100k, Scaling and Concurrency tables below were captured on an earlier engine (its `ReadRecord` / `Projection` plan tree, index-ordered sorts and `d:{_id}` record keys are gone). They need a re-run before they describe today's code (the concurrency harness no longer exists). For how queries are planned and executed now, see [Plan Scenarios](./plan-scenarios.md) and [Architecture](./architecture.md).
 
@@ -31,7 +31,7 @@ Node iterators are lazy, so every scenario constructs the iterator **and** fully
 
 | Field | Type | Indexed | Notes |
 |-------|------|---------|-------|
-| name | String | No | Random name |
+| name | String | No | Sequential (`Company-<n>`) |
 | status | String | **Yes** | Random: "active" or "rejected" (~50/50) |
 | contacts_count | Int | **Yes** | Random 0–100 |
 | product_recommendation1 | String | No | Random: ProductA / ProductB / ProductC |

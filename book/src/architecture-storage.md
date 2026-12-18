@@ -71,6 +71,11 @@ pub trait Transaction {
 }
 ```
 
+Call `set_durability` right after `begin`, before any read or write, or use
+`Store::begin_with_durability`. On RocksDB, changing the level re-creates the
+inner transaction, so anything already staged is discarded and the read snapshot
+moves.
+
 ### BackupStore Trait
 
 The `BackupStore` trait extends `Store` with a single `backup()` method for online
@@ -135,7 +140,7 @@ The redb implementation (feature-gated behind `redb`) is a pure-Rust embedded ke
 **Key differences from RocksDB:**
 
 - **No native `delete_range`** — implemented via iterate-and-delete within a write transaction.
-- **Eager scans in write transactions** — a write transaction's table handle borrows the transaction and can't outlive the method, so scans there collect results into a `Vec` before returning. Read transactions iterate lazily (their range is owned and ref-counted). Acceptable because write-path scans in slate are bounded by collection size.
+- **Eager scans in write transactions** — a write transaction's table handle borrows the transaction and can't outlive the method, so scans there collect results into a `Vec` before returning. Read transactions iterate lazily (their range is owned and ref-counted). So a query run inside a redb write transaction, even one with `LIMIT 1`, copies its whole scan range into memory first, and the query deadline and materialization cap don't apply to that copy. Run large reads in a read-only transaction.
 - **Returns owned data** — like RocksDB, values must be copied out of redb's `AccessGuard`. No zero-copy borrows across the transaction boundary.
 
 ### Implementation: In-Memory (`MemoryStore`)

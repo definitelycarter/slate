@@ -15,12 +15,19 @@ single-document form.
 Field names are **dot-notation paths** (`"address.city"`); an explicit array path
 uses `.[]` (`"tags.[]"`), described under [Array fields](#array-fields).
 
+Unlike MongoDB, a plain dotted path does not look inside arrays: `"items.sku"`
+on an array of sub-documents, or a positional `"tags.0"`, resolves to nothing. So
+equality, range and `$exists` don't match it, and `$ne`/`$nin` match every
+document. Use the explicit `.[]` form (`"items.[].sku"`) for array membership;
+positional paths aren't supported.
+
 ## Query operators (filters)
 
 The filter examples below are **live** — each `slate-find` cell runs against the
 playground's `products` and `families` collections (the first line names the
 collection). Edit and run them; see the [Playground](./playground.md) for the
-dataset shapes.
+dataset shapes. The playground runs an older build of the engine ([#90](https://github.com/definitelycarter/slate/issues/90)), so a
+cell's result can differ from what this page describes.
 
 ### Implicit equality — `{ field: value }`
 
@@ -41,6 +48,11 @@ products
 ```
 As a special case, `{ "field": null }` also matches documents where the field is
 **absent** (missing *or* explicitly null), matching Mongo.
+
+The value must be a scalar. A document or array value (an exact sub-document or
+array match in MongoDB) is a translation error, as is `{}`. A BSON regex value is
+compared as a value, not used as a pattern, so against a string field it matches
+nothing; use `$regex` for a pattern.
 
 **On an indexed field.** A scalar index on `field` has no entry for a document
 whose `field` is an array, so the index alone can only answer the scalar half.
@@ -69,6 +81,9 @@ products
 Multiple operators in one sub-document AND together (`price > 25 AND price < 400`).
 Comparisons are **type-bracketed** like SQL — a number bound only matches numbers,
 a string bound only strings. (Not available on explicit `.[]` array paths.)
+A range operator compares the field's own value, so an array-valued field never
+matches it: MongoDB's `{ "scores": { "$gt": 10 } }` matches when any element is
+greater than 10, but Slate has no element-wise range test.
 
 Numbers compare as `f64`, for equality too, so integers beyond 2^53 can match their
 neighbours ([#55](https://github.com/definitelycarter/slate/issues/55) decides whether to keep this). The same filters select what an update or delete changes: see
@@ -168,7 +183,9 @@ path only equality (`$eq`, `$in`) is supported — range, `$exists`, `$ne` and
 
 Only the operators above are implemented. Others — including `$not`, `$nor`,
 `$elemMatch`, `$all`, `$type`, `$size`, `$mod` — currently return a translation
-error rather than silently mismatching.
+error. Some MongoDB filter shapes are accepted but behave differently instead:
+dotted paths into arrays, range operators on array fields, and regex values (see
+above).
 
 ## Update operators
 

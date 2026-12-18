@@ -68,7 +68,7 @@ Two opt-in instruments sit beside the planner/executor; both are zero-cost on th
 
 ### Mutations (`slate-eval`, `slate-rawbson`)
 
-`UPDATE` assignments are applied by `slate_eval::apply_assignments`: a raw byte-edit fast path splices each evaluated value into the document in place for the simple shapes (single-segment scalar writes, `$push`/`$pop` on the field's own array), falling back to a deserialize-mutate-reserialize rebuild for dotted paths, whole document/array values, and `$lpush`. Upsert *merges* — overlaying an update document's fields onto an existing one — use `slate_rawbson::raw_merge`, which overwrites in place when a value keeps its BSON type and width and splices otherwise. Both paths return "unchanged" so the write node can drop an untouched row: `.iter`/`.iter_raw` on an update yield only documents actually written, but `.execute`'s `WriteResult.affected` still counts every matched document, unchanged ones included. An update operator that meets a stored value of the wrong type (e.g. `$inc` on a string) fails the whole document with `DbError::TypeMismatch`: none of its changes are written, so a document is updated all or nothing.
+`UPDATE` assignments are applied by `slate_eval::apply_assignments`: a raw byte-edit fast path splices each evaluated value into the document in place for the simple shapes (single-segment scalar writes, `$push`/`$pop` on the field's own array), falling back to a deserialize-mutate-reserialize rebuild for dotted paths, whole document/array values, and `$lpush`. Upsert *merges* — overlaying an update document's fields onto an existing one — use `slate_rawbson::raw_merge`, which overwrites in place when a value keeps its BSON type and width and splices otherwise. Both paths return "unchanged" so the write node can drop an untouched row: `.iter`/`.iter_raw` on an update yield only documents actually written, but `.execute`'s `WriteResult.affected` still counts every matched document, unchanged ones included ([#89](https://github.com/definitelycarter/slate/issues/89)). An update operator that meets a stored value of the wrong type (e.g. `$inc` on a string) fails the whole document with `DbError::TypeMismatch`: none of its changes are written, so a document is updated all or nothing.
 
 ## Native Hooks (`slate-udf`, `slate-validator`, `slate-trigger`)
 
@@ -83,7 +83,7 @@ Two levels, think dynamic linking:
 - **The bag (code)** — a flat, database-scoped `name -> Arc<dyn Role>` map, populated by `register(name, closure)` (no transaction) or the pre-open `with_udf` / `with_validator` / `with_trigger`. This is the *shared library*: one function, reused everywhere.
 - **The binding (intent)** — a per-collection, durable `(cf, collection, name) -> func_name` mapping in the catalog, written by `create(name, func)` (transactional) and stored as a `runtime_tag::NATIVE` row whose bytes are the target function name. This is the *symbol reference*.
 
-Resolution links the two — a binding's target name is looked up in the bag once per query (for UDFs, when each node compiles its expressions — once per node execution, so per outer row inside a correlated subquery; watch filters compile without bindings, so `udf.*` never resolves there). An unbound `udf.NAME` fails at plan time. A dangling binding (bound but never registered) is an unresolved symbol: a UDF fails its query when the call is evaluated, a validator or trigger aborts the write (fail-safe). Every role runs behind a `catch_unwind` panic boundary, so user code at the seam can't violate the no-panic contract.
+Resolution links the two — a binding's target name is looked up in the bag when the plan runs: once per statement for validators and triggers, and for UDFs when each node compiles its expressions — once per node execution, so per outer row inside a correlated subquery (watch filters compile without bindings, so `udf.*` never resolves there, [#87](https://github.com/definitelycarter/slate/issues/87)). An unbound `udf.NAME` fails at plan time. A dangling binding (bound but never registered) is an unresolved symbol: a UDF fails its query when the call is evaluated, a validator or trigger aborts the write (fail-safe). Every role runs behind a `catch_unwind` panic boundary, so user code at the seam can't violate the no-panic contract.
 
 ### Per-role contracts
 
@@ -129,7 +129,9 @@ expiry checks.
 
 All keys use a tag-prefixed binary format with `\x00` separators and sort-preserving
 BSON value encoding. Doc IDs are length-prefixed (`[type:1][len:2 BE][bytes]`) so
-they can be embedded in index keys without ambiguity.
+they can be embedded in index keys without ambiguity, provided the encoded id is
+at most 65,535 bytes. A longer `_id` is not rejected today: the length wraps, and
+`verify` then reports the collection's index entries as orphaned and missing.
 
 - **Collection metadata** — `c\x00{cf}\x00{name}` stores collection config in the `_sys_` CF. Collections are scoped per column family: the pair `(cf, name)` is the unique identity.
 - **Index config** — `x\x00{cf}\x00{collection}\x00{field}` stores index metadata.
