@@ -233,9 +233,11 @@ target isn't registered — to check at startup rather than at query time.
 > row), and the errors above are the same in every position.
 >
 > **Watch filters are the exception.** A watch's filter is compiled without the
-> collection's bindings, so a `udf.*` call in it never resolves: the filter
-> errors on every change, and a watch treats an evaluation error as a non-match,
-> so it never fires ([#87](https://github.com/definitelycarter/slate/issues/87)).
+> collection's bindings, so a `udf.*` call in it could never resolve. `.watch()`
+> and `.stream()` therefore reject a filter that calls `udf.*` anywhere (including
+> inside a function argument or a subquery) with `DbError::InvalidQuery`
+> ("udf.NAME is not supported in a watch filter"), rather than registering a
+> watch that would silently never fire.
 
 ## Index Configuration
 

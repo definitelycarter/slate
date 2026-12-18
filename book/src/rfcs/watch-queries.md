@@ -370,7 +370,8 @@ few places the code names things differently from the prose.
   write failure. The only hard error is a missing primary key.
 - Filters compile once via `compile_filter(expr, alias)` → `Arc<Compiled>`
   (`slate_eval::raweval`), the same machinery the `Filter` node uses. `udf.*` inside a
-  watch filter is out of scope (no UDF bag is threaded through the registry path).
+  watch filter is out of scope (no UDF bag is threaded through the registry path), so
+  registration rejects a filter that calls one (`InvalidQuery`).
 
 **Registry, delivery, emit — `slate-db` (`crates/slate-db/src/watch.rs`).**
 

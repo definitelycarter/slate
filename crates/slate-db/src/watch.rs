@@ -515,7 +515,24 @@ pub(crate) fn parse_watch_filter(sql: &str) -> Result<(String, Expression), DbEr
     let filter = query
         .filter
         .unwrap_or(Expression::Value(Bson::Boolean(true)));
+    reject_udfs(&filter)?;
     Ok((alias, filter))
+}
+
+/// Reject a watch filter that calls a `udf.*` function anywhere in its tree.
+///
+/// A watch compiles its filter without a UDF bag or the collection's bindings
+/// (see `slate_executor::watch::compile_filter`), so a `udf.*` call could never
+/// resolve: the filter would error on every change, and a watch treats an
+/// evaluation error as a non-match, so it would silently never fire. Failing at
+/// registration surfaces that immediately.
+fn reject_udfs(filter: &Expression) -> Result<(), DbError> {
+    match slate_planner::find_udf(filter) {
+        Some(name) => Err(DbError::InvalidQuery(format!(
+            "udf.{name} is not supported in a watch filter"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Translate a BSON (`find`-style) filter document into a watch's `(alias,
@@ -528,6 +545,9 @@ pub(crate) fn parse_watch_filter(sql: &str) -> Result<(String, Expression), DbEr
 pub(crate) fn bson_watch_filter(filter: &RawDocument) -> Result<(String, Expression), DbError> {
     let filter =
         slate_query::translate_filter(filter)?.unwrap_or(Expression::Value(Bson::Boolean(true)));
+    // The BSON surface has no `udf.*` syntax today; checked anyway so a future
+    // operator that lowers to a UDF call cannot register a dead watch.
+    reject_udfs(&filter)?;
     Ok((BSON_ALIAS.to_string(), filter))
 }
 

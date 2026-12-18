@@ -272,9 +272,10 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   per row. Errors match `WHERE` in every position: an unbound name is a plan
   error, a bound-but-unregistered one errors when the call is evaluated. Whether
   to make the unregistered case a plan error everywhere is a separate, open
-  decision. **Follow-up:** watch filters compile without the collection's
-  bindings, so a `udf.*` call in one never resolves (the watch never fires,
-  [#87](https://github.com/definitelycarter/slate/issues/87)).
+  decision. Watch filters compile without the collection's bindings, so
+  `.watch()`/`.stream()` reject a filter that calls `udf.*` at registration
+  ([#87](https://github.com/definitelycarter/slate/issues/87)). **Follow-up:** support UDFs in watch filters by resolving the bag and
+  bindings per firing transaction.
 
 ## Public API
 
