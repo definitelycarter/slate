@@ -1560,6 +1560,157 @@ fn scan_compound_full_equality_is_exact() {
     txn.rollback().unwrap();
 }
 
+/// Every compound shape with a NaN value — in the equality prefix, as the tail
+/// equality, or as either range bound — scans nothing instead of erroring: no
+/// entry equals or orders against NaN (#69). A null value still errors.
+#[test]
+fn scan_compound_nan_value_is_empty() {
+    let engine = compound_orders();
+    let txn = engine.begin(true).unwrap();
+    let handle = txn.collection(DEFAULT_CF, "orders").unwrap();
+    let field = compound_field();
+    let nan = bson::Bson::Double(f64::NAN);
+    let active = bson::Bson::String("active".into());
+    let ten = bson::Bson::Int64(10);
+    let null = bson::Bson::Null;
+    let scan = |range: CompoundRange<'_>| {
+        txn.scan_compound_index(&handle, &field, range, false)
+            .map(|it| doc_ids(it.collect::<Result<_, _>>().unwrap()))
+    };
+
+    let empty: Vec<CompoundRange<'_>> = vec![
+        CompoundRange {
+            eq_prefix: std::slice::from_ref(&nan),
+            tail: CompoundTail::Unbounded,
+        },
+        CompoundRange {
+            eq_prefix: std::slice::from_ref(&nan),
+            tail: CompoundTail::Eq(&ten),
+        },
+        CompoundRange {
+            eq_prefix: std::slice::from_ref(&active),
+            tail: CompoundTail::Eq(&nan),
+        },
+        CompoundRange {
+            eq_prefix: &[],
+            tail: CompoundTail::Range {
+                lower: Some((&nan, true)),
+                upper: None,
+            },
+        },
+        CompoundRange {
+            eq_prefix: std::slice::from_ref(&active),
+            tail: CompoundTail::Range {
+                lower: None,
+                upper: Some((&nan, false)),
+            },
+        },
+        CompoundRange {
+            eq_prefix: std::slice::from_ref(&active),
+            tail: CompoundTail::Range {
+                lower: Some((&ten, true)),
+                upper: Some((&nan, true)),
+            },
+        },
+    ];
+    for range in empty {
+        assert_eq!(scan(range).unwrap(), Vec::<String>::new());
+    }
+
+    // A null anywhere is still a contract violation, even beside a NaN.
+    for range in [
+        CompoundRange {
+            eq_prefix: &[nan.clone(), null.clone()],
+            tail: CompoundTail::Unbounded,
+        },
+        CompoundRange {
+            eq_prefix: std::slice::from_ref(&nan),
+            tail: CompoundTail::Eq(&null),
+        },
+        CompoundRange {
+            eq_prefix: std::slice::from_ref(&active),
+            tail: CompoundTail::Range {
+                lower: Some((&null, true)),
+                upper: Some((&nan, true)),
+            },
+        },
+    ] {
+        assert!(matches!(
+            scan(range),
+            Err(EngineError::UnscannableBound { .. })
+        ));
+    }
+    txn.rollback().unwrap();
+}
+
+/// A single-field scan bounded by NaN — `Eq`, either range bound, or both — and
+/// an equality cursor on NaN yield nothing instead of erroring (#69). The index
+/// holds a NaN document too; it has no entry, so nothing can surface it. A null
+/// bound beside a NaN one still errors.
+#[test]
+fn scan_index_nan_bound_is_empty() {
+    let engine = engine();
+    let txn = engine.begin(false).unwrap();
+    txn.create_collection(DEFAULT_CF, "c", &Default::default())
+        .unwrap();
+    txn.create_index(DEFAULT_CF, "c", "x").unwrap();
+    let handle = txn.collection(DEFAULT_CF, "c").unwrap();
+    txn.put(&handle, &bson::rawdoc! { "_id": "nan", "x": f64::NAN })
+        .unwrap();
+    for (id, x) in [("a", 1i32), ("b", 2), ("c", 3)] {
+        txn.put(&handle, &bson::rawdoc! { "_id": id, "x": x })
+            .unwrap();
+    }
+    txn.commit().unwrap();
+
+    let txn = engine.begin(true).unwrap();
+    let handle = txn.collection(DEFAULT_CF, "c").unwrap();
+    let nan = bson::Bson::Double(f64::NAN);
+    let two = bson::Bson::Int32(2);
+    let null = bson::Bson::Null;
+    let count = |range: IndexRange<'_>, reverse: bool| {
+        txn.scan_index(&handle, "x", range, reverse)
+            .map(|it| it.collect::<Result<Vec<_>, _>>().unwrap().len())
+    };
+    assert_eq!(count(IndexRange::Full, false).unwrap(), 3); // sanity
+
+    for reverse in [false, true] {
+        assert_eq!(count(IndexRange::Eq(&nan), reverse).unwrap(), 0);
+        for incl in [false, true] {
+            let ranges = [
+                (Some((&nan, incl)), None),
+                (None, Some((&nan, incl))),
+                (Some((&nan, incl)), Some((&nan, incl))),
+                (Some((&two, incl)), Some((&nan, incl))),
+                (Some((&nan, incl)), Some((&two, incl))),
+            ];
+            for (lower, upper) in ranges {
+                assert_eq!(
+                    count(IndexRange::Range { lower, upper }, reverse).unwrap(),
+                    0
+                );
+            }
+        }
+
+        let mut cursor = txn.open_index_cursor(&handle, "x", &nan, reverse).unwrap();
+        assert!(cursor.peek().is_none());
+        cursor.advance().unwrap();
+        cursor.seek(b"anything").unwrap();
+        assert!(cursor.peek().is_none());
+    }
+
+    for (lower, upper) in [
+        (Some((&null, true)), Some((&nan, true))),
+        (Some((&nan, true)), Some((&null, true))),
+    ] {
+        assert!(matches!(
+            count(IndexRange::Range { lower, upper }, false),
+            Err(EngineError::UnscannableBound { .. })
+        ));
+    }
+    txn.rollback().unwrap();
+}
+
 #[test]
 fn compound_index_lists_joined_identity() {
     let engine = compound_orders();

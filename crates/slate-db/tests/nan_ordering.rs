@@ -636,24 +636,16 @@ fn sql_ids(db: &Database<MemoryStore>, pred: &str) -> Result<Vec<String>, String
     Ok(out)
 }
 
-type Want = Result<&'static [&'static str], ()>;
+type Want = &'static [&'static str];
 
 const ALL: &[&str] = &["missing", "nan", "ninf", "null", "one"];
 const DEFINED: &[&str] = &["nan", "ninf", "null", "one"];
 const NONE: &[&str] = &[];
-/// A NaN range bound on an indexed field is rejected at plan time, while the
-/// same query unindexed returns no rows. That predates #67 and is pinned here
-/// only so the ordering change provably leaves it alone.
-const NAN_BOUND_ERR: &str = "cannot scan index `v` for a NaN bound";
-
+/// The index columns match the unindexed ones: a NaN bound on an indexed field
+/// scans nothing, as the same query unindexed returns nothing (#69;
+/// `nan_index_bound.rs` covers it fully).
 fn check(got: Result<Vec<String>, String>, want: Want, ctx: &str) {
-    match want {
-        Ok(ids) => assert_eq!(got, Ok(strs(ids)), "{ctx}"),
-        Err(()) => match got {
-            Err(e) => assert!(e.contains(NAN_BOUND_ERR), "{ctx}: {e}"),
-            Ok(rows) => panic!("{ctx}: expected the NaN-bound error, got {rows:?}"),
-        },
-    }
+    assert_eq!(got, Ok(strs(want)), "{ctx}");
 }
 
 #[test]
@@ -661,30 +653,30 @@ fn where_with_nan_is_unchanged_find() {
     let nan = f64::NAN;
     // (filter, unindexed, indexed)
     let cases: Vec<(Document, Want, Want)> = vec![
-        (doc! { "v": nan }, Ok(NONE), Ok(NONE)),
-        (doc! { "v": { "$eq": nan } }, Ok(NONE), Ok(NONE)),
-        (doc! { "v": { "$ne": nan } }, Ok(ALL), Ok(ALL)),
-        (doc! { "v": { "$lt": nan } }, Ok(NONE), Err(())),
-        (doc! { "v": { "$lte": nan } }, Ok(NONE), Err(())),
-        (doc! { "v": { "$gt": nan } }, Ok(NONE), Err(())),
-        (doc! { "v": { "$gte": nan } }, Ok(NONE), Err(())),
-        (doc! { "v": { "$in": [nan] } }, Ok(NONE), Ok(NONE)),
-        (doc! { "v": { "$nin": [nan] } }, Ok(ALL), Ok(ALL)),
-        (doc! { "v": { "$gt": 0 } }, Ok(&["one"]), Ok(&["one"])),
+        (doc! { "v": nan }, NONE, NONE),
+        (doc! { "v": { "$eq": nan } }, NONE, NONE),
+        (doc! { "v": { "$ne": nan } }, ALL, ALL),
+        (doc! { "v": { "$lt": nan } }, NONE, NONE),
+        (doc! { "v": { "$lte": nan } }, NONE, NONE),
+        (doc! { "v": { "$gt": nan } }, NONE, NONE),
+        (doc! { "v": { "$gte": nan } }, NONE, NONE),
+        (doc! { "v": { "$in": [nan] } }, NONE, NONE),
+        (doc! { "v": { "$nin": [nan] } }, ALL, ALL),
+        (doc! { "v": { "$gt": 0 } }, &["one"], &["one"]),
         (
             doc! { "v": { "$lt": 2 } },
-            Ok(&["ninf", "one"]),
-            Ok(&["ninf", "one"]),
+            &["ninf", "one"],
+            &["ninf", "one"],
         ),
         (
             doc! { "v": { "$gte": f64::NEG_INFINITY } },
-            Ok(&["ninf", "one"]),
-            Ok(&["ninf", "one"]),
+            &["ninf", "one"],
+            &["ninf", "one"],
         ),
         (
             doc! { "v": { "$ne": 1 } },
-            Ok(&["missing", "nan", "ninf", "null"]),
-            Ok(&["missing", "nan", "ninf", "null"]),
+            &["missing", "nan", "ninf", "null"],
+            &["missing", "nan", "ninf", "null"],
         ),
     ];
     for (filter, unindexed, indexed) in cases {
@@ -703,38 +695,34 @@ fn where_with_nan_is_unchanged_find() {
 fn where_with_nan_is_unchanged_sql() {
     // (predicate, unindexed, indexed)
     let cases: Vec<(&str, Want, Want)> = vec![
-        ("c.v = NaN", Ok(NONE), Err(())),
-        ("c.v != NaN", Ok(DEFINED), Ok(DEFINED)),
-        ("c.v <> NaN", Ok(DEFINED), Ok(DEFINED)),
-        ("c.v < NaN", Ok(NONE), Err(())),
-        ("c.v <= NaN", Ok(NONE), Err(())),
-        ("c.v > NaN", Ok(NONE), Err(())),
-        ("c.v >= NaN", Ok(NONE), Err(())),
-        ("c.v IN (NaN)", Ok(NONE), Err(())),
-        ("NOT (c.v = NaN)", Ok(DEFINED), Ok(DEFINED)),
+        ("c.v = NaN", NONE, NONE),
+        ("c.v != NaN", DEFINED, DEFINED),
+        ("c.v <> NaN", DEFINED, DEFINED),
+        ("c.v < NaN", NONE, NONE),
+        ("c.v <= NaN", NONE, NONE),
+        ("c.v > NaN", NONE, NONE),
+        ("c.v >= NaN", NONE, NONE),
+        ("c.v IN (NaN)", NONE, NONE),
+        ("NOT (c.v = NaN)", DEFINED, DEFINED),
         // NaN is not even equal to itself in WHERE.
         (
             "c.v = c.v",
-            Ok(&["ninf", "null", "one"]),
-            Ok(&["ninf", "null", "one"]),
+            &["ninf", "null", "one"],
+            &["ninf", "null", "one"],
         ),
-        ("c.v > 0", Ok(&["one"]), Ok(&["one"])),
-        ("c.v < 2", Ok(&["ninf", "one"]), Ok(&["ninf", "one"])),
-        (
-            "c.v >= -Infinity",
-            Ok(&["ninf", "one"]),
-            Ok(&["ninf", "one"]),
-        ),
-        ("c.v <= -Infinity", Ok(&["ninf"]), Ok(&["ninf"])),
+        ("c.v > 0", &["one"], &["one"]),
+        ("c.v < 2", &["ninf", "one"], &["ninf", "one"]),
+        ("c.v >= -Infinity", &["ninf", "one"], &["ninf", "one"]),
+        ("c.v <= -Infinity", &["ninf"], &["ninf"]),
         (
             "c.v BETWEEN -Infinity AND 2",
-            Ok(&["ninf", "one"]),
-            Ok(&["ninf", "one"]),
+            &["ninf", "one"],
+            &["ninf", "one"],
         ),
         (
             "c.v != 1",
-            Ok(&["nan", "ninf", "null"]),
-            Ok(&["nan", "ninf", "null"]),
+            &["nan", "ninf", "null"],
+            &["nan", "ninf", "null"],
         ),
     ];
     for (pred, unindexed, indexed) in cases {
