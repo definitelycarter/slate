@@ -154,13 +154,13 @@ pub trait Transaction {
     ///
     /// **Call it before the transaction's first read or write.** Setting the
     /// level the transaction already has is always `Ok` and changes nothing.
-    /// Changing it after a read or write is backend-dependent, so portable code
-    /// shouldn't: RocksDB fixes the level when the transaction begins and
-    /// returns [`StoreError::DurabilityAfterUse`] rather than restart the
-    /// transaction (which would drop its staged writes and move its read
-    /// snapshot); the transaction is left as it was. redb applies the level at
-    /// commit, so it accepts the change and keeps everything staged. To choose
-    /// the level up front, prefer [`Store::begin_with_durability`].
+    /// Changing it after a read or write returns
+    /// [`StoreError::DurabilityAfterUse`] and leaves the transaction as it was.
+    /// RocksDB fixes the level when the transaction begins, so it can't change
+    /// it without restarting the transaction (dropping its staged writes and
+    /// moving its read snapshot); redb could, but refuses too, so code behaves
+    /// the same on both. To choose the level up front, prefer
+    /// [`Store::begin_with_durability`].
     ///
     /// The default implementation does nothing — appropriate for ephemeral
     /// backends (`MemoryStore`) where every commit is equally non-durable.

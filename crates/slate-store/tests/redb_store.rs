@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use slate_store::{BackupStore, Durability, RedbStore, Store, Transaction};
+use slate_store::{BackupStore, Durability, RedbStore, Store, StoreError, Transaction};
 
 fn temp_store() -> (RedbStore, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -1058,17 +1058,28 @@ fn set_durability_after_begin_commits() {
     );
 }
 
-/// redb applies the level at commit, so changing it after a `put` is accepted
-/// and keeps the put (unlike RocksDB, which refuses; see #96).
+/// A level other than the store's default, so a change is a real change.
+fn other_level(store: &RedbStore) -> Durability {
+    match store.default_durability() {
+        Durability::Strict => Durability::Relaxed,
+        _ => Durability::Strict,
+    }
+}
+
+/// Changing the level after a `put` is refused, as on RocksDB (#96), and the
+/// transaction keeps its write and its original level.
 #[test]
-fn set_durability_after_put_keeps_write() {
+fn set_durability_after_put_errors_and_keeps_write() {
     let (store, _dir) = temp_store();
     let mut txn = store.begin(false).unwrap();
     let cf = txn.cf(CF).unwrap();
     txn.put(&cf, b"a", b"b").unwrap();
-    txn.set_durability(Durability::Strict).unwrap();
-    // Same level again is a no-op.
-    txn.set_durability(Durability::Strict).unwrap();
+    assert!(matches!(
+        txn.set_durability(other_level(&store)),
+        Err(StoreError::DurabilityAfterUse)
+    ));
+    // The level it already has is always fine.
+    txn.set_durability(store.default_durability()).unwrap();
     txn.commit().unwrap();
 
     let txn = store.begin(true).unwrap();
@@ -1077,6 +1088,28 @@ fn set_durability_after_put_keeps_write() {
         txn.get(&cf, b"a").unwrap().as_deref(),
         Some(b"b".as_slice())
     );
+}
+
+/// A read counts as use too.
+#[test]
+fn set_durability_after_read_errors() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin(false).unwrap();
+    let cf = txn.cf(CF).unwrap();
+    assert_eq!(txn.get(&cf, b"a").unwrap(), None);
+    assert!(matches!(
+        txn.set_durability(other_level(&store)),
+        Err(StoreError::DurabilityAfterUse)
+    ));
+}
+
+/// Looking up a column family is not a read of data: the level can still change.
+#[test]
+fn set_durability_after_cf_lookup_is_ok() {
+    let (store, _dir) = temp_store();
+    let mut txn = store.begin(false).unwrap();
+    let _cf = txn.cf(CF).unwrap();
+    txn.set_durability(other_level(&store)).unwrap();
 }
 
 /// A read-only transaction makes no durability promise: a no-op `Ok`.

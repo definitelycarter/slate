@@ -18,8 +18,9 @@ pub enum StoreError {
     /// asked for a different level after the transaction had already read or
     /// written. A backend that fixes the level when the transaction begins
     /// (RocksDB) can only apply a new one by starting over, which would drop
-    /// the staged writes and move the read snapshot, so it refuses instead.
-    /// The transaction is unchanged and still usable at its original level.
+    /// the staged writes and move the read snapshot, so it refuses instead;
+    /// redb refuses too, so the backends agree. The transaction is unchanged
+    /// and still usable at its original level.
     DurabilityAfterUse,
     Storage(String),
 }

@@ -198,8 +198,9 @@ What shipped, and how the open questions were decided.
 
   *Later change (#96):* `set_durability` now returns `Result<(), StoreError>`.
   Re-creating the inner txn after a read or write dropped staged writes, so
-  RocksDB now returns `StoreError::DurabilityAfterUse` once the transaction has
-  been used. See [Storage](../architecture-storage.md#transaction-trait).
+  RocksDB and redb now return `StoreError::DurabilityAfterUse` once the
+  transaction has been used (redb could accept it, but refuses so the backends
+  agree). See [Storage](../architecture-storage.md#transaction-trait).
 - **`repair()` shipped alongside `verify()`.** The RFC called `repair` the
   "natural follow-on"; it was small enough to land now. It reuses the encoding
   migration's reindex routine for `i` entries and re-derives `u` slots from the

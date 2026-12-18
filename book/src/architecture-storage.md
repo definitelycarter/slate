@@ -71,7 +71,7 @@ pub trait Transaction {
 }
 ```
 
-`set_durability` overrides the store's default level for this transaction's commit. Call it before the transaction's first read or write, or choose the level up front with `Store::begin_with_durability`. Asking for the level the transaction already has is always `Ok`. Changing it later depends on the backend: RocksDB fixes the level when the transaction begins, and swapping it would mean starting a new inner transaction that drops the staged writes and moves the read snapshot, so it returns `StoreError::DurabilityAfterUse` and leaves the transaction as it was. redb applies the level at commit and accepts the change. `MemoryStore` ignores it. Read-only transactions treat it as a no-op on every backend. `slate-db` never calls it; it begins with the level it wants.
+`set_durability` overrides the store's default level for this transaction's commit. Call it before the transaction's first read or write, or choose the level up front with `Store::begin_with_durability`. Asking for the level the transaction already has is always `Ok`. Changing it after a read or write returns `StoreError::DurabilityAfterUse` and leaves the transaction as it was. RocksDB has to refuse: it fixes the level when the transaction begins, and swapping it would mean starting a new inner transaction that drops the staged writes and moves the read snapshot. redb applies the level at commit and could accept the change, but refuses too, so code that works on one backend works on the other. `MemoryStore` ignores it. Read-only transactions treat it as a no-op on every backend. `slate-db` never calls it; it begins with the level it wants.
 
 ### BackupStore Trait
 
