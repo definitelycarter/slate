@@ -307,17 +307,29 @@ A dump is a directory:
 
 ```
 dump/
-  manifest.bson            ← versioned collection definitions (format v2)
-  <cf>.<collection>.bson   ← one streamed document file per collection (concatenated raw BSON)
+  manifest.bson   ← versioned collection definitions (format v3)
+  0001.bson       ← one streamed document file per collection (concatenated raw BSON),
+  0002.bson         named by the manifest in manifest order
 ```
 
-File names are not escaped, so a `.` in a column-family or collection name can
-make two collections share a file: cf `a.b` + collection `c` and cf `a` +
-collection `b.c` both write `a.b.c.bson`. The export still succeeds, but the
-second file overwrites the first, and import then loads the surviving
-collection's documents into both. Names are not checked for path separators
-either, so a name containing `../` writes outside the dump directory. Avoid such
-names when exporting ([#85](https://github.com/definitelycarter/slate/issues/85)).
+Stream file names are generated and recorded in each collection's definition
+(`CollectionDef::file`), never derived from the cf and collection names. Those
+names are unrestricted, so the old `<cf>.<collection>.bson` rule let two
+collections share a file (cf `a.b` + `c` and cf `a` + `b.c`) and let a name such
+as `/../x` write outside the dump directory. Import checks every stream name before
+it writes anything: each must be a plain file name inside the dump directory, and
+no two may name the same file. That covers the same name, and two names the file
+system stores as one file (`A.bson` and `a.bson` on a case-insensitive file system,
+or hard links). On unix this is decided by device and inode, so a dump made on a
+case-sensitive file system with collections `Users` and `users` still imports;
+elsewhere names are compared without case.
+
+Dump files are never read or written through a link. Import refuses a manifest or
+stream file that is a symbolic link (or any other non-regular file), before it
+writes anything. Export removes whatever entry already has a file's name and
+creates the file with `create_new`, which fails rather than follow a link planted
+in between, so a link left in the target directory cannot redirect a write outside
+it.
 
 `export` walks each collection through a read-only snapshot and streams native raw
 BSON. `import` recreates collections from the manifest, reloads documents, and
@@ -338,13 +350,20 @@ trigger blocks writes, as for any unresolved binding). For a collection the impo
 creates, bindings are recreated after its documents load, so those documents are
 not re-validated and triggers do not re-fire. An existing target collection is
 reused as is: the manifest's definition and bindings are not applied, and the
-collection's own validators and triggers run on the imported documents. Version-1 dumps (index identities + unique subset only) still import.
+collection's own validators and triggers run on the imported documents. Version-2 dumps (stream files named `<cf>.<collection>.bson`) and
+version-1 dumps (index identities + unique subset only, same naming) still import;
+import derives their stream names with the old rule and refuses the manifest if two
+derived names match or one would leave the dump directory, since such a dump cannot
+hold each collection's documents.
 
-Scope is whole-DB or per-collection in both directions. `OnCollision::Error` (default) /
-`Overwrite` / `Skip` decides what happens to a document whose primary key already exists.
-`Skip` covers only that collision: a document that clashes with an existing one on a
-unique index still fails with `UniqueViolation` and aborts the import
-([#97](https://github.com/definitelycarter/slate/issues/97)). The BSON
+Scope is whole-DB or per-collection in both directions. On an existing target, a
+dumped document collides when its primary key is already there or a unique index
+already holds one of its values for another document. `OnCollision::Error`
+(default) aborts the import on either. `Overwrite` upserts by primary key, but a
+unique value held by a different document still aborts the import (that document
+is not replaced). `Skip` skips the dumped document on either collision; it is
+checked before any trigger runs for it, so a skipped document writes nothing. An
+abort rolls back the whole import, which runs in one transaction. The BSON
 canonical format is lossless — ObjectId, DateTime, and Decimal128 survive a
 round-trip. Public types (`Manifest`, `CollectionDef`, `IndexDef`, `BindingDef`, `ExportOptions`,
 `ImportOptions`, `ExportReport`, `ImportReport`, `OnCollision`) are re-exported

@@ -276,11 +276,10 @@ slate> .import /tmp/dump
 document's `_id` already exists.
 
 A dump is a directory holding a `manifest.bson` (the collection definitions) plus
-one `<cf>.<collection>.bson` document-stream file per collection. The format is
+one document-stream file per collection (`0001.bson`, `0002.bson`, …; the manifest
+records which file holds which collection). The format is
 **BSON canonical and lossless** — ObjectId, DateTime, and Decimal128 all survive a
-round-trip whatever the source looked like (but see
-[#85](https://github.com/definitelycarter/slate/issues/85): a `.` in a column-family
-or collection name can make two collections share a dump file). The JSON/JSONL `.seed` path keeps them
+round-trip whatever the source looked like. The JSON/JSONL `.seed` path keeps them
 only when the input uses MongoDB extended JSON (`$oid`, `$date`,
 `$numberDecimal`); plain JSON has no way to express them. Indexes are
 not stored in the dump; `.import` **rebuilds them from the records**, so the

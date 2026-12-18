@@ -62,8 +62,9 @@ A logical dump is **catalog + document streams**, not bytes:
 
 ```
 dump/
-  manifest.bson      ← collections, indexes (+options), pk_path, ttl_path, bindings
-  <cf>.<collection>.bson   ← one streamed document-per-record file per collection
+  manifest.bson      ← collections, indexes (+options), pk_path, ttl_path, bindings,
+                       and each collection's stream file name
+  0001.bson          ← one streamed document-per-record file per collection
 ```
 
 The manifest lets import *recreate* each collection with its full definition, then
@@ -125,9 +126,9 @@ they're flagged on export).
   `BindingDef`, `ExportOptions`, `ImportOptions`, `ExportReport`, `ImportReport`,
   `OnCollision`.
 - **Dump layout:** a directory holding `manifest.bson` (versioned collection
-  definitions, see [Manifest schema](#manifest-schema)) plus one
-  `<cf>.<collection>.bson` document-stream file per collection (concatenated
-  native raw BSON).
+  definitions, see [Manifest schema](#manifest-schema)) plus one document-stream
+  file per collection (concatenated native raw BSON), named `0001.bson`,
+  `0002.bson`, … in manifest order. The manifest records each collection's file.
 - **Index rebuild on import:** index *entries* are never dumped. Import recreates
   collections from the manifest, reloads documents, and rebuilds indexes from the
   records — the same "records are the source of truth" contract as repair and the
@@ -135,7 +136,11 @@ they're flagged on export).
   which is what makes this the headline **cross-backend migration** path
   (redb→RocksDB round-trip test).
 - **Scope:** whole-DB and per-collection, both directions.
-- **Collision modes:** `OnCollision::Error` (default) / `Overwrite` / `Skip`.
+- **Collision modes:** `OnCollision::Error` (default) / `Overwrite` / `Skip`. A
+  collision is a primary key already present or a unique-index value already held
+  by another document. `Error` aborts on either; `Overwrite` upserts by primary
+  key and aborts on a unique value held by a different document; `Skip` skips the
+  dumped document on either, before any trigger runs for it.
 - **Fidelity:** the BSON canonical format is lossless — ObjectId, DateTime, and
   Decimal128 all survive a round-trip.
 - **CLI:** `.export <dir>` and `.import <dir>` (whole-DB; the whole argument is the
@@ -143,12 +148,13 @@ they're flagged on export).
 
 ### Manifest schema
 
-The manifest is `{ version, collections: [CollectionDef] }`. **Version 2** (current)
+The manifest is `{ version, collections: [CollectionDef] }`. **Version 3** (current)
 records each collection's full definition:
 
 | Field | Contents |
 |---|---|
 | `cf`, `name`, `pk_path`, `ttl_path` | Collection identity and key paths. |
+| `file` | The collection's document-stream file in the dump directory (`0001.bson`, …). Import requires a plain file name and a regular file (never a link), and refuses two collections (or a collection and the manifest) whose files are one file on disk. |
 | `indexes` | `[{ fields: [..], unique }]` — every secondary index. `fields` lists the components in key order, so a compound index is explicit rather than a joined identity. Includes the TTL path's index, which import skips (the collection recreates it). |
 | `vector_indexes` | `[{ path, dims, metric, dtype }]` — every flat vector index with its full options (`Float32` / `Float16` / `Int8`). |
 | `validators`, `triggers`, `functions` | `[{ name, func }]` — bindings by name to a native function. |
@@ -163,11 +169,20 @@ Bindings are created after the collection's documents load, so the dumped
 documents are restored as data: validators do not re-judge them and triggers do not
 re-fire.
 
+**Version 2** dumps carried the same definition without `file`: each stream was
+named `<cf>.<collection>.bson`. Collection names are unrestricted, so that rule
+could give two collections one file (cf `a.b` + `c` and cf `a` + `b.c`; the second
+overwrote the first and import loaded its documents into both) or place a file
+outside the dump directory (cf `.` + `/../x`). Version 2 dumps still import with
+the old rule, but import refuses one whose derived names collide or leave the dump
+directory, before it writes anything.
+
 **Version 1** dumps recorded only `indexes` (identities, compound ones joined with
 `\x01`) and `unique_indexes`. They still import: each identity is split back into
 its components. Version 1 never carried vector indexes or bindings, so those are
 absent after importing such a dump — re-export from the source with a current
-build to capture them. Any other version is rejected.
+build to capture them. Their stream names follow the version-2 rule and get the
+same check. Any other version is rejected.
 
 > **Fixed in format v2.** Version 1 silently dropped vector indexes (a kNN query
 > on the imported database fell back to a full scan and dimensionality was no

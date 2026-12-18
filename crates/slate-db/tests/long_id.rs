@@ -11,8 +11,8 @@
 use bson::{doc, rawdoc};
 use slate_db::v2::{IndexOptions, TriggerFunction};
 use slate_db::{
-    DEFAULT_CF, Database, DatabaseBuilder, DbError, ExportOptions, ImportOptions, OnCollision,
-    TriggerCtx,
+    DEFAULT_CF, Database, DatabaseBuilder, DbError, ExportOptions, ImportOptions, Manifest,
+    OnCollision, TriggerCtx,
 };
 use slate_store::{MemoryStore, RedbStore, Store};
 
@@ -320,7 +320,16 @@ fn an_id_past_the_limit_is_rejected_on_import() {
         let dump = tempfile::tempdir().unwrap();
         src.export(dump.path(), ExportOptions::default()).unwrap();
 
-        let stream = dump.path().join(format!("{DEFAULT_CF}.{COLL}.bson"));
+        let manifest: Manifest = bson::deserialize_from_slice(
+            &std::fs::read(dump.path().join("manifest.bson")).unwrap(),
+        )
+        .unwrap();
+        let def = manifest
+            .collections
+            .iter()
+            .find(|c| c.cf == DEFAULT_CF && c.name == COLL)
+            .unwrap();
+        let stream = dump.path().join(&def.file);
         let long = bson::RawDocumentBuf::try_from(
             &doc! { "_id": id_of(MAX + 1), "name": "long", "email": "a@x" },
         )

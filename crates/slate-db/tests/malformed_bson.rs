@@ -242,7 +242,7 @@ fn import_of_dump_with_malformed_nested_doc_is_error() {
         .find(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(&format!("{COLLECTION}.bson")))
+                .is_some_and(|n| n != "manifest.bson")
         })
         .unwrap();
     let mut bytes = std::fs::read(&stream).unwrap();

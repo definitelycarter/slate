@@ -418,7 +418,42 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         }
     }
 
+    /// Check `changes`, then write them. The unique-slot check runs before any
+    /// write, so a [`EngineError::UniqueViolation`] leaves nothing behind.
     pub(crate) fn apply_index_changes(
+        &self,
+        handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
+        changes: &IndexChanges,
+    ) -> Result<(), EngineError> {
+        self.check_unique_puts(handle, changes)?;
+        self.write_index_changes(handle, changes)
+    }
+
+    /// Fail if any unique slot `changes` would take is already owned by a
+    /// *different* document — including one whose owner has expired but not
+    /// yet been purged (we intentionally fail rather than steal the slot). A
+    /// slot already owned by this document is idempotent. Two concurrent
+    /// inserts of the same value write the same `u` key and collide as a
+    /// write-write conflict at commit, so this in-snapshot check need only
+    /// catch already-visible duplicates. Reads only.
+    fn check_unique_puts(
+        &self,
+        handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
+        changes: &IndexChanges,
+    ) -> Result<(), EngineError> {
+        for (key, value) in &changes.unique_puts {
+            if let Some(existing) = self.txn.get(handle.cf(), key)?
+                && existing != *value
+            {
+                return Err(unique_violation(handle.name(), key, &existing));
+            }
+        }
+        Ok(())
+    }
+
+    /// Write `changes`, which [`check_unique_puts`](Self::check_unique_puts)
+    /// has already passed.
+    fn write_index_changes(
         &self,
         handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
         changes: &IndexChanges,
@@ -437,28 +472,76 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         }
 
         // Unique-index entries. Deletes are blind — a `u` slot is owned by
-        // exactly one document, so nothing else can have taken it. Process them
-        // before puts so a value moved within this document frees its old slot
-        // first.
+        // exactly one document, so nothing else can have taken it. The keys a
+        // write frees and the keys it takes are disjoint (the diff cancels a
+        // key on both sides), so freeing first changes nothing the check saw.
         for key in &changes.unique_deletes {
             self.txn.delete(handle.cf(), key)?;
         }
-        // Puts must pass a collision check. Any present slot owned by a
-        // *different* document is a violation — including one whose owner has
-        // expired but not yet been purged (we intentionally fail rather than
-        // steal the slot). A slot already owned by this document is idempotent.
-        // Two concurrent inserts of the same value write the same `u` key and
-        // collide as a write-write conflict at commit, so this in-snapshot check
-        // need only catch already-visible duplicates.
         for (key, value) in &changes.unique_puts {
-            if let Some(existing) = self.txn.get(handle.cf(), key)?
-                && existing != *value
-            {
-                return Err(unique_violation(handle.name(), key, &existing));
-            }
             self.txn.put(handle.cf(), key, value)?;
         }
         Ok(())
+    }
+
+    /// Everything [`put_nx`](EngineTransaction::put_nx) decides before it
+    /// writes: the primary key is free (a live record with the same key is a
+    /// [`EngineError::DuplicateKey`]) and no unique slot the document needs is
+    /// owned by another document (an [`EngineError::UniqueViolation`]).
+    /// Reads only.
+    fn prepare_put_nx(
+        &self,
+        handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
+        doc: &RawDocument,
+    ) -> Result<PreparedPut<'static>, EngineError> {
+        let doc_id = self.extract_pk(handle, doc)?;
+
+        validate_raw_document(doc)?;
+
+        let encoded_key = Key::encode_record_key(handle.name(), &doc_id)?;
+        let old_data = self.txn.get(handle.cf(), &encoded_key)?;
+
+        if let Some(ref data) = old_data
+            && !Record::is_expired(data, self.now_millis)
+        {
+            return Err(EngineError::DuplicateKey(doc_id.to_string()));
+        }
+
+        let record = Record::encoder()
+            .with_ttl_at_path(handle.ttl_path())
+            .encode(doc);
+
+        let changes = IndexDiff::new(&record, &doc_id)
+            .with_old_record(old_data.as_deref())
+            .with_property_paths(handle.indexes())
+            .with_unique_property_paths(handle.unique_indexes())
+            .with_property_path(handle.ttl_path())
+            .diff(handle.name())?;
+        self.check_unique_puts(handle, &changes)?;
+
+        Ok(PreparedPut {
+            doc_id,
+            encoded_key,
+            record,
+            changes,
+        })
+    }
+
+    /// Check whether [`put_nx`](EngineTransaction::put_nx) of `doc` would
+    /// collide, without writing anything: `Ok(())` if the insert is clear,
+    /// [`EngineError::DuplicateKey`] if a live document has the same primary
+    /// key, [`EngineError::UniqueViolation`] if a unique index already holds
+    /// one of its values for another document. Other errors (a missing primary
+    /// key, a malformed document) are the ones `put_nx` would return.
+    ///
+    /// Lets a caller skip a colliding document before running anything that
+    /// writes on its behalf, such as before-insert triggers.
+    pub fn check_insert(
+        &self,
+        handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
+        doc: &RawDocument,
+    ) -> Result<(), EngineError> {
+        self.prepare_put_nx(handle, doc).map(drop)
     }
 
     /// Bring the vector indexes in sync with a written document.
@@ -505,6 +588,15 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         }
         Ok(())
     }
+}
+
+/// A document [`KvTransaction::prepare_put_nx`] has cleared for insertion: its
+/// key, encoded record and the index changes to write.
+struct PreparedPut<'v> {
+    doc_id: BsonValue<'v>,
+    encoded_key: Vec<u8>,
+    record: Record,
+    changes: IndexChanges,
 }
 
 /// Build a [`EngineError::UniqueViolation`] from the colliding `u` key and the
@@ -604,31 +696,14 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
         handle: &CollectionHandle<Self::Cf>,
         doc: &RawDocument,
     ) -> Result<(), EngineError> {
-        let doc_id = self.extract_pk(handle, doc)?;
+        let PreparedPut {
+            doc_id,
+            encoded_key,
+            record,
+            changes,
+        } = self.prepare_put_nx(handle, doc)?;
 
-        validate_raw_document(doc)?;
-
-        let encoded_key = Key::encode_record_key(handle.name(), &doc_id)?;
-        let old_data = self.txn.get(handle.cf(), &encoded_key)?;
-
-        if let Some(ref data) = old_data
-            && !Record::is_expired(data, self.now_millis)
-        {
-            return Err(EngineError::DuplicateKey(doc_id.to_string()));
-        }
-
-        let record = Record::encoder()
-            .with_ttl_at_path(handle.ttl_path())
-            .encode(doc);
-
-        let changes = IndexDiff::new(&record, &doc_id)
-            .with_old_record(old_data.as_deref())
-            .with_property_paths(handle.indexes())
-            .with_unique_property_paths(handle.unique_indexes())
-            .with_property_path(handle.ttl_path())
-            .diff(handle.name())?;
-
-        self.apply_index_changes(handle, &changes)?;
+        self.write_index_changes(handle, &changes)?;
         self.maintain_vector_indexes_on_put(handle, &doc_id, doc, record.ttl_millis())?;
         self.txn.put(handle.cf(), &encoded_key, record.as_bytes())?;
 

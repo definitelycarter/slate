@@ -1059,6 +1059,103 @@ fn unique_index_rejects_duplicate_value() {
     txn.rollback().unwrap();
 }
 
+/// `users` with unique `email` and `handle` and a plain `city` index, holding
+/// `{_id: "owner", email: "taken@x", handle: "taken"}`, committed.
+fn users_with_owner(engine: &KvEngine<MemoryStore>) {
+    let txn = engine.begin(false).unwrap();
+    users_with_unique_email(&txn);
+    txn.create_index_with_options(DEFAULT_CF, "users", "handle", &unique())
+        .unwrap();
+    txn.create_index(DEFAULT_CF, "users", "city").unwrap();
+    let handle = txn.collection(DEFAULT_CF, "users").unwrap();
+    txn.put_nx(
+        &handle,
+        &bson::rawdoc! { "_id": "owner", "email": "taken@x", "handle": "taken" },
+    )
+    .unwrap();
+    txn.commit().unwrap();
+}
+
+#[test]
+fn unique_violation_on_a_later_index_writes_nothing() {
+    // The clash is on `handle`; `email` and `city` come first and are free. A
+    // failed put/put_nx must not leave their entries behind.
+    let engine = engine();
+    users_with_owner(&engine);
+    let txn = engine.begin(false).unwrap();
+    let handle = txn.collection(DEFAULT_CF, "users").unwrap();
+    let doc = bson::rawdoc! { "_id": "new", "email": "free@x", "handle": "taken", "city": "Oslo" };
+    let err = txn.put_nx(&handle, &doc).unwrap_err();
+    assert!(
+        matches!(err, EngineError::UniqueViolation { .. }),
+        "{err:?}"
+    );
+    let err = txn.put(&handle, &doc).unwrap_err();
+    assert!(
+        matches!(err, EngineError::UniqueViolation { .. }),
+        "{err:?}"
+    );
+    txn.commit().unwrap();
+
+    let report = engine.verify(DEFAULT_CF, "users").unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    // The `email` slot it would have taken is still free.
+    let txn = engine.begin(false).unwrap();
+    let handle = txn.collection(DEFAULT_CF, "users").unwrap();
+    txn.put_nx(
+        &handle,
+        &bson::rawdoc! { "_id": "other", "email": "free@x" },
+    )
+    .unwrap();
+    txn.rollback().unwrap();
+}
+
+#[test]
+fn check_insert_reports_collisions_without_writing() {
+    let engine = engine();
+    users_with_owner(&engine);
+    let txn = engine.begin(false).unwrap();
+    let handle = txn.collection(DEFAULT_CF, "users").unwrap();
+
+    let clear = bson::rawdoc! { "_id": "new", "email": "free@x", "city": "Oslo" };
+    txn.check_insert(&handle, &clear).unwrap();
+    let err = txn
+        .check_insert(
+            &handle,
+            &bson::rawdoc! { "_id": "owner", "email": "free@x" },
+        )
+        .unwrap_err();
+    assert!(matches!(err, EngineError::DuplicateKey(_)), "{err:?}");
+    let err = txn
+        .check_insert(
+            &handle,
+            &bson::rawdoc! { "_id": "new", "email": "free@x", "handle": "taken" },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::UniqueViolation { .. }),
+        "{err:?}"
+    );
+    // A missing primary key is the error put_nx would give, not a collision.
+    let err = txn
+        .check_insert(&handle, &bson::rawdoc! { "email": "free@x" })
+        .unwrap_err();
+    assert!(matches!(err, EngineError::InvalidDocument(_)), "{err:?}");
+
+    // Nothing was written: the clear document is still absent, and every
+    // check left the indexes as they were.
+    assert!(
+        txn.get(&handle, &RawBsonRef::String("new"))
+            .unwrap()
+            .is_none()
+    );
+    txn.commit().unwrap();
+    let report = engine.verify(DEFAULT_CF, "users").unwrap();
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    assert_eq!(report.records_checked, 1);
+    assert_eq!(report.unique_slots_checked, 2);
+}
+
 #[test]
 fn unique_index_allows_distinct_values() {
     let engine = engine();
