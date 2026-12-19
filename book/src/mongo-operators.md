@@ -51,8 +51,9 @@ As a special case, `{ "field": null }` also matches documents where the field is
 
 The value must be a scalar. A document or array value (an exact sub-document or
 array match in MongoDB) is a translation error, as is `{}`. A BSON regex value is
-compared as a value, not used as a pattern, so against a string field it matches
-nothing; use `$regex` for a pattern ([#94](https://github.com/definitelycarter/slate/issues/94)).
+a **pattern match**, as in MongoDB: `{ "name": /^prem/i }` means exactly
+`{ "name": { "$regex": "^prem", "$options": "i" } }` (see [`$regex`](#regex--options)).
+To match a stored regex value itself, use `$eq`.
 
 **On an indexed field.** A scalar index on `field` has no entry for a document
 whose `field` is an array, so the index alone can only answer the scalar half.
@@ -71,6 +72,9 @@ Explicit form of implicit equality (same `= OR ARRAY_CONTAINS` semantics):
 products
 { "category": { "$eq": "Furniture" } }
 ```
+Unlike the implicit form, `$eq` with a regex value compares by value: it
+matches a document whose stored field is that same regex (same pattern and
+options), or an array containing it.
 
 ### Comparison — `$gt`, `$gte`, `$lt`, `$lte`
 
@@ -142,10 +146,25 @@ a boolean. (Not available on explicit `.[]` array paths.)
 products
 { "name": { "$regex": "^Premium", "$options": "i" } }
 ```
-→ `REGEXMATCH(c.name, "(?i)^Premium")`. The options string (`i`, `m`, `s`, `x`) is
-folded into an inline regex flag group. `$regex` is exclusive — it cannot be
-combined with other operators in the same sub-document. A pattern (or option)
+→ `REGEXMATCH(c.name, "(?i)^Premium") OR ARRAY_ANY_REGEXMATCH(c.name, "(?i)^Premium")`.
+Like equality, a pattern matches a string field **or an array field with a
+matching string element** (MongoDB's rule); other types never match. The options
+string (`i`, `m`, `s`, `x`) is folded into an inline regex flag group. `$regex`
+also takes a BSON regex value (`{ "$regex": /^prem/i }`), whose options then
+stand in for `$options`; giving options both ways is an error. A bare regex value
+(`{ "name": /^Premium/i }`) is the same filter. `$regex` is exclusive — it cannot
+be combined with other operators in the same sub-document. A pattern (or option)
 the regex engine can't compile is an error, not a filter that matches nothing.
+
+**On an indexed field.** An anchored pattern with a literal prefix (`^Prem…`,
+no `i` flag) is index-shaped: it scans the prefix range of a scalar index and
+rechecks the pattern. As with equality, the scalar index has no entry for an
+array-valued document, so the prefix scan is used alone only while no
+document's field is an array; otherwise it is unioned with the same prefix scan
+of a `field.[]` element index if there is one, and the filter scans if not.
+
+A regex inside `$in`/`$nin` is still a translation error (MongoDB matches each as
+a pattern; Slate doesn't translate that yet).
 
 ### Logical — `$and`, `$or`
 
@@ -175,17 +194,19 @@ membership** and compiles to a form the planner can match against a `.[]` index:
 products
 { "tags.[]": "office" }
 ```
-matches any document whose `tags` array contains `"office"`. On an explicit `.[]`
-path only equality (`$eq`, `$in`) is supported — range, `$exists`, `$ne` and
-`$nin` are not.
+matches any document whose `tags` array contains `"office"`. A regex (bare or
+`$regex`) on a path that ends in `.[]` (`"tags.[]"`) matches an array with a
+matching string element — never a scalar — and can seek the `tags.[]` index for
+an anchored prefix; a `.[]` anywhere else in the path (`"items.[].sku"`) is a
+translation error for a regex. On an explicit `.[]` path, `$exists`, `$ne` and
+`$nin` are not supported.
 
 ### Unsupported operators
 
 Only the operators above are implemented. Others — including `$not`, `$nor`,
 `$elemMatch`, `$all`, `$type`, `$size`, `$mod` — currently return a translation
 error. Some MongoDB filter shapes are accepted but behave differently instead:
-dotted paths into arrays, range operators on array fields, and regex values (see
-above).
+dotted paths into arrays and range operators on array fields (see above).
 
 ## Update operators
 

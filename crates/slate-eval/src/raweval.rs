@@ -751,6 +751,11 @@ fn value_as_usize(v: &RawValue) -> Option<usize> {
     }
 }
 
+/// A three-valued boolean as a value: `None` is undefined.
+fn three_valued<'a>(b: Option<bool>) -> RawValue<'a> {
+    b.map_or(RawValue::Undefined, bool_value)
+}
+
 fn bool_value<'a>(b: bool) -> RawValue<'a> {
     RawValue::Ref(RawBsonRef::Boolean(b))
 }
@@ -850,6 +855,21 @@ pub enum Compiled {
         subject: Box<Compiled>,
         regex: std::result::Result<regex::Regex, InvalidRegex>,
     },
+    /// `ARRAY_ANY_*(arr, …)` with its test resolved once (see [`ElemTest`]):
+    /// whether some element of the array passes. A non-array is undefined.
+    ArrayAny {
+        arr: Box<Compiled>,
+        test: ElemTest,
+    },
+    /// A Mongo array-distributing idiom — the scalar test `OR` its
+    /// `ARRAY_ANY_*` twin over the same operands, which `slate-query` emits for
+    /// `{f: /x/}` (`REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f, p)`) — fused so
+    /// `base` is read **once** per row, like [`Compiled::MongoEq`].
+    /// Semantically identical to the source `Or`.
+    MongoAny {
+        base: Box<Compiled>,
+        test: ElemTest,
+    },
     Call {
         name: String,
         args: Vec<Compiled>,
@@ -875,6 +895,70 @@ pub enum ObjKey {
     /// A key the `bson` `CString` rejects (an interior NUL — vanishingly rare);
     /// revalidated per row so the same error surfaces as in `eval`.
     Lazy(String),
+}
+
+/// The per-value test of an `ARRAY_ANY_*` function, applied to each element of
+/// the array (and, in [`Compiled::MongoAny`], to a non-array value itself).
+pub enum ElemTest {
+    /// `REGEXMATCH` with a literal pattern, built once (`Err` makes every test
+    /// undefined, as for [`Compiled::RegexMatch`]). Only strings can match.
+    Regex(std::result::Result<regex::Regex, InvalidRegex>),
+}
+
+/// An [`ElemTest`] ready for one row: its operands resolved to borrowed
+/// scalars, so each element is tested without allocating.
+enum ReadyTest<'r> {
+    Regex(&'r regex::Regex),
+    /// Undefined for every value: an invalid pattern, or (for a comparison) an
+    /// undefined or non-scalar operand.
+    Never,
+}
+
+impl ReadyTest<'_> {
+    /// The three-valued result of the test on one value's scalar view (`None`
+    /// for a non-scalar): undefined when the value can't be tested, exactly as
+    /// the scalar function yields.
+    fn test(&self, v: Option<Scalar<'_>>) -> Option<bool> {
+        match (self, v) {
+            (ReadyTest::Regex(re), Some(Scalar::Str(text))) => Some(re.is_match(text)),
+            _ => None,
+        }
+    }
+
+    /// Whether some element of `arr` passes, or `None` (undefined) when `arr`
+    /// is not an array or the test is [`ReadyTest::Never`]. An element that
+    /// fails to decode is an error.
+    fn any(&self, arr: &RawValue) -> Result<Option<bool>> {
+        let passes = |s: Option<Scalar<'_>>| self.test(s) == Some(true);
+        let found = match arr {
+            _ if matches!(self, ReadyTest::Never) => return Ok(None),
+            RawValue::Ref(RawBsonRef::Array(a)) => any_raw(a, passes)?,
+            RawValue::OwnedRaw(RawBson::Array(a)) => any_raw(a, passes)?,
+            RawValue::Owned(Bson::Array(items)) => items.iter().any(|b| passes(scalar_of_bson(b))),
+            _ => return Ok(None),
+        };
+        Ok(Some(found))
+    }
+}
+
+/// Whether some element of a raw array passes `passes`, decoding each in place.
+fn any_raw(arr: &bson::RawArray, passes: impl Fn(Option<Scalar<'_>>) -> bool) -> Result<bool> {
+    for e in arr {
+        if passes(scalar_of_raw(e.map_err(decode_err)?)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl ElemTest {
+    /// Resolve the test's operands for one row.
+    fn ready(&self) -> ReadyTest<'_> {
+        match self {
+            ElemTest::Regex(Ok(re)) => ReadyTest::Regex(re),
+            ElemTest::Regex(Err(_)) => ReadyTest::Never,
+        }
+    }
 }
 
 /// The UDF resolution inputs `compile` threads while lowering: the
@@ -936,6 +1020,15 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
                 return Compiled::MongoEq {
                     base: Box::new(compile(base, sole, udf)),
                     value: Box::new(compile(value, sole, udf)),
+                };
+            }
+            // Likewise the array-distributing idioms (`{f: /x/}`).
+            if *op == BinOp::Or
+                && let Some((base, test)) = as_mongo_any(lhs, rhs, sole, udf)
+            {
+                return Compiled::MongoAny {
+                    base: Box::new(compile(base, sole, udf)),
+                    test,
                 };
             }
             Compiled::Binary {
@@ -1066,6 +1159,9 @@ fn compile_function(
     {
         return compiled;
     }
+    if let Some(compiled) = compile_array_any(name, args, sole, udf) {
+        return compiled;
+    }
     Compiled::Call {
         name: name.to_string(),
         args: args.iter().map(|a| compile(a, sole, udf)).collect(),
@@ -1082,6 +1178,19 @@ fn compile_regexmatch(
     sole: Option<&str>,
     udf: UdfCtx<'_>,
 ) -> Option<Compiled> {
+    let (subject, regex) = literal_regex(args)?;
+    Some(Compiled::RegexMatch {
+        subject: Box::new(compile(subject, sole, udf)),
+        regex,
+    })
+}
+
+/// The subject and the once-built regex of a `REGEXMATCH`-shaped argument list
+/// (`subject, pattern [, modifiers]`) whose pattern and modifiers are string
+/// literals; `None` for any other shape.
+fn literal_regex(
+    args: &[Expression],
+) -> Option<(&Expression, std::result::Result<regex::Regex, InvalidRegex>)> {
     let (subject, pattern, modifiers) = match args {
         [subject, pattern] => (subject, string_literal(pattern)?, None),
         [subject, pattern, mods] => (
@@ -1091,10 +1200,71 @@ fn compile_regexmatch(
         ),
         _ => return None,
     };
-    Some(Compiled::RegexMatch {
-        subject: Box::new(compile(subject, sole, udf)),
-        regex: crate::functions::regexmatch::compile_pattern(pattern, modifiers),
+    Some((
+        subject,
+        crate::functions::regexmatch::compile_pattern(pattern, modifiers),
+    ))
+}
+
+/// Lower an `ARRAY_ANY_*` call with literal test operands to
+/// [`Compiled::ArrayAny`]; `None` for any other call (which then takes the
+/// generic path).
+fn compile_array_any(
+    name: &str,
+    args: &[Expression],
+    sole: Option<&str>,
+    udf: UdfCtx<'_>,
+) -> Option<Compiled> {
+    let (arr, test) = elem_test(name, args, sole, udf)?;
+    Some(Compiled::ArrayAny {
+        arr: Box::new(compile(arr, sole, udf)),
+        test,
     })
+}
+
+/// The array argument and the compiled [`ElemTest`] of an `ARRAY_ANY_*` call,
+/// or `None` if `name`/`args` is not one with literal test operands.
+fn elem_test<'e>(
+    name: &str,
+    args: &'e [Expression],
+    _sole: Option<&str>,
+    _udf: UdfCtx<'_>,
+) -> Option<(&'e Expression, ElemTest)> {
+    if name.eq_ignore_ascii_case(crate::functions::array_any::REGEXMATCH) {
+        let (arr, regex) = literal_regex(args)?;
+        return Some((arr, ElemTest::Regex(regex)));
+    }
+    None
+}
+
+/// Recognise a Mongo array-distributing idiom — `lhs OR rhs` where `rhs` is an
+/// `ARRAY_ANY_*` call and `lhs` is the same test as a scalar over the same
+/// operands — returning the shared base and the test, for
+/// [`Compiled::MongoAny`].
+fn as_mongo_any<'e>(
+    lhs: &'e Expression,
+    rhs: &'e Expression,
+    sole: Option<&str>,
+    udf: UdfCtx<'_>,
+) -> Option<(&'e Expression, ElemTest)> {
+    let Expression::Function { name, args } = rhs else {
+        return None;
+    };
+    let scalar_matches = match lhs {
+        Expression::Function {
+            name: scalar,
+            args: scalar_args,
+        } => {
+            scalar.eq_ignore_ascii_case("REGEXMATCH")
+                && name.eq_ignore_ascii_case(crate::functions::array_any::REGEXMATCH)
+                && scalar_args == args
+        }
+        _ => false,
+    };
+    if !scalar_matches {
+        return None;
+    }
+    elem_test(name, args, sole, udf)
 }
 
 /// The text of a string constant, whether written in SQL (`Literal::Str`) or
@@ -1218,6 +1388,24 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
                     Ok(RawValue::Undefined)
                 }
             }
+        }
+        Compiled::ArrayAny { arr, test } => {
+            let arr = eval_compiled(arr, env)?;
+            Ok(three_valued(test.ready().any(&arr)?))
+        }
+        Compiled::MongoAny { base, test } => {
+            // `scalar(base) OR ARRAY_ANY(base)`, reading `base` once. The
+            // scalar test is undefined on an array and `ARRAY_ANY` is undefined
+            // on a non-array, so exactly one side can be defined: `OR` then
+            // yields `true` when that side is `true`, otherwise undefined —
+            // the `or3` the interpreter computes from the two calls.
+            let b = eval_compiled(base, env)?;
+            let test = test.ready();
+            let side = match test.any(&b)? {
+                Some(any) => Some(any),
+                None => test.test(value_scalar(&b)),
+            };
+            Ok(RawValue::from_value(or3(side, None)))
         }
         Compiled::Call { name, args } => {
             if args.is_empty() && crate::functions::is_current_time(name) {
@@ -1674,6 +1862,67 @@ mod tests {
         // Wrong arity is still an error on the compiled path.
         let prog = compiled("REGEXMATCH(c.name)");
         assert!(eval_compiled(&prog, &RowEnv::new(&rbinds, None)).is_err());
+    }
+
+    /// The Mongo array-distributing idioms (`ARRAY_ANY_*`, alone and fused
+    /// with their scalar twin into `MongoAny`) agree across all evaluators on
+    /// scalars, arrays (raw and computed), mixed element types and misses, and
+    /// lower to the dedicated compiled forms.
+    #[test]
+    fn array_any_matches_owned() {
+        let doc = bson!({
+            "s": "alpha",
+            "n": 7_i32,
+            "tags": ["beta", 3_i32, "Gamma", null],
+            "nums": [1_i32, 2.5, 40_i64],
+            "empty": [],
+            "objs": [{ "t": "beta" }, { "t": "delta" }],
+            "nested": [["beta"]],
+        });
+        let regex_idiom = |f: &str, p: &str| {
+            format!(r#"REGEXMATCH(c.{f}, "{p}") OR ARRAY_ANY_REGEXMATCH(c.{f}, "{p}")"#)
+        };
+        let mut cases: Vec<String> = Vec::new();
+        for f in ["s", "n", "tags", "nums", "empty", "nope", "nested"] {
+            for p in ["^b", "(?i)^g", "a", "["] {
+                cases.push(regex_idiom(f, p));
+                cases.push(format!(r#"ARRAY_ANY_REGEXMATCH(c.{f}, "{p}")"#));
+            }
+        }
+        cases.push(r#"ARRAY_ANY_REGEXMATCH(c.tags, "^G", "i")"#.into());
+        cases.push(r#"ARRAY_ANY_REGEXMATCH(c.tags, c.s)"#.into());
+        // A computed array (GET_PATH over sub-documents is not SQL; an array
+        // literal stands in for an owned array).
+        cases.push(r#"ARRAY_ANY_REGEXMATCH(["x", c.s], "^al")"#.into());
+        cases.push(format!("NOT ({})", regex_idiom("tags", "^b")));
+        for src in &cases {
+            assert_agree(src, &doc);
+        }
+
+        let compiled = |src: &str| compile(&parse_expr(src), Some("c"), UdfCtx::default());
+        assert!(matches!(
+            compiled(&regex_idiom("tags", "^b")),
+            Compiled::MongoAny {
+                test: ElemTest::Regex(Ok(_)),
+                ..
+            }
+        ));
+        assert!(matches!(
+            compiled(r#"ARRAY_ANY_REGEXMATCH(c.tags, "^b")"#),
+            Compiled::ArrayAny {
+                test: ElemTest::Regex(Ok(_)),
+                ..
+            }
+        ));
+        // Different operands on the two sides are not the idiom.
+        assert!(matches!(
+            compiled(r#"REGEXMATCH(c.s, "^b") OR ARRAY_ANY_REGEXMATCH(c.tags, "^b")"#),
+            Compiled::Binary { .. }
+        ));
+        assert!(matches!(
+            compiled("ARRAY_ANY_REGEXMATCH(c.tags, c.s)"),
+            Compiled::Call { .. }
+        ));
     }
 
     /// `RAND()` draws from the injected source — a *fresh* value per call — and

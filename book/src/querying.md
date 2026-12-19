@@ -47,7 +47,7 @@ db.collection("people")
     .iter::<Person>(&txn)?;            // terminal — run the read
 ```
 
-The filter is a Mongo-style `$`-operator document — `$and`, `$or`, `$eq`/`$ne`/`$gt`/`$gte`/`$lt`/`$lte`, `$in`/`$nin`, `$regex`, `$exists`, and the implicit `{field: value}` equality (which matches a scalar *or* an array containing the value). `slate-query` translates it into the shared AST (`slate_ast::Expression`), which the planner lowers — the *same* AST a SQL query produces, so both surfaces share one planner, executor, and evaluator.
+The filter is a Mongo-style `$`-operator document — `$and`, `$or`, `$eq`/`$ne`/`$gt`/`$gte`/`$lt`/`$lte`, `$in`/`$nin`, `$regex` (or a bare regex value, which is the same pattern match), `$exists`, and the implicit `{field: value}` equality (which matches a scalar *or* an array containing the value; a pattern likewise matches a string *or* an array with a matching string element). `slate-query` translates it into the shared AST (`slate_ast::Expression`), which the planner lowers — the *same* AST a SQL query produces, so both surfaces share one planner, executor, and evaluator.
 
 ## SQL Queries
 

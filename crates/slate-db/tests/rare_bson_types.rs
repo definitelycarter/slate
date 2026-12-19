@@ -229,8 +229,18 @@ fn check_exists<S: Store + Send + Sync + 'static>(db: &Database<S>) {
 fn check_equality<S: Store + Send + Sync + 'static>(db: &Database<S>) {
     let values = rare_fields();
     for (name, value) in &values {
-        let rows = find(db, doc! { name.as_str(): value.clone() }, None);
-        assert_eq!(rows.len(), 1, "find {{{name}: {value}}}");
+        // A bare regex is a pattern match (issue #94), which a stored regex
+        // (not a string) never passes; `$eq` compares it by value.
+        if matches!(value, Bson::RegularExpression(_)) {
+            let rows = find(db, doc! { name.as_str(): value.clone() }, None);
+            assert!(rows.is_empty(), "find {{{name}: {value}}}");
+        }
+        let rows = find(db, doc! { name.as_str(): { "$eq": value.clone() } }, None);
+        assert_eq!(rows.len(), 1, "find {{{name}: {{$eq: {value}}}}}");
+        if !matches!(value, Bson::RegularExpression(_)) {
+            let rows = find(db, doc! { name.as_str(): value.clone() }, None);
+            assert_eq!(rows.len(), 1, "find {{{name}: {value}}}");
+        }
         let rows = sql(
             db,
             &format!("SELECT VALUE c._id FROM c WHERE c.{name} = c.nested.{name}"),

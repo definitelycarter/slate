@@ -40,6 +40,7 @@ pub use regexmatch::InvalidRegex;
 
 mod abs;
 mod acos;
+pub mod array_any;
 mod array_concat;
 mod array_contains;
 mod array_contains_all;
@@ -222,6 +223,8 @@ builtins! { name, args;
     "ARRAY_CONTAINS_ANY" => array_contains_any::eval(name, args),
     "ARRAY_CONCAT" => array_concat::eval(name, args),
     "ARRAY_SLICE" => array_slice::eval(name, args),
+    // Mongo array semantics for the find front-end (not Cosmos functions).
+    "ARRAY_ANY_REGEXMATCH" => array_any::regex(name, args),
     // Mutation ops (used by UPDATE assignments; pure functions).
     "INC" => inc::eval(name, args),
     "RPUSH" => rpush::eval(name, args),

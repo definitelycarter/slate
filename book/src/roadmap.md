@@ -50,6 +50,16 @@ Follow-up (not done, [#25](https://github.com/definitelycarter/slate/issues/25))
 source — union the scalar `Eq` with the array-valued documents — instead of a
 full scan when there's no `f.[]` index.
 
+**Regex values and patterns on array fields — Done ([#94](https://github.com/definitelycarter/slate/issues/94)).**
+A bare regex in a `find` filter (`{s: /x/i}`) used to compare as a value and
+match nothing; it is now the pattern match MongoDB makes it, the same as
+`$regex`/`$options`, and `$eq` with a regex compares by value. Like equality, a
+pattern now matches a string **or an array with a matching string element**:
+`REGEXMATCH(c.s, p) OR ARRAY_ANY_REGEXMATCH(c.s, p)`. The planner treats that
+idiom like the equality one: its field is checked for array markers, an
+array-free field keeps the scalar prefix scan, and an array-valued one unions
+the `s.[]` element prefix scan or filters a scan.
+
 ## Database Hardening
 
 Data-trust and operational foundations identified in a "proper embedded database"

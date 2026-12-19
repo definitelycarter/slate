@@ -71,12 +71,14 @@ pub struct CollectionMeta {
     /// any document (the engine has no array marker for them). A scalar index
     /// has no entry for an array-valued document, so only for these fields may
     /// the index alone answer the Mongo implicit equality
-    /// `f = v OR ARRAY_CONTAINS(f, v)` (see [`mongo_eq_fields`]).
+    /// `f = v OR ARRAY_CONTAINS(f, v)` or a Mongo array-distributing predicate
+    /// such as `REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f, p)` (see
+    /// [`mongo_eq_fields`]).
     ///
     /// Fail-safe: a field missing here is treated as *possibly* array-valued, so
     /// forgetting to confirm one costs a slower plan, never a wrong result. The
     /// primary key is never an array and needs no entry. Callers confirm only
-    /// the fields [`mongo_eq_fields`] names, so a query without such an equality
+    /// the fields [`mongo_eq_fields`] names, so a query without such a predicate
     /// does no array check at all.
     pub scalar_only: Vec<String>,
 }
@@ -100,6 +102,13 @@ pub(crate) enum IndexAccess {
     /// emits one id per matching element, so a repeated element would otherwise
     /// produce a duplicate result row the recheck can't remove.
     Multikey { field: String, value: Bson },
+    /// A range or string-prefix scan over a `.[]` element index — the element
+    /// half of a Mongo array-distributing predicate (`{f: {$gt: v}}`,
+    /// `{f: /^p/}`). Deduped like [`Multikey`](Self::Multikey).
+    Elements {
+        field: String,
+        range: IndexScanRange,
+    },
     /// Boolean combination of accesses: `And` → `IndexMerge(And)` (intersect),
     /// `Or` → `IndexMerge(Or)` (union). Both dedup doc-ids.
     Merge {
@@ -140,6 +149,10 @@ pub(crate) fn plan_source(
     let Some(expr) = filter else {
         return (scan(container), None);
     };
+    // A Mongo array-distributing predicate on a field that holds no array is
+    // just its scalar half; narrowing it first lets every path below (the pk
+    // lookup, range combining, compound prefixes) see the plain atom.
+    let expr = narrow_array_free(expr, alias, meta);
 
     // Top-level OR → IndexMerge(Or) when fully indexable; recheck the full OR.
     // A whole-filter Mongo implicit-equality (`f = v OR ARRAY_CONTAINS(f, v)`)
@@ -248,6 +261,19 @@ fn sargable(
         return mongo_eq_access(field, value, meta);
     }
 
+    // The array-distributing idioms (`{f: {$gt: v}}`, `{f: /^p/}`) on a field
+    // that may hold arrays — an array-free field was narrowed to its scalar
+    // half before this point. Also ahead of the generic OR arm.
+    if let Expression::Binary {
+        op: BinOp::Or,
+        lhs,
+        rhs,
+    } = pred
+        && array_any_idiom(lhs, rhs, alias).is_some()
+    {
+        return array_any_access(lhs, rhs, alias, meta);
+    }
+
     // A disjunction → union of its branches; sargable only when *every* branch
     // is (the merge can't drop a branch's rows). Kept as a recheck.
     if let Expression::Binary {
@@ -273,6 +299,12 @@ fn sargable(
     // The `ARRAY_CONTAINS` / `_ANY` / `_ALL` family (SQL) → multikey element
     // access on the derived `.[]` index, kept as a recheck.
     if let Some(access) = array_containment(pred, alias, meta) {
+        return Some((access, Residual::Retained));
+    }
+
+    // A bare `ARRAY_ANY_*` (Mongo `{f.[]: {$gt: v}}`, `{f.[]: /^p/}`) → an
+    // element scan on `f.[]`, kept as a recheck.
+    if let Some(access) = element_access(pred, alias, meta) {
         return Some((access, Residual::Retained));
     }
 
@@ -377,17 +409,123 @@ fn mongo_eq_access(
     ))
 }
 
+/// The index access for a Mongo array-distributing predicate `scalar OR
+/// element` (`REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f, p)`) on a field
+/// `f` that may hold arrays.
+///
+/// A scalar index has no entry for an array-valued document, so the scalar
+/// half's scan alone would drop the documents only the element half matches.
+/// With an `f.[]` element index the two scans are unioned, **retained**;
+/// without one the predicate is not sargable (a filtered scan finds the arrays).
+/// The array-free case never reaches here: [`narrow_array_free`] has already
+/// reduced it to the scalar half, which plans exactly as a plain atom.
+fn array_any_access(
+    scalar: &Expression,
+    element: &Expression,
+    alias: &str,
+    meta: &CollectionMeta,
+) -> Option<(IndexAccess, Residual)> {
+    let (scalar_access, _) = sargable(scalar, alias, meta)?;
+    let element_access = element_access(element, alias, meta)?;
+    Some((
+        merge(LogicalOp::Or, vec![scalar_access, element_access]),
+        Residual::Retained,
+    ))
+}
+
+/// `ARRAY_ANY_REGEXMATCH(alias.<path>, "^prefix…")` → a scan of the prefix
+/// range over the `<path>.[]` element index, if there is one. The element index
+/// stores each element under the same key encoding as a scalar index, so the
+/// same range finds the elements the anchored pattern can match; the recheck
+/// stays.
+fn element_access(pred: &Expression, alias: &str, meta: &CollectionMeta) -> Option<IndexAccess> {
+    let Expression::Function { name, args } = pred else {
+        return None;
+    };
+    let [arr, operand] = args.as_slice() else {
+        return None;
+    };
+    let range = if name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH) {
+        let Bson::String(pattern) = as_literal(operand)? else {
+            return None;
+        };
+        IndexScanRange::StringPrefix(regex_literal_prefix(&pattern)?)
+    } else {
+        return None;
+    };
+    let field = multikey_index_for(arr, alias, meta)?;
+    Some(IndexAccess::Elements { field, range })
+}
+
+/// The field of a Mongo array-distributing idiom `lhs OR rhs`: `rhs` an
+/// `ARRAY_ANY_*` call over `alias.<path>` and `lhs` the same test as a scalar
+/// over the same operands — `REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f,
+/// p)`. `None` for anything else.
+fn array_any_idiom(lhs: &Expression, rhs: &Expression, alias: &str) -> Option<String> {
+    let Expression::Function { name, args } = rhs else {
+        return None;
+    };
+    let same_test = match lhs {
+        Expression::Function {
+            name: scalar,
+            args: scalar_args,
+        } => {
+            scalar.eq_ignore_ascii_case("REGEXMATCH")
+                && name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH)
+                && scalar_args == args
+        }
+        _ => false,
+    };
+    if !same_test {
+        return None;
+    }
+    path_of(args.first()?, alias)
+}
+
+/// Replace each Mongo array-distributing idiom (see [`array_any_idiom`]) whose
+/// field holds no array — the primary key, or a field in
+/// [`CollectionMeta::scalar_only`] — by its scalar half, through every
+/// `AND`/`OR` level. On such a field the `ARRAY_ANY_*` half is undefined for
+/// every document, so `scalar OR undefined` passes exactly the documents the
+/// scalar half does: the rewrite keeps the result and lets the index serve the
+/// scalar half as the plain atom (or `REGEXMATCH` prefix) it is.
+fn narrow_array_free(expr: Expression, alias: &str, meta: &CollectionMeta) -> Expression {
+    match expr {
+        Expression::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            lhs,
+            rhs,
+        } => {
+            if op == BinOp::Or
+                && let Some(field) = array_any_idiom(&lhs, &rhs, alias)
+                && (field == meta.pk_path || meta.scalar_only.contains(&field))
+            {
+                return *lhs;
+            }
+            Expression::Binary {
+                op,
+                lhs: Box::new(narrow_array_free(*lhs, alias, meta)),
+                rhs: Box::new(narrow_array_free(*rhs, alias, meta)),
+            }
+        }
+        other => other,
+    }
+}
+
 /// The fields whose array-freedom planning `query` can depend on: each field of
-/// a Mongo implicit equality (`f = v OR ARRAY_CONTAINS(f, v)`) in the top-level
-/// `WHERE` that has a single-field index (other than the primary key, which is
-/// never an array). A caller confirms just these — one array-marker check each —
-/// and records the array-free ones in [`CollectionMeta::scalar_only`]; a query
-/// without such an equality (a pk lookup, a range, a sort, plain SQL `=`) names
-/// none and costs nothing. Pure and in-memory.
+/// a Mongo implicit equality (`f = v OR ARRAY_CONTAINS(f, v)`) or of a Mongo
+/// array-distributing predicate (`REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f,
+/// p)`) in the top-level `WHERE` that has a single-field index (other than the
+/// primary key, which is never an array). A caller confirms just these — one
+/// array-marker check each — and records the array-free ones in
+/// [`CollectionMeta::scalar_only`]; a query without such a predicate (a pk
+/// lookup, a sort, plain SQL `=`) names none and costs nothing. Pure and
+/// in-memory.
 ///
 /// The walk covers every `AND`/`OR` level of the filter — a superset of what
-/// [`plan_source`] hands to [`mongo_eq_access`] (conjuncts, then `OR` branches),
-/// so no field the plan asks about is ever left unconfirmed. (`DOCUMENTID(c)`,
+/// [`plan_source`] hands to [`mongo_eq_access`] and [`narrow_array_free`]
+/// (conjuncts, then `OR` branches), so no field the plan asks about is ever
+/// left unconfirmed. (`DOCUMENTID(c)`,
 /// desugared to the pk before planning, needs no confirmation either.) A
 /// subquery's own `WHERE` is never planned against an index, so it isn't walked.
 pub fn mongo_eq_fields(query: &Query, meta: &CollectionMeta) -> Vec<String> {
@@ -433,8 +571,38 @@ fn collect_mongo_eq_fields(
         rhs,
     } = expr
     {
+        // An array-distributing idiom (`{f: /x/}`) on a non-pk single-field
+        // index: whether `f` holds arrays decides its plan (see
+        // [`narrow_array_free`]). Same cheap gate first: the `ARRAY_ANY_*`
+        // operand must be such an index's path.
+        if let Some(operand) = array_any_operand(rhs)
+            && !is_path(operand, alias, &meta.pk_path)
+            && meta
+                .indexes
+                .iter()
+                .any(|index| is_path(operand, alias, index))
+            && let Some(field) = array_any_idiom(lhs, rhs, alias)
+        {
+            if !fields.contains(&field) {
+                fields.push(field);
+            }
+            return;
+        }
         collect_mongo_eq_fields(lhs, alias, meta, fields);
         collect_mongo_eq_fields(rhs, alias, meta, fields);
+    }
+}
+
+/// The first argument of an `ARRAY_ANY_*(<operand>, …)` call, or `None` for any
+/// other expression.
+fn array_any_operand(expr: &Expression) -> Option<&Expression> {
+    match expr {
+        Expression::Function { name, args }
+            if name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH) =>
+        {
+            args.first()
+        }
+        _ => None,
     }
 }
 
@@ -491,6 +659,10 @@ fn lower_access(access: &IndexAccess, container: &CollectionRef) -> Node {
             field,
             IndexScanRange::Eq(value.clone()),
         )),
+        // Owned IR from the borrowed decision, as for the arms above.
+        IndexAccess::Elements { field, range } => {
+            dedup_ids(index_scan(container, field, range.clone()))
+        }
         IndexAccess::Merge { op, parts } => {
             // A `Merge` is always built with at least one part; the fallback is
             // unreachable but keeps this panic-free.
@@ -1745,5 +1917,67 @@ mod tests {
         );
         // No WHERE, no fields.
         assert!(fields("SELECT * FROM c", &["a"]).is_empty());
+    }
+
+    #[test]
+    fn mongo_eq_fields_names_array_any_idiom_fields() {
+        let fields = |pred: &str, indexes: &[&str]| {
+            let sql = format!("SELECT * FROM c WHERE {pred}");
+            mongo_eq_fields(&slate_sql::parse(&sql).unwrap(), &meta(indexes))
+        };
+        let regex = r#"REGEXMATCH(c.a, "^x") OR ARRAY_ANY_REGEXMATCH(c.a, "^x")"#;
+        assert_eq!(fields(regex, &["a"]), vec!["a"]);
+        // Only a scalar index on the field needs the check.
+        assert!(fields(regex, &["b", "a.[]"]).is_empty());
+        // Halves over different fields or patterns are no idiom.
+        assert!(
+            fields(
+                r#"REGEXMATCH(c.b, "^x") OR ARRAY_ANY_REGEXMATCH(c.a, "^x")"#,
+                &["a", "b"]
+            )
+            .is_empty()
+        );
+        assert!(
+            fields(
+                r#"REGEXMATCH(c.a, "^y") OR ARRAY_ANY_REGEXMATCH(c.a, "^x")"#,
+                &["a"]
+            )
+            .is_empty()
+        );
+        // The bare element form is answered by `a.[]` alone.
+        assert!(fields(r#"ARRAY_ANY_REGEXMATCH(c.a, "^x")"#, &["a"]).is_empty());
+    }
+
+    /// An idiom on an array-free field (the pk, or one in `scalar_only`) is
+    /// narrowed to its scalar half; on any other field it is kept whole.
+    #[test]
+    fn narrow_array_free_keeps_only_confirmed_fields() {
+        let parse = |pred: &str| {
+            slate_sql::parse(&format!("SELECT * FROM c WHERE {pred}"))
+                .unwrap()
+                .filter
+                .unwrap()
+        };
+        let idiom =
+            |f: &str| format!(r#"REGEXMATCH(c.{f}, "^x") OR ARRAY_ANY_REGEXMATCH(c.{f}, "^x")"#);
+        let scalar = |f: &str| format!(r#"REGEXMATCH(c.{f}, "^x")"#);
+        let mut m = meta(&["a", "b"]);
+        m.scalar_only = vec!["a".into()];
+        let narrowed = |pred: &str| narrow_array_free(parse(pred), "c", &m);
+        assert_eq!(narrowed(&idiom("a")), parse(&scalar("a")));
+        assert_eq!(narrowed(&idiom("_id")), parse(&scalar("_id")));
+        assert_eq!(narrowed(&idiom("b")), parse(&idiom("b")));
+        assert_eq!(
+            narrowed(&format!(
+                "({}) AND (c.z = 1 OR ({}))",
+                idiom("b"),
+                idiom("a")
+            )),
+            parse(&format!(
+                "({}) AND (c.z = 1 OR {})",
+                idiom("b"),
+                scalar("a")
+            ))
+        );
     }
 }

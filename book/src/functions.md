@@ -787,6 +787,16 @@ Tests whether an array contains any one of the given values.
 SELECT VALUE ARRAY_CONTAINS_ANY([1, 2, 3, 4], 2, 3, 4, 5)
 ```
 
+### `ARRAY_ANY_REGEXMATCH(arr, pattern[, modifiers])`
+Tests whether some string element of an array matches a regular expression, with `REGEXMATCH`'s pattern and modifier rules. Not a Cosmos function: it carries MongoDB's array rule for `find`, which translates `{ "f": /x/ }` and `$regex` to `REGEXMATCH(c.f, "x") OR ARRAY_ANY_REGEXMATCH(c.f, "x")` (see [`$regex`](./mongo-operators.md#regex--options)).
+- **Returns:** Boolean for an array (`false` when no string element matches, including an empty array); `undefined` for a non-array, a non-string pattern, or an invalid pattern or modifier.
+- **Example:** `ARRAY_ANY_REGEXMATCH(["no", "xylophone"], "^x")` → `true`
+- **Index-accelerated** when the array argument is a field path with a `.[]` index and the pattern is a literal with an anchored prefix (`^pre…`): it scans that prefix in the element index and rechecks. The pattern is compiled once per execution when it is a literal.
+
+```slate-sql
+SELECT VALUE ARRAY_ANY_REGEXMATCH(["no", "xylophone"], "^x")
+```
+
 ### `ARRAY_LENGTH(arr)`
 Returns the number of elements in an array.
 - **Returns:** Int64.
