@@ -526,35 +526,84 @@ fn unique_leaf<'d>(field: &RawField<'d>) -> UniqueComponent<'d> {
     }
 }
 
-/// The value part of `path`'s unique key for `doc` — each component's
-/// `[type_byte][value_bytes]` block, in field order — or `None` when the
-/// document claims no slot.
+/// Bytes in a unique-key component's length prefix.
+const UNIQUE_LEN_BYTES: usize = 4;
+
+/// Append one unique-key component: `[type_byte][len : u32 BE][value_bytes]`.
 ///
-/// A missing component and a `null` one both key as the bare null tag, so they
-/// share a slot. With `sparse`, a document missing the field (every component,
-/// for a compound index) claims no slot; an explicit `null` still does.
-fn unique_key_value(path: &str, doc: &RawDocument, sparse: bool) -> Option<Vec<u8>> {
+/// The length makes every component self-delimiting, so a value's bytes can
+/// never be read as the start of the next component: without it, the
+/// compound keys of `("a", "b\x02c")` and `("a\x02b", "c")` were the same
+/// bytes (#115). A BSON document is under 2 GiB, so the `u32` always fits.
+fn push_unique_component(
+    keyed: &mut Vec<u8>,
+    tag: ElementType,
+    bytes: &[u8],
+) -> Result<(), EncodingError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        EncodingError::MalformedRecord(format!(
+            "unique key component of {} bytes is longer than a BSON document can be",
+            bytes.len()
+        ))
+    })?;
+    keyed.push(tag as u8);
+    keyed.extend_from_slice(&len.to_be_bytes());
+    keyed.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Split the value part of a `u` key back into its components, in field
+/// order — the inverse of the encoding [`unique_entries_from_document`]
+/// writes. `None` if the bytes aren't a well-formed sequence of
+/// `[type_byte][len : u32 BE][value_bytes]` blocks.
+pub(crate) fn decode_unique_components(mut keyed: &[u8]) -> Option<Vec<BsonValue<'_>>> {
+    let mut components = Vec::new();
+    while let Some((&tag, rest)) = keyed.split_first() {
+        let tag = ElementType::from(tag)?;
+        let (len, rest) = rest.split_first_chunk::<UNIQUE_LEN_BYTES>()?;
+        // Lossless: `usize` is at least 32 bits on every target slate builds for.
+        let len = u32::from_be_bytes(*len) as usize;
+        let bytes = rest.get(..len)?;
+        components.push(BsonValue::from_parts(tag, bytes));
+        keyed = rest.get(len..)?;
+    }
+    Some(components)
+}
+
+/// The value part of `path`'s unique key for `doc` — each component's
+/// `[type_byte][len : u32 BE][value_bytes]` block (see
+/// [`push_unique_component`]), in field order — or `None` when the document
+/// claims no slot.
+///
+/// A missing component and a `null` one both key as an empty null block, so
+/// they share a slot. With `sparse`, a document missing the field (every
+/// component, for a compound index) claims no slot; an explicit `null` still
+/// does.
+fn unique_key_value(
+    path: &str,
+    doc: &RawDocument,
+    sparse: bool,
+) -> Result<Option<Vec<u8>>, EncodingError> {
     let mut keyed = Vec::new();
     let mut all_missing = true;
     for component in path.split(key::FIELD_SEP as char) {
         match unique_component(doc, component) {
-            UniqueComponent::Missing => keyed.push(ElementType::Null as u8),
+            UniqueComponent::Missing => push_unique_component(&mut keyed, ElementType::Null, &[])?,
             UniqueComponent::Null => {
                 all_missing = false;
-                keyed.push(ElementType::Null as u8);
+                push_unique_component(&mut keyed, ElementType::Null, &[])?;
             }
             UniqueComponent::Value(value) => {
                 all_missing = false;
-                keyed.push(value.tag as u8);
-                keyed.extend_from_slice(&value.bytes);
+                push_unique_component(&mut keyed, value.tag, &value.bytes)?;
             }
-            UniqueComponent::Unkeyable => return None,
+            UniqueComponent::Unkeyable => return Ok(None),
         }
     }
     if sparse && all_missing {
-        return None;
+        return Ok(None);
     }
-    Some(keyed)
+    Ok(Some(keyed))
 }
 
 /// Compute unique-index entries for a document.
@@ -573,9 +622,11 @@ fn unique_key_value(path: &str, doc: &RawDocument, sparse: bool) -> Option<Vec<u
 /// - an array, a sub-document or `NaN` anywhere in the key gives no entry.
 ///
 /// Layout:
-/// - key:   `u\0{collection}\0{field}\0{type_byte}{value_bytes}…` (one
-///   `[type][value]` block per component; the type byte keeps distinct BSON
-///   types from aliasing onto one slot)
+/// - key:   `u\0{collection}\0{field}\0{type_byte}{len}{value_bytes}…` (one
+///   `[type][len : u32 BE][value]` block per component, a single-field index
+///   being the one-component case; the type byte keeps distinct BSON types from
+///   aliasing onto one slot, and the length keeps one component's bytes from
+///   running into the next)
 /// - value: the owning `doc_id`, length-prefixed
 pub fn unique_entries_from_document(
     collection: &str,
@@ -587,7 +638,7 @@ pub fn unique_entries_from_document(
     let mut entries = Vec::new();
     for path in unique_paths {
         let sparse = sparse_paths.contains(path);
-        let Some(keyed_value) = unique_key_value(path, doc, sparse) else {
+        let Some(keyed_value) = unique_key_value(path, doc, sparse)? else {
             continue;
         };
         let unique_key = Key::encode_unique_index(collection, path, &keyed_value);
@@ -1219,7 +1270,8 @@ mod tests {
 
     #[test]
     fn unique_missing_and_null_share_the_null_slot() {
-        let null = vec![ElementType::Null as u8];
+        // The null block: the tag and a zero length.
+        let null = vec![ElementType::Null as u8, 0, 0, 0, 0];
         let missing = bson::rawdoc! { "_id": "d1" };
         let explicit = bson::rawdoc! { "_id": "d1", "v": bson::RawBson::Null };
         // A path through a scalar or `null` names nothing: missing too.
@@ -1252,7 +1304,10 @@ mod tests {
         for sparse in [false, true] {
             let key = unique_value(&only_v, &fields, sparse).unwrap();
             assert_eq!(key, unique_value(&null_g, &fields, sparse).unwrap());
-            assert_eq!(key.last(), Some(&(ElementType::Null as u8)));
+            assert!(
+                key.ends_with(&[ElementType::Null as u8, 0, 0, 0, 0]),
+                "{key:?}"
+            );
             assert_ne!(
                 key,
                 unique_value(&bson::rawdoc! { "_id": "d1", "v": 2 }, &fields, sparse).unwrap()
@@ -1291,6 +1346,74 @@ mod tests {
             unique_value(&nested, &["a.b"], false),
             unique_value(&bson::rawdoc! { "_id": "d1", "v": 1.0 }, &["v"], false)
         );
+    }
+
+    #[test]
+    fn unique_strings_holding_type_bytes_dont_collide() {
+        // The pair from #115: both used to key as `[2]a[2]b[2]c`.
+        let fields = ["x", "y"];
+        let a = bson::rawdoc! { "_id": "d1", "x": "a", "y": "b\u{2}c" };
+        let b = bson::rawdoc! { "_id": "d1", "x": "a\u{2}b", "y": "c" };
+        for sparse in [false, true] {
+            let key_a = unique_value(&a, &fields, sparse).unwrap();
+            let key_b = unique_value(&b, &fields, sparse).unwrap();
+            assert_ne!(key_a, key_b);
+            let mut expected = vec![ElementType::String as u8, 0, 0, 0, 1, b'a'];
+            expected.extend_from_slice(&[ElementType::String as u8, 0, 0, 0, 3, b'b', 2, b'c']);
+            assert_eq!(key_a, expected);
+        }
+    }
+
+    #[test]
+    fn unique_compound_keys_are_distinct_across_component_types() {
+        // One value of every keyable type, several of them strings holding
+        // type bytes or other values' key bytes, all distinct under equality.
+        let number = f64::from_bits(!u64::from_be_bytes(*b"?AAAAAA\n"));
+        let values: Vec<bson::RawBson> = vec![
+            bson::RawBson::String("a".into()),
+            bson::RawBson::String("a\u{2}".into()),
+            bson::RawBson::String("a\u{1}?AAAAAA".into()),
+            bson::RawBson::String("a\n".into()),
+            bson::RawBson::String(String::new()),
+            bson::RawBson::Double(number),
+            bson::RawBson::Int32(5),
+            bson::RawBson::Boolean(true),
+            bson::RawBson::Null,
+            bson::RawBson::ObjectId(bson::oid::ObjectId::from_bytes([2; 12])),
+            bson::RawBson::DateTime(bson::DateTime::from_millis(5)),
+        ];
+        for sparse in [false, true] {
+            let mut keys = std::collections::HashSet::new();
+            for x in &values {
+                for y in &values {
+                    let doc = bson::rawdoc! { "_id": "d1", "x": x.clone(), "y": y.clone() };
+                    let key = unique_value(&doc, &["x", "y"], sparse).unwrap();
+                    // The key splits back into the two components.
+                    let parts = decode_unique_components(&key).unwrap();
+                    assert_eq!(parts.len(), 2, "{x:?} {y:?}");
+                    assert!(keys.insert(key), "{x:?} {y:?} collides");
+                }
+            }
+            assert_eq!(keys.len(), values.len() * values.len());
+        }
+    }
+
+    #[test]
+    fn decode_unique_components_round_trips_and_rejects_malformed() {
+        let doc = bson::rawdoc! { "_id": "d1", "x": "a\u{2}b", "y": 5 };
+        let key = unique_value(&doc, &["x", "y"], false).unwrap();
+        let parts = decode_unique_components(&key).unwrap();
+        assert_eq!(parts[0].to_string(), "a\u{2}b");
+        assert_eq!(parts[1].to_string(), "5");
+        let missing = unique_value(&bson::rawdoc! { "_id": "d1" }, &["x"], false).unwrap();
+        let parts = decode_unique_components(&missing).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].to_string(), "null");
+        // A truncated length, a length past the end, an unknown tag.
+        assert!(decode_unique_components(&key[..3]).is_none());
+        assert!(decode_unique_components(&key[..key.len() - 1]).is_none());
+        assert!(decode_unique_components(&[0x99, 0, 0, 0, 0]).is_none());
+        assert_eq!(decode_unique_components(&[]).map(|p| p.len()), Some(0));
     }
 
     #[test]

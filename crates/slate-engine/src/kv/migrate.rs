@@ -29,6 +29,12 @@
 //! [`EngineError::UniqueViolation`] naming the index, the value and the
 //! document that holds it, and — since it runs in one transaction that never
 //! commits — leaves the store as it was.
+//!
+//! Version 5 adds a `u32` length after each unique-key component's type byte,
+//! so a string holding a type byte can't make two compound keys collide
+//! (#115). Every store before v5 rebuilds its unique entries, as for v4. The
+//! v5 slots are a refinement of v4's — two documents that clash under v5
+//! clashed under v4 too — so a v4 store can't fail this step on a clash.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -90,8 +96,9 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
     /// encoding and stamp the version. Assumes the caller has already checked the
     /// version is behind: a v0 store is fully reindexed (string-boundary fix plus
     /// array markers); a v1 store gains its array markers; a v1 or v2 store has
-    /// its compound index entries rebuilt; and every store before v4 has its
-    /// unique entries rebuilt, failing on a clash under the v4 rules.
+    /// its compound index entries rebuilt; and every store before v5 has its
+    /// unique entries rebuilt (v4 changed which values share a slot, v5 the
+    /// key layout), failing on a clash under the current rules.
     pub(crate) fn run_index_encoding_migration(&self) -> Result<(), EngineError> {
         let from = self.index_encoding_version()?;
         let sys = self.sys_cf()?;
@@ -118,7 +125,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
                     self.rebuild_compound_index_entries(cf, name)?;
                 }
             }
-            if from < 4 {
+            if from < 5 {
                 self.rebuild_unique_entries(cf, name)?;
             }
         }
@@ -266,8 +273,9 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
     }
 
     /// Drop and rebuild a collection's unique (`u`) entries from its records,
-    /// leaving its `i` entries and array markers alone. The v3 → v4 step: the
-    /// unique key encoding changed (numbers collapse, missing counts as null).
+    /// leaving its `i` entries and array markers alone. The v3 → v4 step (numbers
+    /// collapse, missing counts as null) and the v4 → v5 step (length-prefixed
+    /// components): both change the unique key encoding.
     ///
     /// Fails with [`EngineError::UniqueViolation`] if two records claim one slot
     /// under the new rules. The caller's transaction then never commits, so the
@@ -688,7 +696,7 @@ mod tests {
     }
 
     /// The stored `u` keys of index `path` on collection `c`.
-    fn unique_keys(engine: &KvEngine<MemoryStore>, path: &str) -> Vec<Vec<u8>> {
+    fn unique_keys<S: Store>(engine: &KvEngine<S>, path: &str) -> Vec<Vec<u8>> {
         let tx = engine.begin(true).unwrap();
         let cf = tx.txn.cf(DEFAULT_CF).unwrap();
         let prefix = KeyPrefix::UniqueIndexField(Cow::Borrowed("c"), Cow::Borrowed(path)).encode();
@@ -797,6 +805,115 @@ mod tests {
         }
     }
 
+    /// A v4 store's unique entries (components joined as `[type][value]`, with
+    /// no length) are rebuilt as length-prefixed v5 keys on open. Afterwards
+    /// the store verifies clean, a combination that shared a v4 key with an
+    /// existing one inserts (#115), and a real duplicate still clashes.
+    fn check_v4_unique_entries_rebuilt<S: Store, G>(make: impl Fn() -> (S, G)) {
+        let (store, _guard) = make();
+        let engine = KvEngine::new(store);
+        engine.check_and_migrate_formats().unwrap();
+        let compound = crate::encoding::key::join_index_fields(&["a".into(), "b".into()]);
+        {
+            let tx = engine.begin(false).unwrap();
+            tx.create_collection(DEFAULT_CF, "c", &CreateCollectionOptions::default())
+                .unwrap();
+            let unique = IndexOptions {
+                unique: true,
+                sparse: false,
+            };
+            tx.create_index_with_options(DEFAULT_CF, "c", "v", &unique)
+                .unwrap();
+            tx.create_compound_index_with_options(
+                DEFAULT_CF,
+                "c",
+                &["a".to_string(), "b".to_string()],
+                &unique,
+            )
+            .unwrap();
+            let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+            for doc in [
+                bson::rawdoc! { "_id": "one", "v": "a\u{2}b", "a": "a", "b": "b\u{2}c" },
+                bson::rawdoc! { "_id": "two", "v": 5, "a": 1 },
+            ] {
+                tx.put(&handle, &doc).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let expected_v = unique_keys(&engine, "v");
+        let expected_ab = unique_keys(&engine, &compound);
+        assert_eq!((expected_v.len(), expected_ab.len()), (2, 2));
+
+        // Rewrite every `u` key in the v4 layout: the same components, joined
+        // without their lengths.
+        {
+            let tx = engine.begin(false).unwrap();
+            let cf = tx.txn.cf(DEFAULT_CF).unwrap();
+            for key in expected_v.iter().chain(&expected_ab) {
+                let owner = tx.txn.get(&cf, key).unwrap().unwrap();
+                let (_, field, keyed) = Key::decode_unique_index(key).unwrap();
+                let mut v4 = Vec::new();
+                for part in crate::encoding::index_record::decode_unique_components(keyed).unwrap()
+                {
+                    v4.push(part.tag as u8);
+                    v4.extend_from_slice(&part.bytes);
+                }
+                let old = Key::encode_unique_index("c", field, &v4);
+                assert_ne!(&old, key);
+                tx.txn.delete(&cf, key).unwrap();
+                tx.txn.put(&cf, &old, &owner).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        stamp(&engine, 4);
+        assert!(!engine.verify(DEFAULT_CF, "c").unwrap().ok());
+
+        engine.check_and_migrate_formats().unwrap();
+
+        assert_eq!(unique_keys(&engine, "v"), expected_v);
+        assert_eq!(unique_keys(&engine, &compound), expected_ab);
+        let report = engine.verify(DEFAULT_CF, "c").unwrap();
+        assert!(report.ok(), "{report:?}");
+        let tx = engine.begin(false).unwrap();
+        assert_eq!(tx.index_encoding_version().unwrap(), INDEX_ENCODING_VERSION);
+        let handle = tx.collection(DEFAULT_CF, "c").unwrap();
+        // ("a\x02b", "c") had the v4 key of ("a", "b\x02c"); "a" had none.
+        tx.put(
+            &handle,
+            &bson::rawdoc! { "_id": "three", "v": "a", "a": "a\u{2}b", "b": "c" },
+        )
+        .unwrap();
+        let err = tx
+            .put(
+                &handle,
+                &bson::rawdoc! { "_id": "four", "a": "a", "b": "b\u{2}c" },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                EngineError::UniqueViolation { value, existing_id, .. }
+                    if value == "(a, b\u{2}c)" && existing_id == "one"
+            ),
+            "{err:?}"
+        );
+        tx.rollback().unwrap();
+    }
+
+    #[test]
+    fn migrate_v4_rebuilds_unique_entries_memory() {
+        check_v4_unique_entries_rebuilt(|| (MemoryStore::new(), ()));
+    }
+
+    #[test]
+    fn migrate_v4_rebuilds_unique_entries_redb() {
+        check_v4_unique_entries_rebuilt(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = slate_store::RedbStore::open(&dir.path().join("db.redb")).unwrap();
+            (store, dir)
+        });
+    }
+
     /// Data that held distinct unique slots before v4 but clashes under the v4
     /// rules refuses the upgrade with a unique violation naming the index and
     /// the document holding the slot, and leaves the store byte-for-byte as it
@@ -806,8 +923,7 @@ mod tests {
     /// [`KvEngine::check_and_migrate_formats`]; `make` gives a fresh store, kept
     /// alive by its guard.
     fn check_unique_clash_refused<S: Store, G>(make: impl Fn() -> (S, G)) {
-        // (index identity, fields, documents, the clashing value as reported;
-        // a compound key's value isn't rendered).
+        // (index identity, fields, documents, the clashing value as reported).
         type Case<'a> = (
             &'a str,
             &'a [&'a str],
@@ -846,7 +962,7 @@ mod tests {
                     bson::rawdoc! { "_id": "a", "v": 1 },
                     bson::rawdoc! { "_id": "b", "v": 1, "g": bson::RawBson::Null },
                 ],
-                None,
+                Some("(1, null)"),
             ),
         ];
         for (identity, fields, docs, value) in cases {
