@@ -242,3 +242,55 @@ fn distinct_agrees_with_group_by() {
         assert_eq!(shown(distinct), shown(groups), "indexed={indexed}");
     }
 }
+
+/// Binary, Timestamp, regex and the other rare types read as values (#116), so
+/// DISTINCT sees them: equal ones merge, different ones stay apart, and GROUP BY
+/// agrees. The old hash had no case for most of them and merged them all.
+#[test]
+fn distinct_compares_rare_bson_types_by_value() {
+    let bin = |sub: u8, b: u8| {
+        Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::from(sub),
+            bytes: vec![b],
+        })
+    };
+    let ts = |time: u32, increment: u32| Bson::Timestamp(bson::Timestamp { time, increment });
+    let re = |p: &str| {
+        Bson::RegularExpression(bson::Regex {
+            pattern: bson::raw::CString::try_from(p).unwrap(),
+            options: bson::raw::CString::try_from("i").unwrap(),
+        })
+    };
+    let values = vec![
+        bin(0, 1),
+        bin(0, 2),
+        bin(0, 1),
+        bin(4, 1),
+        ts(1, 2),
+        ts(2, 1),
+        ts(1, 2),
+        re("a"),
+        re("b"),
+        re("a"),
+        Bson::JavaScriptCode("f()".into()),
+        Bson::JavaScriptCode("f()".into()),
+        Bson::Symbol("s".into()),
+        Bson::MinKey,
+        Bson::MaxKey,
+        Bson::MaxKey,
+    ];
+    // Distinct: bin ×3, ts ×2, re ×2, code, symbol, MinKey, MaxKey.
+    let want = 11;
+    let docs = with_ids("v", values);
+    for indexed in [false, true] {
+        let db = open(docs.clone(), "v", indexed);
+        let distinct = sql(&db, "SELECT DISTINCT VALUE c.v FROM c");
+        assert_eq!(distinct.len(), want, "indexed={indexed}: {distinct:?}");
+        for v in [bin(0, 1), bin(0, 2), bin(4, 1), ts(1, 2), ts(2, 1), re("a"), re("b")] {
+            assert!(distinct.contains(&v), "indexed={indexed}: {v:?} in {distinct:?}");
+        }
+        assert_eq!(find_distinct(&db, "v").len(), want, "find indexed={indexed}");
+        let groups = sql(&db, "SELECT VALUE c.v FROM c GROUP BY c.v");
+        assert_eq!(shown(distinct), shown(groups), "indexed={indexed}");
+    }
+}
