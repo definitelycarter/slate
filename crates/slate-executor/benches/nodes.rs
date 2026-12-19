@@ -134,6 +134,54 @@ fn ages(n: usize) -> Vec<RawBson> {
     (0..n).map(|i| RawBson::Int32((i % 100) as i32)).collect()
 }
 
+const CITIES: &[&str] = &["Austin", "Boston", "Chicago", "Denver"];
+
+/// Small address sub-documents — the `distinct` over whole documents input. Row
+/// `i` is one of 64 addresses (`(i / 4) % 64`) written one of four ways that
+/// `GROUP BY` puts in one group: `{city, zip, floor: 1}` as written, with its
+/// keys in another order, with `zip`/`floor` as `Int64`, and with `floor` as a
+/// `Double` and `zip` as a `Decimal128`. So every row is decoded and hashed,
+/// most rows are repeats, and a repeat matches its first copy only by value.
+fn addresses(n: usize) -> Vec<RawBson> {
+    (0..n)
+        .map(|i| {
+            let k = (i / 4) % 64;
+            let city = CITIES[k % CITIES.len()];
+            let zip = 78_700 + k as i32;
+            let doc = match i % 4 {
+                0 => bson::rawdoc! { "city": city, "zip": zip, "floor": 1_i32 },
+                1 => bson::rawdoc! { "floor": 1_i32, "zip": zip, "city": city },
+                2 => bson::rawdoc! { "city": city, "zip": i64::from(zip), "floor": 1_i64 },
+                _ => bson::rawdoc! {
+                    "zip": RawBson::Decimal128(zip.to_string().parse().unwrap()),
+                    "city": city,
+                    "floor": 1.0,
+                },
+            };
+            RawBson::Document(doc)
+        })
+        .collect()
+}
+
+/// Numeric scalars mixing representations — the `distinct` over mixed numbers
+/// input. Row `i` is `v = (i / 5) % 100` as `Int32`, `Int64`, `Double` or
+/// `Decimal128` (one value, four widths), or `v + 0.5` as a `Double` (a value of
+/// its own): 200 distinct values.
+fn mixed_numbers(n: usize) -> Vec<RawBson> {
+    (0..n)
+        .map(|i| {
+            let v = ((i / 5) % 100) as i32;
+            match i % 5 {
+                0 => RawBson::Int32(v),
+                1 => RawBson::Int64(i64::from(v)),
+                2 => RawBson::Double(f64::from(v)),
+                3 => RawBson::Decimal128(v.to_string().parse().unwrap()),
+                _ => RawBson::Double(f64::from(v) + 0.5),
+            }
+        })
+        .collect()
+}
+
 /// Bare `_id` strings — a `KeyLookup` source (every doc in the fixture).
 fn ids(n: usize) -> Vec<RawBson> {
     (0..n)
@@ -296,6 +344,8 @@ fn bench_transforms(group: &mut BenchmarkGroup<'_, WallTime>) {
         let docs = bare_docs(n);
         let scalars = ages(n);
         let arrays = tag_arrays(n);
+        let addrs = addresses(n);
+        let numbers = mixed_numbers(n);
         let envs = tag_env_docs(n);
 
         // Built once per size; the per-row programs are cloned into each fresh
@@ -505,6 +555,44 @@ fn bench_transforms(group: &mut BenchmarkGroup<'_, WallTime>) {
                     || arrays.clone(),
                     |d| {
                         let src = bench::distinct(bench::values(d), true);
+                        black_box(bench::collect(src).unwrap())
+                    },
+                    BatchSize::PerIteration,
+                )
+            },
+        );
+        // Distinct over values GROUP BY equality has to look inside: whole
+        // documents (decoded per row to hash; equal across key order and
+        // numeric width) and numbers of mixed width. The asserts check, once and
+        // untimed, that the representations really do collapse.
+        let distinct_count = |d: &[RawBson]| {
+            let src = bench::distinct(bench::values(d.to_vec()), false);
+            bench::collect(src).unwrap().len()
+        };
+        assert_eq!(distinct_count(&addrs), n.div_ceil(4).min(64));
+        assert_eq!(distinct_count(&numbers), 2 * n.div_ceil(5).min(100));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(format!("distinct_documents/{n}")),
+            &n,
+            |b, _| {
+                b.iter_batched(
+                    || addrs.clone(),
+                    |d| {
+                        let src = bench::distinct(bench::values(d), false);
+                        black_box(bench::collect(src).unwrap())
+                    },
+                    BatchSize::PerIteration,
+                )
+            },
+        );
+        group.bench_with_input(
+            BenchmarkId::from_parameter(format!("distinct_mixed_numeric/{n}")),
+            &n,
+            |b, _| {
+                b.iter_batched(
+                    || numbers.clone(),
+                    |d| {
+                        let src = bench::distinct(bench::values(d), false);
                         black_box(bench::collect(src).unwrap())
                     },
                     BatchSize::PerIteration,
