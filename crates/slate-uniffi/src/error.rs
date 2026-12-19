@@ -44,6 +44,12 @@ pub enum SlateError {
     TypeMismatch {
         message: String,
     },
+    /// An update operator's integer result overflowed a 64-bit integer (`$inc`
+    /// on an Int64 near its limit). The failing document was left unchanged.
+    /// The message names the operator and the path.
+    NumericOverflow {
+        message: String,
+    },
     /// The store was written by a newer Slate: an on-disk format is at a version
     /// this binary doesn't support, so opening it was refused and nothing was
     /// changed. Upgrade to a Slate build that supports it. The message names the
@@ -67,6 +73,7 @@ impl fmt::Display for SlateError {
                 write!(f, "resource limit exceeded: {message}")
             }
             SlateError::TypeMismatch { message } => write!(f, "{message}"),
+            SlateError::NumericOverflow { message } => write!(f, "{message}"),
             SlateError::UnsupportedFormatVersion { message } => write!(f, "{message}"),
         }
     }
@@ -109,6 +116,9 @@ impl From<DbError> for SlateError {
             err @ DbError::TypeMismatch { .. } => SlateError::TypeMismatch {
                 message: err.to_string(),
             },
+            err @ DbError::NumericOverflow { .. } => SlateError::NumericOverflow {
+                message: err.to_string(),
+            },
             err @ DbError::UnsupportedFormatVersion { .. } => {
                 SlateError::UnsupportedFormatVersion {
                     message: err.to_string(),
@@ -134,6 +144,20 @@ mod tests {
         match SlateError::from(err) {
             SlateError::TypeMismatch { message } => assert_eq!(message, want),
             other => panic!("expected TypeMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn numeric_overflow_keeps_its_own_variant_and_message() {
+        let err = DbError::NumericOverflow {
+            operator: "$inc".to_string(),
+            path: "n".to_string(),
+            found: "long".to_string(),
+        };
+        let want = err.to_string();
+        match SlateError::from(err) {
+            SlateError::NumericOverflow { message } => assert_eq!(message, want),
+            other => panic!("expected NumericOverflow, got {other:?}"),
         }
     }
 

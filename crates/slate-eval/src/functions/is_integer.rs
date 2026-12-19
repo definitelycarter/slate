@@ -18,8 +18,10 @@ use super::arity;
 
 /// Whether an `f64` represents a signed 64-bit integer: finite, no fractional
 /// part, and within range. `i64::MAX as f64` rounds up to 2^63 (= i64::MAX + 1),
-/// so the upper bound is exclusive; `i64::MIN as f64` is exactly -2^63.
-fn is_i64_value(f: f64) -> bool {
+/// so the upper bound is exclusive; `i64::MIN as f64` is exactly -2^63. The
+/// `INT*` functions accept a non-integer argument by the same rule (via
+/// `int_value`), so the two agree.
+pub(super) fn is_i64_value(f: f64) -> bool {
     f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64
 }
 

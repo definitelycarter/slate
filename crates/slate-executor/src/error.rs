@@ -3,7 +3,7 @@
 use std::fmt;
 
 use slate_engine::EngineError;
-use slate_eval::{ApplyError, EvalError, TypeMismatch};
+use slate_eval::{ApplyError, EvalError, NumericOverflow, TypeMismatch};
 use slate_rawbson::RawMergeError;
 
 /// An error raised while executing a plan.
@@ -14,6 +14,10 @@ pub enum ExecError {
     /// string, `$push` onto a non-array, a dotted path through a non-document).
     /// Raised before the document is written, so it is left unchanged.
     TypeMismatch(TypeMismatch),
+    /// An update operator's integer result overflowed an Int64 (`$inc` near
+    /// the limit). Raised before the document is written, so it is left
+    /// unchanged.
+    NumericOverflow(NumericOverflow),
     Engine(EngineError),
     Mutation(RawMergeError),
     /// A validator rejected a document, errored, or is bound to an unregistered
@@ -47,6 +51,7 @@ impl fmt::Display for ExecError {
         match self {
             ExecError::Eval(e) => write!(f, "evaluation error: {e}"),
             ExecError::TypeMismatch(e) => write!(f, "type mismatch: {e}"),
+            ExecError::NumericOverflow(e) => write!(f, "numeric overflow: {e}"),
             ExecError::Engine(e) => write!(f, "engine error: {e}"),
             ExecError::Mutation(e) => write!(f, "mutation error: {e}"),
             ExecError::Validation(m) => write!(f, "validation failed: {m}"),
@@ -88,6 +93,7 @@ impl From<ApplyError> for ExecError {
         match e {
             ApplyError::Eval(e) => ExecError::Eval(e),
             ApplyError::TypeMismatch(e) => ExecError::TypeMismatch(e),
+            ApplyError::NumericOverflow(e) => ExecError::NumericOverflow(e),
         }
     }
 }

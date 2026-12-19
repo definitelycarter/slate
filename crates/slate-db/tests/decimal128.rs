@@ -231,3 +231,61 @@ fn scalar_functions_read_a_decimal_as_its_f64_value() {
         );
     }
 }
+
+#[test]
+fn vector_and_geo_functions_read_decimal_numbers() {
+    // Regression for #119: a decimal vector element or GeoJSON coordinate made
+    // `VECTORDISTANCE` and the `ST_*` functions undefined.
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("items").execute(&txn).unwrap();
+    db.collection("items")
+        .insert_one(doc! {
+            "_id": "g",
+            "v": [dec("1"), dec("2"), dec("3")],
+            "vnan": [dec("NaN"), dec("1"), dec("1")],
+            "here": { "type": "Point", "coordinates": [dec("-84.388"), dec("33.756")] },
+            "there": { "type": "Point", "coordinates": [dec("-122.335"), dec("47.608")] },
+            "bad": { "type": "Point", "coordinates": [dec("Infinity"), dec("0")] },
+            "box": { "type": "Polygon", "coordinates": [[
+                [dec("-85"), dec("33")], [dec("-84"), dec("33")], [dec("-84"), dec("34")],
+                [dec("-85"), dec("34")], [dec("-85"), dec("33")],
+            ]] },
+        })
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+
+    assert_eq!(
+        one(&db, "VECTORDISTANCE(c.v, [4, 5, 6], 'dotproduct')"),
+        Bson::Double(32.0)
+    );
+    assert_eq!(
+        one(&db, "VECTORDISTANCE(c.v, [1.0, 2.0, 3.0], 'euclidean')"),
+        Bson::Double(0.0)
+    );
+    assert!(is_nan_double(&one(
+        &db,
+        "VECTORDISTANCE(c.vnan, [1, 1, 1], 'dotproduct')"
+    )));
+
+    let as_doubles = "{'type': 'Point', 'coordinates': [-122.335, 47.608]}";
+    assert_eq!(
+        one(&db, "ST_DISTANCE(c.here, c.there)"),
+        one(
+            &db,
+            &format!(
+                "ST_DISTANCE({{'type': 'Point', 'coordinates': [-84.388, 33.756]}}, {as_doubles})"
+            )
+        )
+    );
+    assert_eq!(one(&db, "ST_WITHIN(c.here, c.box)"), Bson::Boolean(true));
+    assert_eq!(
+        one(&db, "ST_INTERSECTS(c.box, c.here)"),
+        Bson::Boolean(true)
+    );
+    assert_eq!(one(&db, "ST_ISVALID(c.box)"), Bson::Boolean(true));
+    assert!(matches!(one(&db, "ST_AREA(c.box)"), Bson::Double(a) if a > 0.0));
+    // An infinite decimal coordinate is out of range, as an infinite double is.
+    assert_eq!(one(&db, "ST_ISVALID(c.bad)"), Bson::Boolean(false));
+}

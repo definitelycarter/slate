@@ -239,7 +239,8 @@ dotted paths into arrays, and `NaN` and `null` range bounds (see above).
 The primary-key field cannot be mutated (the planner rejects it). Unknown `$`
 operators error. An operator that meets a stored value of the wrong type returns
 `DbError::TypeMismatch` and leaves the document unchanged; see
-[Type mismatches](#type-mismatches).
+[Type mismatches](#type-mismatches). An `$inc` whose sum overflows an Int64
+returns `DbError::NumericOverflow`, also leaving the document unchanged.
 
 ### `$set`
 
@@ -274,7 +275,13 @@ would become `Int64`), `$inc` keeps integer results integral (an `Int32` stays
 [`INC`](./functions.md#inccurrent-delta)), and
 a missing field starts from zero. The amount must be an int, long or double (a
 Decimal128 amount is rejected, [#79](https://github.com/definitelycarter/slate/issues/79)), and the stored value must be a number: `$inc` on a string, bool, null or any other non-number is a type
-mismatch. Overflowing an Int64 isn't handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
+mismatch. A sum that doesn't fit an Int64 fails the update with
+`DbError::NumericOverflow { operator, path, found }` and leaves the document
+unchanged, as in MongoDB: there is no wrapping, and no silent switch to a double
+([#62](https://github.com/definitelycarter/slate/issues/62)). An `Int32` sum that
+overflows becomes an `Int64` instead (`2147483647` + `1` → `2147483648`), and an
+amount or stored value that is a double makes the result a double, which can't
+overflow.
 
 ### `$push` / `$lpush`
 
@@ -333,6 +340,7 @@ these as `TypeMismatch`, `BadValue` or `PathNotViable`; Slate has one variant.
 | Update | Stored value | Result |
 |---|---|---|
 | `$inc` | not a number | type mismatch |
+| `$inc` | an int or long, and the sum doesn't fit an Int64 | numeric overflow (`DbError::NumericOverflow`) |
 | `$push` / `$lpush` / `$pop` | not an array (null included) | type mismatch |
 | any operator but `$unset`, on `"a.b"` | `a` a scalar or null | type mismatch |
 | any operator, on `"tags.0"` or `"tags.x"` | `tags` an array | type mismatch (until array-element paths land, [#53](https://github.com/definitelycarter/slate/issues/53)) |
@@ -341,7 +349,8 @@ these as `TypeMismatch`, `BadValue` or `PathNotViable`; Slate has one variant.
 | `$pop` / `$unset` | missing | no change |
 | `$rename` from a missing field (or a path through one) | — | no change; the target is kept |
 
-**One document is all or nothing.** The error is raised while the new document
+**One document is all or nothing.** The error (a type mismatch or a numeric
+overflow) is raised while the new document
 is built, before it is written, so a document with one failing operator keeps
 every field as it was — including the ones the other operators would have set.
 
@@ -357,5 +366,6 @@ mismatch; MongoDB supports it (`1.5` → `2.5`). Slate's `INC` handles int, long
 and double only ([#79](https://github.com/definitelycarter/slate/issues/79)).
 
 The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still
-return `undefined` for an argument of the wrong type, like every other function;
-only the update path turns that into an error.
+return `undefined` for an argument of the wrong type, like every other function,
+and `INC` returns `undefined` for an Int64 overflow, like integer `+`; only the
+update path turns these into errors.

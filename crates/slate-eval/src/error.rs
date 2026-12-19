@@ -57,6 +57,35 @@ impl fmt::Display for TypeMismatch {
 
 impl std::error::Error for TypeMismatch {}
 
+/// An update operator's integer result doesn't fit a 64-bit integer: `$inc` on
+/// an Int64 near its limit (an Int32 sum that overflows is promoted to Int64
+/// instead, as in MongoDB). MongoDB errors here rather than wrapping, and so
+/// does Slate. The document is left as it was (the error is raised before
+/// anything is written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumericOverflow {
+    /// The update operator that failed.
+    pub operator: slate_ast::UpdateOp,
+    /// The update's target path, dotted (`"a.b"`).
+    pub path: String,
+    /// The BSON type of the stored value, by its Mongo `$type` name (`"long"`).
+    pub found: &'static str,
+}
+
+impl fmt::Display for NumericOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} on '{}': the result overflows a 64-bit integer (stored {})",
+            self.operator.name(),
+            self.path,
+            self.found
+        )
+    }
+}
+
+impl std::error::Error for NumericOverflow {}
+
 /// An error from applying an `UPDATE`'s assignments to a document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyError {
@@ -64,6 +93,8 @@ pub enum ApplyError {
     Eval(EvalError),
     /// An operator met a stored value of the wrong type.
     TypeMismatch(TypeMismatch),
+    /// An operator's integer result overflowed.
+    NumericOverflow(NumericOverflow),
 }
 
 impl fmt::Display for ApplyError {
@@ -71,6 +102,7 @@ impl fmt::Display for ApplyError {
         match self {
             ApplyError::Eval(e) => e.fmt(f),
             ApplyError::TypeMismatch(e) => write!(f, "type mismatch: {e}"),
+            ApplyError::NumericOverflow(e) => write!(f, "numeric overflow: {e}"),
         }
     }
 }

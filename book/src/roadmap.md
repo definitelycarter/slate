@@ -267,7 +267,9 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **[Unique Indexes](./rfcs/unique-indexes.md)** — *done.* Scalar
   uniqueness via a dual `i`/`u` key format, single-field or compound; numbers
   compare as `f64`; missing counts as null unless the index is `sparse`
-  (MongoDB semantics); scalar-only.
+  (MongoDB semantics); scalar-only. Components are length-prefixed in the
+  `u` key, so strings holding a type byte can't collide (index-encoding v5,
+  [#115](https://github.com/definitelycarter/slate/issues/115)).
 - **[User-Defined Logic](./rfcs/user-defined-logic.md)** — *partially implemented.*
   Triggers, validators, and UDFs are all native now (see Native Functions);
   computed fields, custom key extractors, partial-index filters, and transform
@@ -401,7 +403,9 @@ Targeted hardening tests, on the memory and redb stores:
   operator on a stored value of the wrong type (`$inc` on a string, `$push` onto
   a non-array, a dotted path through a scalar or an array) returns
   `DbError::TypeMismatch` and leaves the document alone; it used to delete or
-  overwrite the field.
+  overwrite the field. An `$inc` that overflows an Int64 returns
+  `DbError::NumericOverflow` and leaves the document alone; it used to panic in
+  debug builds and write a wrapped value in release builds (#62).
 - **NaN ordering** — *covered* (`slate-db/tests/nan_ordering.rs`). `ORDER BY`,
   `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
   below every other number in any insertion order, both from a full scan and

@@ -42,9 +42,9 @@ SELECT VALUE UPPER("hello world")
   functions and `ABS` return a `Double` (`FLOOR` of decimal `-2.5` → `-3.0`), the
   `INT*` functions take an integral decimal, and counts and positions truncate a
   fractional one, as they do a fractional `Double`. `TOSTRING` is the exception: it
-  prints the decimal's own string (`"-2.5"`). `INC` doesn't accept a decimal, and
-  decimal elements of a `VECTORDISTANCE` vector or of GeoJSON coordinates aren't
-  read as numbers.
+  prints the decimal's own string (`"-2.5"`). `VECTORDISTANCE` vectors and
+  GeoJSON coordinates read decimal elements the same way. `INC` doesn't accept a
+  decimal.
 - **Fractional counts and indexes are truncated.** `ARRAY_SLICE`, `CHOOSE`,
   `SUBSTRING`, `LEFT`, `RIGHT`, `INDEX_OF` and `REPLICATE` currently truncate a
   fractional number argument (`CHOOSE(1.9, "a", "b")` → `"a"`) rather than
@@ -277,8 +277,12 @@ SELECT VALUE TRUNC(2.37)
 ## Integer & bitwise
 
 The `INT*` functions operate on integers and return `Int64`. An integral `Double`
-or `Decimal128` (`4.0`) counts as an integer; a fractional or non-numeric argument
-yields `undefined`. `NUMBERBIN` and `INC` are listed here too
+or `Decimal128` (`4.0`) counts as an integer if it is in `i64` range, from -2^63
+up to but not including 2^63 (the rule `IS_INTEGER` uses); a fractional,
+out-of-range or non-numeric argument yields `undefined`. So the double 2^63
+(`9223372036854775808`) is undefined rather than read as `i64::MAX`. A decimal
+is judged by its `f64` value, so a decimal that rounds to 2^63, such as
+`9223372036854775807`, is out of range too. `NUMBERBIN` and `INC` are listed here too
 but follow their own rules below.
 
 ### `INTADD(num1, num2)`
@@ -391,7 +395,7 @@ SELECT VALUE NUMBERBIN(37.752, 10)
 
 ### `INC(current, delta)`
 Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which returns `Int64` for any two integers, so an `Int32` would become `Int64`).
-- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). Int64 overflow is not handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
+- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). A sum that doesn't fit an `Int64` yields undefined, like integer `+` (never a wrapped value); `$inc` turns that into a `NumericOverflow` error ([#62](https://github.com/definitelycarter/slate/issues/62)).
 - **Example:** `INC(6, 1)` → `7`
 
 ```slate-sql
@@ -1084,8 +1088,9 @@ numbers. `metric` is an optional string (case-insensitive): `"cosine"` (default)
 - **Returns:** Double. Following Cosmos's `VectorDistance`, the *sense* depends on
   the metric: **`cosine`/`dotproduct` are similarities** (higher is closer, so
   `ORDER BY … DESC`), **`euclidean` is a distance** (lower is closer, so
-  `ORDER BY … ASC`). Undefined, non-array, empty, unequal-length, or non-numeric
-  input → undefined; an unknown metric → error.
+  `ORDER BY … ASC`). Elements may be `Int32`, `Int64`, `Double` or `Decimal128`
+  (read as its `f64` value). Undefined, non-array, empty, unequal-length, or
+  non-numeric input → undefined; an unknown metric → error.
 - **Note:** the application supplies the embeddings (Slate stores and compares,
   never generates them). With a flat vector index on the field,
   `ORDER BY VECTORDISTANCE(c.embedding, @q) [DESC|ASC] LIMIT k` is an exact top-k

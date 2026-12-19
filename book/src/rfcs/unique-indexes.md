@@ -5,7 +5,8 @@
 >
 > **Remaining work is tracked in** [#40](https://github.com/definitelycarter/slate/issues/40).
 > Numeric collapse, missing-as-null and the `sparse` option landed in index-encoding
-> v4 ([#20](https://github.com/definitelycarter/slate/issues/20)).
+> v4 ([#20](https://github.com/definitelycarter/slate/issues/20)); length-prefixed
+> components in v5 ([#115](https://github.com/definitelycarter/slate/issues/115)).
 
 Single-field unique indexes enforce that no two live documents share the same value for a field. Created via `collection(..).indexes().create(path, IndexOptions::unique())`; violations surface as `UniqueViolation { index, value, existing_id }`.
 
@@ -15,10 +16,10 @@ A unique index is still a normal indexed path — it keeps its value-first `i` e
 
 ```
 i (scan):     i\0{collection}\0{field}\0{value_bytes}{doc_id_lp}   value: [type][ttl?]
-u (enforce):  u\0{collection}\0{field}\0{type_byte}{value_bytes}   value: {doc_id_lp}
+u (enforce):  u\0{collection}\0{field}\0{type_byte}{len}{value_bytes}   value: {doc_id_lp}
 ```
 
-The `u` key omits the doc_id (a unique value has at most one owner) and folds the BSON type byte into the key so distinct types never alias onto a single slot. Every number shares one type byte (`Double`) and is keyed by its f64 projection, the same 8-byte key the `i` index uses (see [Numeric uniqueness across types](#numeric-uniqueness-across-types)). The null slot is the bare `Null` type byte with no value bytes. A compound key concatenates one `[type_byte][value_bytes]` block per component. The owning `_id` lives in the entry value, so the same `u` entry doubles as a point-lookup that returns the document id directly (see the planner follow-up).
+The `u` key omits the doc_id (a unique value has at most one owner) and folds the BSON type byte into the key so distinct types never alias onto a single slot. Every number shares one type byte (`Double`) and is keyed by its f64 projection, the same 8-byte key the `i` index uses (see [Numeric uniqueness across types](#numeric-uniqueness-across-types)). The null slot is the `Null` type byte with a zero length and no value bytes. Each component is one `[type_byte][len : u32 BE][value_bytes]` block, and a compound key concatenates one per component (a single-field key is the one-component case). The length makes each block self-delimiting: before index-encoding v5 the blocks had none, so a string holding a type byte could run into the next component, and `("a", "b\x02c")` and `("a\x02b", "c")` were one key ([#115](https://github.com/definitelycarter/slate/issues/115)). `u` keys are only ever looked up by equality, never range-scanned, so a length prefix is enough and needs no escaping. It also lets a `UniqueViolation` show a compound value as its tuple, `(a, b)`. The owning `_id` lives in the entry value, so the same `u` entry doubles as a point-lookup that returns the document id directly (see the planner follow-up).
 
 ## Enforcement
 
@@ -59,6 +60,8 @@ The cost of collapsing is inheriting the f64 model's lossiness past 2⁵³: `Int
 ## Upgrade
 
 Opening a store written before index-encoding v4 drops and rebuilds every unique index's `u` entries from the records, under the rules above; existing unique indexes become non-sparse. Data that held distinct slots before can clash now (`1` and `1.0`, or two documents missing the field). The upgrade then fails with `UniqueViolation`, naming the index, the value and the document holding the slot, and — since the migration runs in one transaction that never commits — leaves the store unchanged, still at the old version. This matches creating a unique index over duplicate data. Fix the data (or drop the index) with the older build, then open again.
+
+Opening a v4 store rebuilds the `u` entries again, in the length-prefixed v5 layout. v5 slots are a refinement of v4's (two documents that clash under v5 clashed under v4 too), so this step can't fail on a clash.
 
 ## Slot-stealing safety (why blind `u` deletes are correct)
 
