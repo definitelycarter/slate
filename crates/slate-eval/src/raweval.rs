@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use bson::raw::{BindRawBsonRef, CString, RawArrayBuf, RawBsonRef, RawDocument, RawDocumentBuf};
@@ -25,8 +26,9 @@ use bson::{Bson, RawBson};
 
 use crate::error::{EvalError, Result};
 use crate::eval::{
-    Num, Scalar, and3, arith, as_number, cmp_pred, compare_scalar, decimal_to_f64, or3,
-    scalar_of_bson, values_equal,
+    Num, Scalar, and3, arith, as_number, cmp_pred, compare_scalar, decimal_to_f64, group_tag,
+    hash_group_binary, hash_group_decimal_bytes, hash_group_document, hash_group_object_id,
+    hash_group_scalar, hash_group_str, hash_group_timestamp, or3, scalar_of_bson, values_equal,
 };
 use crate::functions::InvalidRegex;
 use crate::value::Value;
@@ -652,6 +654,64 @@ fn scalar_of_raw(r: RawBsonRef<'_>) -> Option<Scalar<'_>> {
     })
 }
 
+/// [`crate::eval::hash_group_value`] over raw BSON: the hash of `r` equals the
+/// hash of its decoded `Value::Defined`, so the same invariant holds — **if two
+/// values are equal under [`crate::eval::group_values_equal`], they hash
+/// equal.** Scalars and arrays hash in place without allocating; a document is
+/// decoded first, because decoding drops duplicate keys (the last value wins)
+/// and the equality sees the decoded form. Errors only on malformed BSON.
+pub fn hash_group_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()> {
+    match r {
+        RawBsonRef::Int32(_)
+        | RawBsonRef::Int64(_)
+        | RawBsonRef::Double(_)
+        | RawBsonRef::Decimal128(_)
+        | RawBsonRef::String(_)
+        | RawBsonRef::Boolean(_)
+        | RawBsonRef::Null
+        | RawBsonRef::DateTime(_) => match (scalar_of_raw(r), r) {
+            (Some(s), _) => hash_group_scalar(&s, state),
+            (None, RawBsonRef::Decimal128(d)) => hash_group_decimal_bytes(&d, state),
+            // `scalar_of_raw` reads every other type in this arm.
+            (None, _) => state.write_u8(group_tag::DECIMAL_BYTES),
+        },
+        RawBsonRef::Array(arr) => {
+            state.write_u8(group_tag::ARRAY);
+            let mut len = 0_usize;
+            for item in arr {
+                let item = item.map_err(|e| EvalError {
+                    message: format!("could not read array element: {e}"),
+                })?;
+                hash_group_raw(item, state)?;
+                len += 1;
+            }
+            state.write_usize(len);
+        }
+        RawBsonRef::Document(raw) => {
+            let doc = bson::Document::try_from(raw).map_err(|e| EvalError {
+                message: format!("could not read document: {e}"),
+            })?;
+            hash_group_document(&doc, state);
+        }
+        RawBsonRef::ObjectId(oid) => hash_group_object_id(&oid, state),
+        RawBsonRef::Binary(bin) => hash_group_binary(bin.subtype, bin.bytes, state),
+        RawBsonRef::Timestamp(ts) => hash_group_timestamp(ts, state),
+        RawBsonRef::RegularExpression(re) => {
+            hash_group_str(group_tag::REGEX, re.pattern.as_str(), state)
+        }
+        RawBsonRef::JavaScriptCode(code) => hash_group_str(group_tag::JS_CODE, code, state),
+        RawBsonRef::JavaScriptCodeWithScope(c) => {
+            hash_group_str(group_tag::JS_CODE_WITH_SCOPE, c.code, state)
+        }
+        RawBsonRef::Symbol(s) => hash_group_str(group_tag::SYMBOL, s, state),
+        RawBsonRef::DbPointer(_) => state.write_u8(group_tag::DB_POINTER),
+        RawBsonRef::Undefined => state.write_u8(group_tag::BSON_UNDEFINED),
+        RawBsonRef::MaxKey => state.write_u8(group_tag::MAX_KEY),
+        RawBsonRef::MinKey => state.write_u8(group_tag::MIN_KEY),
+    }
+    Ok(())
+}
+
 fn compare(a: &RawValue, b: &RawValue) -> Option<Ordering> {
     compare_scalar(&value_scalar(a)?, &value_scalar(b)?)
 }
@@ -1246,6 +1306,48 @@ mod tests {
     use crate::eval::{Env, eval as owned_eval};
     use bson::{Document, RawDocumentBuf, bson};
     use slate_ast::SelectClause;
+
+    // ── hash_group_raw: the raw twin of hash_group_value (#117) ──
+
+    fn owned_group_hash(v: &Bson) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        crate::eval::hash_group_value(&Value::Defined(v.clone()), &mut h);
+        h.finish()
+    }
+
+    fn raw_group_hash(r: RawBsonRef<'_>) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        hash_group_raw(r, &mut h).unwrap();
+        h.finish()
+    }
+
+    /// A raw value hashes exactly like its decoded form, for every sample, so
+    /// the owned invariant (equal under `group_values_equal` ⇒ equal hash)
+    /// carries over to raw values.
+    #[test]
+    fn raw_group_hash_matches_owned() {
+        for v in crate::eval::tests::group_hash_samples() {
+            let doc = RawDocumentBuf::try_from(&bson::doc! { "v": v.clone() }).unwrap();
+            let raw = doc.get("v").unwrap().unwrap();
+            assert_eq!(raw_group_hash(raw), owned_group_hash(&v), "{v:?}");
+        }
+    }
+
+    /// A raw document with a duplicate key decodes to one field (the last value
+    /// wins), and hashes like that decoded document.
+    #[test]
+    fn raw_group_hash_of_duplicate_keys_matches_decoded() {
+        let mut dup = RawDocumentBuf::new();
+        dup.append(CString::try_from("a").unwrap(), 1_i32);
+        dup.append(CString::try_from("a").unwrap(), 2_i32);
+        let decoded = Bson::Document(Document::try_from(dup.as_ref()).unwrap());
+        assert_eq!(decoded, Bson::Document(bson::doc! { "a": 2 }));
+        let raw = RawBson::Document(dup);
+        assert_eq!(
+            raw_group_hash(raw.as_raw_bson_ref()),
+            owned_group_hash(&decoded)
+        );
+    }
 
     fn parse_expr(src: &str) -> Expression {
         let q = slate_sql::parse(&format!("SELECT VALUE {src} FROM c")).unwrap();

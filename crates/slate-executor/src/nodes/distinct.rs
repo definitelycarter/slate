@@ -1,22 +1,28 @@
-//! The `Distinct` node — deduplicate the input stream by value identity.
+//! The `Distinct` node — deduplicate the input stream by value.
 //!
 //! A lazy transform: emit the first occurrence of each distinct value, drop
-//! later duplicates. Dedup is hash-based (matching v1). Because v2 has
-//! expression `Project`, this needs no field argument — `Project(c.city) →
-//! Distinct` yields distinct cities; over documents it dedups whole documents.
+//! later duplicates. Two values are the same when `GROUP BY` would put them in
+//! one group ([`group_values_equal`]): numbers by value (`1`, `1.0` and a
+//! decimal `1` are one value), `NaN` with `NaN`, arrays element by element and
+//! documents field by field in any key order. Because v2 has expression
+//! `Project`, this needs no field argument — `Project(c.city) → Distinct`
+//! yields distinct cities; over documents it dedups whole documents.
 //!
 //! **Multikey:** an array input is flattened one level — its elements are the
 //! distinct values, not the array as a whole. This matches v1's `distinct`
 //! (the node's only caller today): `distinct("tags")` over `["a","b"]` and
 //! `["b","c"]` yields `a, b, c`.
 
-use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasherDefault, Hasher};
 
-use bson::RawBson;
 use bson::raw::RawBsonRef;
+use bson::{Bson, RawBson};
 
-use slate_eval::EvalError;
+use slate_eval::eval::group_values_equal;
+use slate_eval::raweval::hash_group_raw;
+use slate_eval::{EvalError, Value};
 
 use crate::budget;
 use crate::{ExecError, ValueIter};
@@ -33,7 +39,7 @@ pub(crate) fn execute<'a>(
     flatten: bool,
     cap: Option<usize>,
 ) -> ValueIter<'a> {
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     Box::new(source.flat_map(move |item| {
         let mut emitted: Vec<Result<Option<RawBson>, ExecError>> = match item {
             Ok(Some(value)) => emit_distinct(value, flatten, &mut seen),
@@ -42,7 +48,7 @@ pub(crate) fn execute<'a>(
         };
         // OOM guard: the distinct set is the buffer. Surface the cap breach on the
         // stream right after this row's values; the consumer stops on the error.
-        if let Err(e) = budget::check_cap(seen.len(), cap, "Distinct") {
+        if let Err(e) = budget::check_cap(seen.len, cap, "Distinct") {
             emitted.push(Err(e));
         }
         emitted.into_iter()
@@ -55,18 +61,18 @@ pub(crate) fn execute<'a>(
 fn emit_distinct(
     value: RawBson,
     flatten: bool,
-    seen: &mut HashSet<u64>,
+    seen: &mut Seen,
 ) -> Vec<Result<Option<RawBson>, ExecError>> {
     match value {
         RawBson::Array(arr) if flatten => {
             let mut out = Vec::new();
             for entry in &arr {
                 match entry {
-                    Ok(elem) => {
-                        if seen.insert(hash_value(elem)) {
-                            out.push(Ok(Some(RawBson::from(elem))));
-                        }
-                    }
+                    Ok(elem) => match seen.insert(elem) {
+                        Ok(true) => out.push(Ok(Some(RawBson::from(elem)))),
+                        Ok(false) => {}
+                        Err(e) => out.push(Err(e)),
+                    },
                     Err(e) => out.push(Err(ExecError::Eval(EvalError {
                         message: format!("could not read array element: {e}"),
                     }))),
@@ -74,72 +80,179 @@ fn emit_distinct(
             }
             out
         }
-        other => {
-            if seen.insert(hash_value(other.as_raw_bson_ref())) {
-                vec![Ok(Some(other))]
-            } else {
-                Vec::new()
+        other => match seen.insert(other.as_raw_bson_ref()) {
+            Ok(true) => vec![Ok(Some(other))],
+            Ok(false) => Vec::new(),
+            Err(e) => vec![Err(e)],
+        },
+    }
+}
+
+/// The distinct values seen so far, bucketed by a hash that agrees with
+/// [`group_values_equal`] ([`hash_group_raw`]). The values themselves are kept,
+/// not just their hashes, so a hash collision can never merge two different
+/// values: a hash match is confirmed by comparing the values.
+#[derive(Default)]
+struct Seen {
+    buckets: HashMap<u64, Bucket, BuildHasherDefault<PassThrough>>,
+    /// Distinct values kept, across all buckets (the materialization count).
+    len: usize,
+}
+
+impl Seen {
+    /// Record `value`; `true` if it's new (and now kept), `false` if an equal
+    /// value was seen before.
+    fn insert(&mut self, value: RawBsonRef<'_>) -> Result<bool, ExecError> {
+        let mut hasher = ValueHasher::default();
+        hash_group_raw(value, &mut hasher)?;
+        // Copying the value to keep it (`RawBson::from` below) happens once per
+        // *distinct* value: the caller emits its own copy, and the set must
+        // outlive the row. That is the least keeping values (rather than bare
+        // hashes) can cost; duplicate rows copy nothing.
+        match self.buckets.entry(hasher.finish()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Bucket {
+                    first: RawBson::from(value),
+                    rest: Vec::new(),
+                });
             }
+            Entry::Occupied(mut slot) => {
+                let bucket = slot.get_mut();
+                if same_value(bucket.first.as_raw_bson_ref(), value)? {
+                    return Ok(false);
+                }
+                for kept in &bucket.rest {
+                    if same_value(kept.as_raw_bson_ref(), value)? {
+                        return Ok(false);
+                    }
+                }
+                bucket.rest.push(RawBson::from(value));
+            }
+        }
+        self.len += 1;
+        Ok(true)
+    }
+}
+
+/// The values sharing one hash. Almost every bucket holds one value, kept
+/// inline; `rest` (empty, so unallocated, until then) takes values that are
+/// different but hash the same.
+struct Bucket {
+    first: RawBson,
+    rest: Vec<RawBson>,
+}
+
+/// The hasher behind [`Seen`]'s value hash: an Fx-style multiply-and-rotate
+/// over 8-byte words, with a MurmurHash3 finalizer so every bit of the result
+/// (hashbrown reads both the low and the top bits) depends on the input. It is
+/// much cheaper than SipHash on the short inputs DISTINCT hashes per row.
+/// Collisions only cost a comparison, since every hash match is confirmed with
+/// [`group_values_equal`]. Like the `DefaultHasher::new()` it replaces, it is
+/// unkeyed, so crafted input can force collisions (slower, never wrong).
+#[derive(Default)]
+struct ValueHasher(u64);
+
+impl ValueHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for ValueHasher {
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.mix(u64::from_le_bytes(*word));
+        }
+        // `as_chunks` leaves fewer than 8 bytes in `rest`, so this is in bounds.
+        let mut word = [0_u8; 8];
+        word[..rest.len()].copy_from_slice(rest);
+        // The length keeps "a" and "a\0" apart.
+        self.mix(u64::from_le_bytes(word) ^ ((rest.len() as u64) << 56));
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.mix(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.mix(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.mix(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.mix(n as u64);
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        self.mix(n as u64);
+    }
+}
+
+/// The hasher for [`Seen::buckets`], whose keys are already hashes: it passes a
+/// `u64` key through instead of hashing it a second time.
+#[derive(Default)]
+struct PassThrough(u64);
+
+impl Hasher for PassThrough {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+
+    /// Not reached for a `u64` key; folds the bytes in so it is still a hash.
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
         }
     }
 }
 
-fn hash_value(r: RawBsonRef) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
-    match r {
-        RawBsonRef::String(s) => {
-            0u8.hash(&mut h);
-            s.hash(&mut h);
-        }
-        RawBsonRef::Int32(i) => {
-            1u8.hash(&mut h);
-            i.hash(&mut h);
-        }
-        RawBsonRef::Int64(i) => {
-            2u8.hash(&mut h);
-            i.hash(&mut h);
-        }
-        RawBsonRef::Double(f) => {
-            3u8.hash(&mut h);
-            f.to_bits().hash(&mut h);
-        }
-        RawBsonRef::Boolean(b) => {
-            4u8.hash(&mut h);
-            b.hash(&mut h);
-        }
-        RawBsonRef::DateTime(dt) => {
-            5u8.hash(&mut h);
-            dt.timestamp_millis().hash(&mut h);
-        }
-        RawBsonRef::ObjectId(oid) => {
-            6u8.hash(&mut h);
-            oid.bytes().hash(&mut h);
-        }
-        RawBsonRef::Document(d) => {
-            7u8.hash(&mut h);
-            d.as_bytes().hash(&mut h);
-        }
-        RawBsonRef::Array(a) => {
-            8u8.hash(&mut h);
-            a.as_bytes().hash(&mut h);
-        }
-        RawBsonRef::Null => {
-            9u8.hash(&mut h);
-        }
-        _ => {
-            255u8.hash(&mut h);
-        }
+/// [`group_values_equal`] over two raw values whose hashes matched. Identical
+/// bytes of the same type are always equal (decoding them gives the same value),
+/// so the common case — an exact repeat — compares without decoding. Otherwise
+/// (`1` vs `1.0`, reordered keys, a hash collision) both are decoded and
+/// compared by the `GROUP BY` rule.
+fn same_value(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool, ExecError> {
+    if a == b {
+        return Ok(true);
     }
-    h.finish()
+    Ok(group_values_equal(&decode(a)?, &decode(b)?))
+}
+
+fn decode(r: RawBsonRef<'_>) -> Result<Value, ExecError> {
+    let b = Bson::try_from(r).map_err(|e| {
+        ExecError::Eval(EvalError {
+            message: format!("could not read value: {e}"),
+        })
+    })?;
+    Ok(Value::Defined(b))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::execute;
+    use super::{Seen, execute};
     use crate::collect;
     use crate::nodes::test_support::{bind_c, sv};
     use crate::nodes::{project, values};
-    use bson::{RawBson, rawdoc};
+    use bson::{RawBson, rawbson, rawdoc};
     use slate_planner::RowBinding;
 
     #[test]
@@ -219,5 +332,142 @@ mod tests {
         let rows = vec![ab.clone(), ab.clone(), bc.clone()];
         let out = collect(execute(values::execute(rows), false, None)).unwrap();
         assert_eq!(out, vec![ab, bc]);
+    }
+
+    fn dec(s: &str) -> RawBson {
+        RawBson::Decimal128(s.parse().unwrap())
+    }
+
+    fn distinct(rows: Vec<RawBson>, flatten: bool) -> Vec<RawBson> {
+        collect(execute(values::execute(rows), flatten, None)).unwrap()
+    }
+
+    /// #117: every Decimal128 used to hash alike, so distinct decimals merged.
+    #[test]
+    fn keeps_distinct_decimals_apart() {
+        let rows = vec![dec("1.5"), dec("2.5"), dec("3.5"), dec("2.5")];
+        for flatten in [false, true] {
+            assert_eq!(
+                distinct(rows.clone(), flatten),
+                vec![dec("1.5"), dec("2.5"), dec("3.5")]
+            );
+        }
+    }
+
+    /// #117: equal values in different representations are one value, as in
+    /// GROUP BY; the first one seen is kept.
+    #[test]
+    fn merges_equal_values_across_representations() {
+        let cases: Vec<(Vec<RawBson>, usize)> = vec![
+            (vec![RawBson::Int32(1), RawBson::Double(1.0)], 1),
+            (vec![RawBson::Int64(1), dec("1"), RawBson::Int32(1)], 1),
+            (vec![RawBson::Double(0.0), RawBson::Double(-0.0)], 1),
+            (
+                vec![
+                    RawBson::Double(f64::NAN),
+                    dec("NaN"),
+                    RawBson::Double(-f64::NAN),
+                ],
+                1,
+            ),
+            (vec![rawbson!([1]), rawbson!([1.0])], 1),
+            (vec![rawbson!({ "x": 1 }), rawbson!({ "x": 1.0 })], 1),
+            (
+                vec![rawbson!({ "a": 1, "b": 2 }), rawbson!({ "b": 2, "a": 1 })],
+                1,
+            ),
+            (vec![RawBson::Int32(1), RawBson::String("1".into())], 2),
+            (vec![rawbson!([1, 2]), rawbson!([2, 1])], 2),
+        ];
+        for (rows, want) in cases {
+            let out = distinct(rows.clone(), false);
+            assert_eq!(out.len(), want, "{rows:?} -> {out:?}");
+            // Debug form, since `NaN != NaN`.
+            assert_eq!(
+                format!("{:?}", out[0]),
+                format!("{:?}", rows[0]),
+                "keeps the first"
+            );
+        }
+    }
+
+    /// Multikey (`flatten`): elements of different rows merge by value too.
+    #[test]
+    fn flatten_merges_elements_by_value() {
+        let rows = vec![
+            rawbson!([1, 1.5]),
+            RawBson::Array({
+                let mut a = bson::RawArrayBuf::new();
+                a.push(RawBson::Double(1.0));
+                a.push(dec("1.5"));
+                a.push(dec("2.5"));
+                a
+            }),
+            rawbson!([-0.0, 0]),
+        ];
+        assert_eq!(
+            distinct(rows, true),
+            vec![
+                RawBson::Int32(1),
+                RawBson::Double(1.5),
+                dec("2.5"),
+                RawBson::Double(-0.0)
+            ]
+        );
+    }
+
+    /// A hash match alone never merges: two different values that land in the
+    /// same bucket (forced here, standing in for a 64-bit collision) both stay.
+    #[test]
+    fn hash_collision_does_not_merge_different_values() {
+        let a = RawBson::String("a".into());
+        let b = RawBson::String("b".into());
+        let mut seen = Seen::default();
+        assert!(seen.insert(b.as_raw_bson_ref()).unwrap());
+        // Move `b` into `a`'s bucket, as if the two hashes collided.
+        let mut h = super::ValueHasher::default();
+        slate_eval::raweval::hash_group_raw(a.as_raw_bson_ref(), &mut h).unwrap();
+        let kept: Vec<super::Bucket> = seen.buckets.drain().map(|(_, v)| v).collect();
+        assert_eq!(kept.len(), 1);
+        for bucket in kept {
+            seen.buckets.insert(std::hash::Hasher::finish(&h), bucket);
+        }
+        assert!(seen.insert(a.as_raw_bson_ref()).unwrap());
+        assert!(!seen.insert(a.as_raw_bson_ref()).unwrap());
+        assert_eq!(seen.len, 2);
+    }
+
+    /// The cap counts distinct values, not buckets or rows.
+    #[test]
+    fn cap_counts_distinct_values() {
+        let rows = vec![RawBson::Int32(1), RawBson::Double(1.0), RawBson::Int32(2)];
+        assert!(collect(execute(values::execute(rows.clone()), false, Some(2))).is_ok());
+        assert!(collect(execute(values::execute(rows), false, Some(1))).is_err());
+    }
+
+    /// The value hasher separates byte strings that differ only in length or
+    /// trailing zeros, and spreads small integers over the low bits too.
+    #[test]
+    fn value_hasher_separates_lengths_and_spreads_bits() {
+        use std::hash::Hasher;
+        let hash = |bytes: &[u8]| {
+            let mut h = super::ValueHasher::default();
+            h.write(bytes);
+            h.finish()
+        };
+        let inputs: [&[u8]; 6] = [b"", b"\0", b"a", b"a\0", b"abcdefgh", b"abcdefgh\0"];
+        for (i, a) in inputs.iter().enumerate() {
+            for b in &inputs[i + 1..] {
+                assert_ne!(hash(a), hash(b), "{a:?} vs {b:?}");
+            }
+        }
+        let low: std::collections::HashSet<u64> = (0..64_u64)
+            .map(|n| {
+                let mut h = super::ValueHasher::default();
+                h.write_u64(n);
+                h.finish() & 0xff
+            })
+            .collect();
+        assert!(low.len() > 32, "low byte takes {} values", low.len());
     }
 }

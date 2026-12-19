@@ -28,10 +28,10 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 
 - **Type-identity tests** (`IS_STRING`, …) are strict by BSON type; `IS_INTEGER`
   is a value/range test (Cosmos semantics); comparison coerces numerics by value.
-- **Equality is by value**: `=`, `!=`, `IN` and `GROUP BY` compare arrays and
-  objects deeply (object fields in any order, numbers by value), as Cosmos does,
-  and other BSON values such as `ObjectId`s by value. Ordering comparisons on
-  arrays and objects are undefined. See
+- **Equality is by value**: `=`, `!=`, `IN`, `GROUP BY` and `DISTINCT` compare
+  arrays and objects deeply (object fields in any order, numbers by value), as
+  Cosmos does, and other BSON values such as `ObjectId`s by value. Ordering
+  comparisons on arrays and objects are undefined. See
   [Numbers and comparison](./querying.md#numbers-and-comparison).
 - **Number model:** every number is a 64-bit double, so math functions return a
   `Double` (`CEILING(0)` → `0.0`). The exceptions: `ABS` returns `Int64` for
@@ -56,7 +56,7 @@ object/array literals) plus the `IN` / `BETWEEN` / `LIKE` predicate forms below.
 - `IN (a, b, …)` — desugars to an OR of equalities → sargable `IndexMerge(Or)`; `NOT IN` supported.
 - `BETWEEN x AND y` — desugars to `>= x AND <= y` (inclusive) → sargable range; `NOT BETWEEN` supported.
 - `LIKE <pattern> [ESCAPE c]` — desugars to a safely-escaped, anchored `REGEXMATCH` (the wildcards `%`/`_` and `[…]`/`[^…]` sets become regex constructs; every other character is escaped to a literal, so a pattern is never a regex-injection vector); `NOT LIKE` supported.
-- `DISTINCT` (`SELECT DISTINCT …`) — dedups whole projected rows (an array value counts as one value; no Mongo-style flattening).
+- `DISTINCT` (`SELECT DISTINCT …`) — dedups whole projected rows (an array value counts as one value; no Mongo-style flattening), using `GROUP BY`'s equality: `1` and `1.0` are one value, as are `[1]` and `[1.0]`, `{a: 1, b: 2}` and `{b: 2, a: 1}`, `0.0` and `-0.0`, and all `NaN`s. The first one met is returned.
 - `TOP n` — a result cap; follows `DISTINCT`, mutually exclusive with `OFFSET`/`LIMIT`.
 
 ## Clauses

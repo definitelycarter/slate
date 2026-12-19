@@ -539,11 +539,11 @@ fn sorted_distinct_puts_nan_first() {
     }
 }
 
-/// DISTINCT dedups by exact stored value, not by the ordering's equality:
-/// two NaN payloads, and `1` vs `1.0`, stay distinct, while GROUP BY merges
-/// them.
+/// DISTINCT dedups with GROUP BY's equality (#117): two NaN payloads are one
+/// value, and so are `1` and `1.0`, exactly as GROUP BY merges them. (Before
+/// #117, DISTINCT kept both pairs apart.)
 #[test]
-fn distinct_keeps_nan_payloads_and_widths_apart() {
+fn distinct_merges_nan_payloads_and_widths_like_group_by() {
     let docs = vec![
         doc! { "_id": 1, "v": f64::NAN },
         doc! { "_id": 2, "v": -f64::NAN },
@@ -558,7 +558,7 @@ fn distinct_keeps_nan_payloads_and_widths_apart() {
             .map(|b| show(Some(b)))
             .collect();
         got.sort();
-        assert_eq!(got, strs(&["1", "1", "NaN", "NaN"]), "{setup:?}");
+        assert_eq!(got, strs(&["1", "NaN"]), "{setup:?}");
         assert_eq!(groups(&db, setup), strs(&["1:2", "NaN:2"]), "{setup:?}");
     }
 }
