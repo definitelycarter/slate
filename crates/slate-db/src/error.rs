@@ -57,6 +57,21 @@ pub enum DbError {
         /// (`"string"`, `"null"`, `"array"`, …).
         found: String,
     },
+    /// An update operator's integer result doesn't fit a 64-bit integer: `$inc`
+    /// on an Int64 near its limit (an Int32 sum that overflows becomes an Int64
+    /// instead). MongoDB fails the update here too, rather than wrapping. The
+    /// failing document is left unchanged; in an `update_many`, documents
+    /// updated before it keep their changes in the open transaction, as for
+    /// [`TypeMismatch`](Self::TypeMismatch).
+    NumericOverflow {
+        /// The update operator, by its Mongo name (`"$inc"`).
+        operator: String,
+        /// The update's target path, dotted (`"a.b"`).
+        path: String,
+        /// The BSON type of the stored value, by its Mongo `$type` name
+        /// (`"long"` or `"int"`).
+        found: String,
+    },
     /// The store was written by a newer Slate: a persisted on-disk format is at
     /// a version this binary doesn't understand, so
     /// [`DatabaseBuilder::open`](crate::DatabaseBuilder::open) refuses it rather
@@ -127,6 +142,14 @@ impl fmt::Display for DbError {
                     Ok(())
                 }
             }
+            DbError::NumericOverflow {
+                operator,
+                path,
+                found,
+            } => write!(
+                f,
+                "numeric overflow: {operator} on '{path}' would overflow a 64-bit integer (stored {found}); the document was not changed"
+            ),
             DbError::UnsupportedFormatVersion {
                 format,
                 found,
@@ -243,6 +266,11 @@ impl From<slate_executor::ExecError> for DbError {
                 path: tm.path,
                 field: tm.field,
                 found: tm.found.to_string(),
+            },
+            E::NumericOverflow(o) => DbError::NumericOverflow {
+                operator: o.operator.name().to_string(),
+                path: o.path,
+                found: o.found.to_string(),
             },
             E::Engine(en) => en.into(),
             // `ExecError::Mutation` wraps a `slate_rawbson::RawMergeError` from the
@@ -379,6 +407,31 @@ mod tests {
         assert_eq!(
             mapped.to_string(),
             "type mismatch: $inc on 'n' expects a number, found string"
+        );
+    }
+
+    #[test]
+    fn exec_numeric_overflow_maps_to_db_numeric_overflow() {
+        let err = slate_executor::ExecError::NumericOverflow(slate_eval::NumericOverflow {
+            operator: slate_ast::UpdateOp::Inc,
+            path: "a.n".to_string(),
+            found: "long",
+        });
+        let mapped: DbError = err.into();
+        match &mapped {
+            DbError::NumericOverflow {
+                operator,
+                path,
+                found,
+            } => assert_eq!(
+                (operator.as_str(), path.as_str(), found.as_str()),
+                ("$inc", "a.n", "long")
+            ),
+            other => panic!("expected NumericOverflow, got {other:?}"),
+        }
+        assert_eq!(
+            mapped.to_string(),
+            "numeric overflow: $inc on 'a.n' would overflow a 64-bit integer (stored long); the document was not changed"
         );
     }
 
