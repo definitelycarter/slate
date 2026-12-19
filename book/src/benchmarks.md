@@ -21,7 +21,7 @@ It lives behind the `bench-internals` feature, which exposes `slate_executor::be
 Coverage is one scenario per node:
 
 - **Source / storage:** `scan`, `index_scan` (`eq`, `range_lower`/`range_upper`/`range_both`, `full`), `key_lookup`, `index_merge` (`or`, `and`), `intersect` (`skew`, `balanced`), each paired with a `hashmerge_*` arm. These read a seeded MemoryStore engine (collection `people`, indexed on `age` and `status`; the intersect cases use a second `items` fixture indexed on `big`/`sel`/`tri`); the engine + read transaction are built once outside the timed loop (the `txn` must outlive the iterator), and only opening the iterator and draining it is timed.
-- **In-memory transforms:** `bind`, `filter` (`cheap`/`expensive`), `project` (`identity`/`computed`), `sort` (`single`/`multi`), `limit_skip_take`, `distinct` (`flatten_false`/`flatten_true`), `unwind`, `aggregate` (`count`/`sum`/`array_agg`), `having`. A transform consumes its source `ValueIter`, so the source is rebuilt each iteration from a once-built `Vec<RawBson>` via the `values` (or `bind`) wrapper. A `values_passthrough/<size>` baseline is included at each size so a transform's *marginal* cost is `transform − passthrough`.
+- **In-memory transforms:** `bind`, `filter` (`cheap`/`expensive`), `project` (`identity`/`computed`), `sort` (`single`/`multi`), `limit_skip_take`, `distinct` (`flatten_false`/`flatten_true`, plus `documents` — small sub-documents equal across key order and numeric width, decoded per row to hash — and `mixed_numeric` — `Int32`/`Int64`/`Double`/`Decimal128` equal by value), `unwind`, `aggregate` (`count`/`sum`/`array_agg`), `having`. A transform consumes its source `ValueIter`, so the source is rebuilt each iteration from a once-built `Vec<RawBson>` via the `values` (or `bind`) wrapper. A `values_passthrough/<size>` baseline is included at each size so a transform's *marginal* cost is `transform − passthrough`.
 
 The `intersect_*` cases pair each galloping `IndexIntersect` with a `hashmerge_*` arm — the `IndexMerge(And)` it replaces over the same two `Eq` scans — so the `intersect_*` ÷ `hashmerge_*` ratio at each size *is* the [Index Intersection RFC](./rfcs/index-intersection-strategy.md)'s win: a large speedup under **skew** (`big` ≈ n/2 ∩ `sel` ≈ n/50 — the skip-merge is bounded by the selective side; the hash merge reads all of `big`) and no regression when **balanced** (`big` ∩ `tri`, heavily interleaved — galloping's worst case).
 
@@ -90,6 +90,8 @@ Results from a single collection (10,000 records).
 | distinct: contacts_count (indexed) + sort asc | ~4.7ms | 100 | Sort on RawBson::Array, negligible at 100 values |
 | distinct: rec1 with status='active' filter | ~3.6ms | 3 | IndexScan narrows to ~50% of records |
 | distinct: last_contacted_at (high cardinality) | ~4.9ms | ~7,000 | HashSet O(1) dedup, ~70% of records have value |
+
+The current `distinct` harness also measures distinct by value, which this snapshot predates: `distinct_documents` (an `addr` sub-document, 64 distinct values each written four ways — reordered keys, `Int64`, `Double` and `Decimal128` fields) and `distinct_mixed_numeric` (a `qty` number as `Int32`/`Int64`/`Double`/`Decimal128`, 200 distinct values), each through `find().distinct()` (`…/find/<n>`) and `SELECT DISTINCT VALUE` (`…/sql/<n>`).
 
 ### Upsert / Merge
 

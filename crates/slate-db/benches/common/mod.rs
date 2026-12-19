@@ -504,3 +504,59 @@ pub fn archived_batch(start: usize, n: usize) -> Vec<bson::Document> {
         })
         .collect()
 }
+
+// ── Distinct-value fixtures ─────────────────────────────────
+
+/// `n` realistic documents plus two fields whose distinct values `GROUP BY`
+/// equality has to look inside, for the distinct-by-value benchmarks:
+///
+/// - `addr`: a small sub-document, one of 64 addresses (`(i / 4) % 64`) written
+///   one of four ways that are one value: `{city, zip, floor: 1}` as written,
+///   with its keys reordered, with `zip`/`floor` as `Int64`, and with `floor` as
+///   a `Double` and `zip` as a `Decimal128`.
+/// - `qty`: `v = (i / 5) % 100` as `Int32`, `Int64`, `Double` or `Decimal128`
+///   (one value), or `v + 0.5` as a `Double` (another): 200 distinct values.
+///
+/// Neither field is indexed, so both distincts scan every document.
+pub fn distinct_values_engine(n: usize) -> Database<MemoryStore> {
+    const CITIES: &[&str] = &["Austin", "Boston", "Chicago", "Denver"];
+    let engine = db_builder().open(MemoryStore::new()).unwrap();
+    let txn = engine.begin(false).unwrap();
+    engine.collections().create("bench").execute(&txn).unwrap();
+    let decimal = |v: i32| bson::Bson::Decimal128(v.to_string().parse().unwrap());
+    let mut rng = StdRng::seed_from_u64(42);
+    let docs: Vec<bson::Document> = (0..n)
+        .map(|i| {
+            let mut doc = generate_realistic_doc(&mut rng, i);
+            let k = (i / 4) % 64;
+            let city = CITIES[k % CITIES.len()];
+            let zip = 78_700 + k as i32;
+            let addr = match i % 4 {
+                0 => bson::doc! { "city": city, "zip": zip, "floor": 1_i32 },
+                1 => bson::doc! { "floor": 1_i32, "zip": zip, "city": city },
+                2 => bson::doc! { "city": city, "zip": i64::from(zip), "floor": 1_i64 },
+                _ => bson::doc! { "zip": decimal(zip), "city": city, "floor": 1.0 },
+            };
+            doc.insert("addr", addr);
+            let v = ((i / 5) % 100) as i32;
+            let qty = match i % 5 {
+                0 => bson::Bson::Int32(v),
+                1 => bson::Bson::Int64(i64::from(v)),
+                2 => bson::Bson::Double(f64::from(v)),
+                3 => decimal(v),
+                _ => bson::Bson::Double(f64::from(v) + 0.5),
+            };
+            doc.insert("qty", qty);
+            doc
+        })
+        .collect();
+    for chunk in docs.chunks(1000) {
+        engine
+            .collection("bench")
+            .insert_many(chunk.to_vec())
+            .execute(&txn)
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    engine
+}

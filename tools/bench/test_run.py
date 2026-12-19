@@ -356,6 +356,76 @@ class Machine(Quiet):
             self.assertFalse(bench.run_quietly(["true"], ".", None))
 
 
+class Launch(unittest.TestCase):
+    """The prefix every benchmark binary runs under."""
+
+    def which(self, *found):
+        return lambda tool: f"/usr/bin/{tool}" if tool in found else None
+
+    def launcher(self, system, which, works=True):
+        calls = []
+
+        def setarch_works(machine):
+            calls.append(machine)
+            return works
+
+        return bench.launcher(system, "aarch64", which, 4, setarch_works), calls
+
+    def test_linux_with_setarch_turns_aslr_off_and_pins(self):
+        (prefix, aslr_off), calls = self.launcher("Linux", self.which("setarch", "taskset"))
+        self.assertEqual(prefix, ["setarch", "aarch64", "-R", "taskset", "-c", "3"])
+        self.assertTrue(aslr_off)
+        self.assertEqual(calls, ["aarch64"])
+
+    def test_linux_without_setarch_only_pins(self):
+        (prefix, aslr_off), calls = self.launcher("Linux", self.which("taskset"))
+        self.assertEqual(prefix, ["taskset", "-c", "3"])
+        self.assertFalse(aslr_off)
+        self.assertEqual(calls, [])
+
+    def test_a_refused_setarch_is_not_used(self):
+        (prefix, aslr_off), _ = self.launcher("Linux", self.which("setarch", "taskset"), works=False)
+        self.assertEqual(prefix, ["taskset", "-c", "3"])
+        self.assertFalse(aslr_off)
+
+    def test_elsewhere_runs_unchanged(self):
+        (prefix, aslr_off), calls = self.launcher("Darwin", self.which("setarch"))
+        self.assertEqual(prefix, [])
+        self.assertFalse(aslr_off)
+        self.assertEqual(calls, [])
+
+    def test_measure_runs_the_binary_under_the_prefix_and_names_the_binary(self):
+        launched = []
+
+        def run_quietly(args, cwd, env, name=None):
+            launched.append((args, name))
+            results = Path(env["CRITERION_HOME"]) / "case" / "new"
+            results.mkdir(parents=True)
+            (results / "benchmark.json").write_text('{"full_id": "case"}')
+            (results / "estimates.json").write_text('{"median": {"point_estimate": 5}}')
+            return True
+
+        prefix = ["setarch", "aarch64", "-R", "taskset", "-c", "3"]
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.object(bench, "this_machine", return_value=(prefix, True)),
+            mock.patch.object(bench, "run_quietly", run_quietly),
+            mock.patch.object(bench, "build_running", return_value=False),
+        ):
+            cases = bench.measure("/t/release/deps/query-abc", ".", Path(d) / "r", {})
+        self.assertEqual(cases, {"case": 5})
+        self.assertEqual(launched, [([*prefix, "/t/release/deps/query-abc", *bench.CRITERION_ARGS], "query-abc")])
+
+    def test_report_says_whether_aslr_was_off(self):
+        result = bench.Result("h", "c", 100, 100, 0.01)
+        off = bench.report(bench.Outcome(B, A, [result], [], 60, bench.Limits(), True), "merge base")
+        on = bench.report(bench.Outcome(B, A, [result], [], 60), "merge base")
+        empty = bench.report(bench.Outcome(B, A, [], [], 60, bench.Limits(), True), "merge base")
+        self.assertIn("ASLR off (`setarch -R`).", off)
+        self.assertIn("ASLR on.", on)
+        self.assertNotIn("ASLR", empty)
+
+
 KNOWN = {
     "slate-db/find": bench.Harness("slate-db", "find", ("bench-internals",)),
     "slate-db/write": bench.Harness("slate-db", "write", ("bench-internals",)),
@@ -491,7 +561,12 @@ class Benchmark(Quiet):
             self.measured.append((binary, criterion_args))
             return {"case": 100}
 
-        for name, fake in (("harnesses", lambda _tree: KNOWN), ("build", build), ("measure", measure)):
+        for name, fake in (
+            ("harnesses", lambda _tree: KNOWN),
+            ("build", build),
+            ("measure", measure),
+            ("this_machine", lambda: ([], True)),
+        ):
             patch = mock.patch.object(bench, name, fake)
             patch.start()
             self.addCleanup(patch.stop)
@@ -535,6 +610,10 @@ class Benchmark(Quiet):
         self.repo.benchmark(B, A, lambda _known: {"slate-db/find"})
         self.assertEqual(len(self.measured), len(bench.SCHEDULE))
         self.assertTrue(all(args == bench.CRITERION_ARGS for _, args in self.measured))
+
+    def test_the_outcome_records_whether_aslr_was_off(self):
+        outcome = self.repo.benchmark(B, A, lambda _known: {"slate-db/find"})
+        self.assertTrue(outcome.aslr_off)
 
 
 class EmptyRun(Quiet):
