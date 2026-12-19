@@ -17,7 +17,7 @@ uses `.[]` (`"tags.[]"`), described under [Array fields](#array-fields).
 
 Unlike MongoDB, a plain dotted path does not look inside arrays: `"items.sku"`
 on an array of sub-documents, or a positional `"tags.0"`, resolves to nothing. So
-equality, range and `$exists` don't match it, and `$ne`/`$nin` match every
+equality, range, regex and `$exists` don't match it, and `$ne`/`$nin` match every
 document. Use the explicit `.[]` form (`"items.[].sku"`) for array membership;
 positional paths aren't supported ([#92](https://github.com/definitelycarter/slate/issues/92)).
 
@@ -51,8 +51,9 @@ As a special case, `{ "field": null }` also matches documents where the field is
 
 The value must be a scalar. A document or array value (an exact sub-document or
 array match in MongoDB) is a translation error, as is `{}`. A BSON regex value is
-compared as a value, not used as a pattern, so against a string field it matches
-nothing; use `$regex` for a pattern ([#94](https://github.com/definitelycarter/slate/issues/94)).
+a **pattern match**, as in MongoDB: `{ "name": /^prem/i }` means exactly
+`{ "name": { "$regex": "^prem", "$options": "i" } }` (see [`$regex`](#regex--options)).
+To match a stored regex value itself, use `$eq`.
 
 **On an indexed field.** A scalar index on `field` has no entry for a document
 whose `field` is an array, so the index alone can only answer the scalar half.
@@ -71,6 +72,9 @@ Explicit form of implicit equality (same `= OR ARRAY_CONTAINS` semantics):
 products
 { "category": { "$eq": "Furniture" } }
 ```
+Unlike the implicit form, `$eq` with a regex value compares by value: it
+matches a document whose stored field is that same regex (same pattern and
+options), or an array containing it.
 
 ### Comparison — `$gt`, `$gte`, `$lt`, `$lte`
 
@@ -78,12 +82,35 @@ products
 products
 { "price": { "$gt": 25, "$lt": 400 } }
 ```
-Multiple operators in one sub-document AND together (`price > 25 AND price < 400`).
-Comparisons are **type-bracketed** like SQL — a number bound only matches numbers,
-a string bound only strings. (Not available on explicit `.[]` array paths.)
-A range operator compares the field's own value, so an array-valued field never
-matches it: MongoDB's `{ "scores": { "$gt": 10 } }` matches when any element is
-greater than 10, but Slate has no element-wise range test ([#93](https://github.com/definitelycarter/slate/issues/93)).
+Each bound matches, as in MongoDB, when the field's value satisfies it **or any
+element of an array value does**: `{ "scores": { "$gt": 10 } }` matches
+`{ "scores": [5, 50] }`. It is the range counterpart of equality's
+`= OR ARRAY_CONTAINS`: `c.scores > 10 OR ARRAY_ANY_GT(c.scores, 10)` (see
+[`ARRAY_ANY_GT`](./functions.md#array_any_gtarr-value--array_any_gte--array_any_lt--array_any_lte)).
+
+Multiple operators in one sub-document AND together, each tested on its own:
+`{ "price": { "$gt": 25, "$lt": 400 } }` is `price > 25 AND price < 400` for a
+scalar, but an array matches when *some* element is above 25 and *some*
+(possibly different) element is below 400 — MongoDB's rule. Requiring one
+element to satisfy both is `$elemMatch`, which isn't supported yet.
+
+Comparisons are **type-bracketed** like SQL — a number bound only matches
+numbers, a string bound only strings — and elements compare the same way, so
+`["x", 30]` matches `$gt: 10` through its `30`. An element that is itself an
+array or document never matches. Two differences from MongoDB remain, both
+following `WHERE`: `NaN` compares with nothing (MongoDB's `$gte: NaN` and
+`$lte: NaN` match `NaN`), and a `null` bound never matches a missing field
+(MongoDB's `$gte: null`/`$lte: null` do).
+
+**On an indexed field.** As with equality, a scalar index has no entry for an
+array-valued document, so the planner uses the plain range scan only while no
+document's field is an array; then the bounds combine into one scan, as for SQL.
+Otherwise each bound unions the scalar range scan with the same range over a
+`field.[]` element index if there is one, and filters a scan if not. Only a
+single-field index can be confirmed array-free, so a field covered only by a
+compound index no longer serves a `find` range from it (the compound index
+holds no element entries either). SQL ranges are unaffected: SQL `<` never
+matches an array.
 
 Numbers compare as `f64`, for equality too, so integers beyond 2^53 can match their
 neighbours ([#55](https://github.com/definitelycarter/slate/issues/55) decides whether to keep this). The same filters select what an update or delete changes: see
@@ -142,10 +169,25 @@ a boolean. (Not available on explicit `.[]` array paths.)
 products
 { "name": { "$regex": "^Premium", "$options": "i" } }
 ```
-→ `REGEXMATCH(c.name, "(?i)^Premium")`. The options string (`i`, `m`, `s`, `x`) is
-folded into an inline regex flag group. `$regex` is exclusive — it cannot be
-combined with other operators in the same sub-document. A pattern (or option)
+→ `REGEXMATCH(c.name, "(?i)^Premium") OR ARRAY_ANY_REGEXMATCH(c.name, "(?i)^Premium")`.
+Like equality, a pattern matches a string field **or an array field with a
+matching string element** (MongoDB's rule); other types never match. The options
+string (`i`, `m`, `s`, `x`) is folded into an inline regex flag group. `$regex`
+also takes a BSON regex value (`{ "$regex": /^prem/i }`), whose options then
+stand in for `$options`; giving options both ways is an error. A bare regex value
+(`{ "name": /^Premium/i }`) is the same filter. `$regex` is exclusive — it cannot
+be combined with other operators in the same sub-document. A pattern (or option)
 the regex engine can't compile is an error, not a filter that matches nothing.
+
+**On an indexed field.** An anchored pattern with a literal prefix (`^Prem…`,
+no `i` flag) is index-shaped: it scans the prefix range of a scalar index and
+rechecks the pattern. As with equality, the scalar index has no entry for an
+array-valued document, so the prefix scan is used alone only while no
+document's field is an array; otherwise it is unioned with the same prefix scan
+of a `field.[]` element index if there is one, and the filter scans if not.
+
+A regex inside `$in`/`$nin` is still a translation error (MongoDB matches each as
+a pattern; Slate doesn't translate that yet).
 
 ### Logical — `$and`, `$or`
 
@@ -175,17 +217,20 @@ membership** and compiles to a form the planner can match against a `.[]` index:
 products
 { "tags.[]": "office" }
 ```
-matches any document whose `tags` array contains `"office"`. On an explicit `.[]`
-path only equality (`$eq`, `$in`) is supported — range, `$exists`, `$ne` and
-`$nin` are not.
+matches any document whose `tags` array contains `"office"`. A range operator or
+a regex (bare or `$regex`) on a path that ends in `.[]` (`"scores.[]"`) tests the
+array's elements only — never a scalar — and seeks the `scores.[]` index:
+`{ "scores.[]": { "$gt": 10 } }` is `ARRAY_ANY_GT(c.scores, 10)`. A `.[]`
+anywhere else in the path (`"items.[].price"`) is a translation error for these
+operators; only equality resolves such paths. On an explicit `.[]` path,
+`$exists`, `$ne` and `$nin` are not supported.
 
 ### Unsupported operators
 
 Only the operators above are implemented. Others — including `$not`, `$nor`,
 `$elemMatch`, `$all`, `$type`, `$size`, `$mod` — currently return a translation
 error. Some MongoDB filter shapes are accepted but behave differently instead:
-dotted paths into arrays, range operators on array fields, and regex values (see
-above).
+dotted paths into arrays, and `NaN` and `null` range bounds (see above).
 
 ## Update operators
 

@@ -188,14 +188,18 @@ fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>>
     Ok(fold(parts, op))
 }
 
-/// A `{field: ...}` clause — either an operator sub-document or implicit
-/// equality.
+/// A `{field: ...}` clause — an operator sub-document, a regex (a pattern
+/// match, as in MongoDB: `{f: /x/i}` means `{f: {$regex: "x", $options: "i"}}`)
+/// or implicit equality.
 fn translate_field(field: &str, value: RawBsonRef) -> Result<Expression> {
     if let RawBsonRef::Document(sub) = value
         && let Some(first) = sub.iter().next()
         && first.map_err(malformed)?.0.as_str().starts_with('$')
     {
         return translate_operators(field, sub);
+    }
+    if let RawBsonRef::RegularExpression(re) = value {
+        return regex_match(field, re.pattern.as_str(), Some(re.options.as_str()));
     }
     eq_or_contains(field, value)
 }
@@ -256,15 +260,16 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
     let mut conds = Vec::new();
     for entry in doc.iter() {
         let (op, value) = entry.map_err(malformed)?;
-        // Only equality (`$eq`, `$in`) is supported on an explicit multikey
-        // path; range, `$exists`, `$ne` and `$nin` over `.[]` are rejected.
+        // On an explicit multikey path equality (`$eq`, `$in`) and range work
+        // (range on a trailing `.[]` only); `$exists`, `$ne` and `$nin` over
+        // `.[]` are rejected.
         let multikey = field.contains("[]");
         let cond = match op.as_str() {
             "$eq" => eq_or_contains(field, value)?,
-            "$gt" if !multikey => binary(BinOp::Gt, path(field), literal(value)?),
-            "$gte" if !multikey => binary(BinOp::Gte, path(field), literal(value)?),
-            "$lt" if !multikey => binary(BinOp::Lt, path(field), literal(value)?),
-            "$lte" if !multikey => binary(BinOp::Lte, path(field), literal(value)?),
+            "$gt" => range(field, BinOp::Gt, value)?,
+            "$gte" => range(field, BinOp::Gte, value)?,
+            "$lt" => range(field, BinOp::Lt, value)?,
+            "$lte" => range(field, BinOp::Lte, value)?,
             "$exists" if !multikey => translate_exists(field, value)?,
             "$in" => translate_in(field, value)?,
             "$ne" if !multikey => not_matching(eq_or_contains(field, value)?),
@@ -288,6 +293,49 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
             format!("empty operator document for '{field}'"),
         )
     })
+}
+
+/// A range operator (`$gt`/`$gte`/`$lt`/`$lte`, as `op`) on `field`, MongoDB's
+/// way: it matches when the field's value satisfies the bound **or** any
+/// element of an array value does — `c.f > v OR ARRAY_ANY_GT(c.f, v)`, the
+/// range counterpart of equality's `= OR ARRAY_CONTAINS`. Each bound is tested
+/// on its own, so `{f: {$gt: 10, $lt: 20}}` matches an array with some element
+/// above 10 and some (possibly other) element below 20, as in MongoDB (one
+/// element satisfying both is `$elemMatch`, which isn't translated). A trailing
+/// `.[]` path (`scores.[]`) tests the elements only.
+fn range(field: &str, op: BinOp, value: RawBsonRef) -> Result<Expression> {
+    let any_element = |array: Expression| -> Result<Expression> {
+        Ok(Expression::Function {
+            name: array_any_name(op).into(),
+            args: vec![array, literal(value)?],
+        })
+    };
+    if field.contains("[]") {
+        return any_element(element_array(field, range_op_name(op))?);
+    }
+    // `literal` is built twice rather than cloned (both are cheap leaf nodes).
+    let scalar = binary(op, path(field), literal(value)?);
+    Ok(binary(BinOp::Or, scalar, any_element(path(field))?))
+}
+
+/// The element-wise function for a range operator.
+fn array_any_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Gt => "ARRAY_ANY_GT",
+        BinOp::Gte => "ARRAY_ANY_GTE",
+        BinOp::Lt => "ARRAY_ANY_LT",
+        _ => "ARRAY_ANY_LTE",
+    }
+}
+
+/// The Mongo operator for a range `op`, for error messages.
+fn range_op_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Gt => "$gt",
+        BinOp::Gte => "$gte",
+        BinOp::Lt => "$lt",
+        _ => "$lte",
+    }
 }
 
 /// `$in: [a, b, …]` → `eq(a) OR eq(b) OR …`, each branch the same
@@ -343,26 +391,32 @@ fn not_matching(matches: Expression) -> Expression {
     }
 }
 
-/// `$regex`/`$options` → `REGEXMATCH(c.field, "(?<opts>)<pat>")`, or `None` if
-/// this sub-document has no `$regex`.
+/// `$regex`/`$options` → the pattern match [`regex_match`] builds, or `None`
+/// if this sub-document has no `$regex`. `$regex` takes a string or, as in
+/// MongoDB, a BSON regex, whose own options then stand in for `$options`.
 fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>> {
-    let mut pattern: Option<String> = None;
-    let mut options: Option<String> = None;
+    let mut pattern: Option<&str> = None;
+    let mut inline_options: Option<&str> = None;
+    let mut options: Option<&str> = None;
     let mut has_other = false;
     for entry in doc.iter() {
         let (op, value) = entry.map_err(malformed)?;
         match op.as_str() {
             "$regex" => match value {
-                RawBsonRef::String(s) => pattern = Some(s.to_string()),
+                RawBsonRef::String(s) => pattern = Some(s),
+                RawBsonRef::RegularExpression(re) => {
+                    pattern = Some(re.pattern.as_str());
+                    inline_options = Some(re.options.as_str());
+                }
                 _ => {
                     return Err(TranslateError::Malformed(
                         Input::Filter,
-                        "$regex expects a string".into(),
+                        "$regex expects a string or a regex".into(),
                     ));
                 }
             },
             "$options" => match value {
-                RawBsonRef::String(s) => options = Some(s.to_string()),
+                RawBsonRef::String(s) => options = Some(s),
                 _ => {
                     return Err(TranslateError::Malformed(
                         Input::Filter,
@@ -382,23 +436,67 @@ fn translate_regex(field: &str, doc: &RawDocument) -> Result<Option<Expression>>
             "$regex combined with other operators".into(),
         ));
     }
+    // MongoDB refuses options given both ways rather than pick one.
+    let options = match (inline_options, options) {
+        (Some(inline), Some(_)) if !inline.is_empty() => {
+            return Err(TranslateError::Malformed(
+                Input::Filter,
+                format!("options set in both the $regex value and $options on field '{field}'"),
+            ));
+        }
+        (inline, None) => inline,
+        (_, given) => given,
+    };
+    regex_match(field, pat, options).map(Some)
+}
+
+/// A Mongo pattern match on `field`: true when the field is a string matching
+/// `pattern` (with `options` as inline flags) **or an array with such a string
+/// element** — the same scalar-or-element rule as implicit equality, emitted as
+/// `REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f, p)`. A trailing `.[]` path
+/// (`tags.[]`) tests the elements only. A pattern that doesn't compile is
+/// rejected here: `REGEXMATCH` would yield undefined for it, silently matching
+/// nothing.
+fn regex_match(field: &str, pattern: &str, options: Option<&str>) -> Result<Expression> {
     let full = match options {
         // Drivers often send `$options: ""`; `(?)` is not a valid flag group.
-        Some(opts) if !opts.is_empty() => format!("(?{opts}){pat}"),
-        _ => pat,
+        Some(opts) if !opts.is_empty() => format!("(?{opts}){pattern}"),
+        _ => pattern.to_string(),
     };
-    // `REGEXMATCH` yields undefined (no match) for a pattern it can't compile,
-    // which would make a bad pattern silently match nothing.
     if let Err(e) = regex::Regex::new(&full) {
         return Err(TranslateError::Malformed(
             Input::Filter,
             format!("invalid $regex on field '{field}': {e}"),
         ));
     }
-    Ok(Some(Expression::Function {
+    let any_element = |array: Expression, pattern: String| Expression::Function {
+        name: "ARRAY_ANY_REGEXMATCH".into(),
+        args: vec![array, Expression::Literal(Literal::Str(pattern))],
+    };
+    if field.contains("[]") {
+        return Ok(any_element(element_array(field, "$regex")?, full));
+    }
+    // Each half of the idiom owns its pattern literal, so one copy is needed;
+    // it is a single plan-time string, not per-row work.
+    let scalar = Expression::Function {
         name: "REGEXMATCH".into(),
-        args: vec![path(field), Expression::Literal(Literal::Str(full))],
-    }))
+        args: vec![path(field), Expression::Literal(Literal::Str(full.clone()))],
+    };
+    Ok(binary(BinOp::Or, scalar, any_element(path(field), full)))
+}
+
+/// The array an element-wise operator tests on an explicit multikey path: the
+/// field before a single **trailing** `.[]` (`tags.[]` → `c.tags`). A `.[]`
+/// anywhere else (`items.[].sku`) is rejected for `op`; only equality
+/// (`MultikeyEq`) resolves those paths.
+fn element_array(field: &str, op: &str) -> Result<Expression> {
+    match field.strip_suffix(".[]") {
+        Some(base) if !base.is_empty() && !base.contains("[]") => Ok(path(base)),
+        _ => Err(TranslateError::Unsupported(
+            Input::Filter,
+            format!("operator {op} on field '{field}' (only a trailing .[] is supported)"),
+        )),
+    }
 }
 
 /// `$exists: bool` → `IS_DEFINED(c.field)` (negated when false).
@@ -825,23 +923,94 @@ mod tests {
         assert_eq!(expr, expected);
     }
 
+    /// `c.f <op> v OR ARRAY_ANY_<op>(c.f, v)` — a Mongo range bound.
+    fn mongo_range(field: &str, op: BinOp, v: Expression) -> Expression {
+        binary(
+            BinOp::Or,
+            binary(op, path(field), v.clone()),
+            Expression::Function {
+                name: array_any_name(op).into(),
+                args: vec![path(field), v],
+            },
+        )
+    }
+
+    /// Issue #93: a range bound matches the field's value or any element of an
+    /// array value (it used to compare the whole array and never match).
     #[test]
     fn comparison_operators() {
         assert_eq!(
             tf(doc! { "age": { "$gt": 30 } }).unwrap().unwrap(),
-            binary(BinOp::Gt, path("age"), lit_i(30))
+            mongo_range("age", BinOp::Gt, lit_i(30))
         );
         assert_eq!(
             tf(doc! { "age": { "$lte": 5 } }).unwrap().unwrap(),
-            binary(BinOp::Lte, path("age"), lit_i(5))
+            mongo_range("age", BinOp::Lte, lit_i(5))
         );
+        let names: Vec<&str> = [BinOp::Gt, BinOp::Gte, BinOp::Lt, BinOp::Lte]
+            .into_iter()
+            .map(array_any_name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "ARRAY_ANY_GT",
+                "ARRAY_ANY_GTE",
+                "ARRAY_ANY_LT",
+                "ARRAY_ANY_LTE"
+            ]
+        );
+    }
+
+    /// Two bounds stay two independent element tests (MongoDB's rule; one
+    /// element for both is `$elemMatch`).
+    #[test]
+    fn two_bounds_are_tested_independently() {
+        assert_eq!(
+            tf(doc! { "scores": { "$gt": 10, "$lt": 20 } })
+                .unwrap()
+                .unwrap(),
+            binary(
+                BinOp::And,
+                mongo_range("scores", BinOp::Gt, lit_i(10)),
+                mongo_range("scores", BinOp::Lt, lit_i(20)),
+            )
+        );
+    }
+
+    /// On a trailing `.[]` path a bound tests the elements only; other `.[]`
+    /// paths are rejected rather than resolving to nothing.
+    #[test]
+    fn range_on_multikey_path() {
+        assert_eq!(
+            tf(doc! { "scores.[]": { "$gte": 10 } }).unwrap().unwrap(),
+            Expression::Function {
+                name: "ARRAY_ANY_GTE".into(),
+                args: vec![path("scores"), lit_i(10)],
+            }
+        );
+        assert_eq!(
+            tf(doc! { "a.b.[]": { "$lt": 1 } }).unwrap().unwrap(),
+            Expression::Function {
+                name: "ARRAY_ANY_LT".into(),
+                args: vec![path("a.b"), lit_i(1)],
+            }
+        );
+        for field in ["items.[].price", "[]", "a.[].[]"] {
+            let err = tf(doc! { field: { "$gt": 1 } }).unwrap_err();
+            assert!(
+                matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+                "{field}: {err:?}"
+            );
+            assert!(err.to_string().contains("$gt"), "{err}");
+        }
     }
 
     #[test]
     fn dotted_path() {
         let expr = tf(doc! { "address.city": { "$gt": 1 } }).unwrap().unwrap();
         // path("address.city") == c.address.city
-        assert_eq!(expr, binary(BinOp::Gt, path("address.city"), lit_i(1)));
+        assert_eq!(expr, mongo_range("address.city", BinOp::Gt, lit_i(1)));
     }
 
     #[test]
@@ -851,8 +1020,8 @@ mod tests {
             .unwrap();
         let expected = binary(
             BinOp::And,
-            binary(BinOp::Gt, path("a"), lit_i(1)),
-            binary(BinOp::Lt, path("b"), lit_i(2)),
+            mongo_range("a", BinOp::Gt, lit_i(1)),
+            mongo_range("b", BinOp::Lt, lit_i(2)),
         );
         assert_eq!(expr, expected);
     }
@@ -864,8 +1033,8 @@ mod tests {
             .unwrap();
         let expected = binary(
             BinOp::Or,
-            binary(BinOp::Gt, path("a"), lit_i(1)),
-            binary(BinOp::Lt, path("b"), lit_i(2)),
+            mongo_range("a", BinOp::Gt, lit_i(1)),
+            mongo_range("b", BinOp::Lt, lit_i(2)),
         );
         assert_eq!(expr, expected);
     }
@@ -889,21 +1058,117 @@ mod tests {
         );
     }
 
+    /// `REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f, p)`.
+    fn mongo_regex(field: &str, pattern: &str) -> Expression {
+        let pat = || Expression::Literal(Literal::Str(pattern.into()));
+        binary(
+            BinOp::Or,
+            Expression::Function {
+                name: "REGEXMATCH".into(),
+                args: vec![path(field), pat()],
+            },
+            Expression::Function {
+                name: "ARRAY_ANY_REGEXMATCH".into(),
+                args: vec![path(field), pat()],
+            },
+        )
+    }
+
+    fn re(pattern: &str, options: &str) -> bson::Regex {
+        bson::Regex {
+            pattern: pattern.to_string().try_into().unwrap(),
+            options: options.to_string().try_into().unwrap(),
+        }
+    }
+
     #[test]
     fn regex_with_options() {
         let expr = tf(doc! { "name": { "$regex": "^ad", "$options": "i" } })
             .unwrap()
             .unwrap();
+        assert_eq!(expr, mongo_regex("name", "(?i)^ad"));
+    }
+
+    /// Issue #94: a bare regex value is a pattern match, exactly `$regex` with
+    /// the regex's options — not a value comparison that matched nothing.
+    #[test]
+    fn implicit_regex_is_a_pattern_match() {
         assert_eq!(
-            expr,
-            Expression::Function {
-                name: "REGEXMATCH".into(),
-                args: vec![
-                    path("name"),
-                    Expression::Literal(Literal::Str("(?i)^ad".into()))
-                ],
-            }
+            tf(doc! { "s": re("x", "") }).unwrap().unwrap(),
+            mongo_regex("s", "x")
         );
+        assert_eq!(
+            tf(doc! { "s": re("x", "i") }).unwrap(),
+            tf(doc! { "s": { "$regex": "x", "$options": "i" } }).unwrap()
+        );
+        assert_eq!(
+            tf(doc! { "s": re("^a.c$", "ims") }).unwrap().unwrap(),
+            mongo_regex("s", "(?ims)^a.c$")
+        );
+        // `$regex` also takes a regex value; its options stand in for `$options`.
+        assert_eq!(
+            tf(doc! { "s": { "$regex": re("x", "i") } }).unwrap(),
+            tf(doc! { "s": re("x", "i") }).unwrap()
+        );
+        assert_eq!(
+            tf(doc! { "s": { "$regex": re("x", ""), "$options": "i" } }).unwrap(),
+            tf(doc! { "s": re("x", "i") }).unwrap()
+        );
+        let err = tf(doc! { "s": { "$regex": re("x", "i"), "$options": "m" } }).unwrap_err();
+        assert!(
+            matches!(err, TranslateError::Malformed(Input::Filter, _)),
+            "{err:?}"
+        );
+        // A pattern or flag the engine can't compile is an error, never a
+        // silent no-match (`l` is a BSON flag with no `regex` equivalent).
+        for bad in [re("(", ""), re("x", "l")] {
+            let err = tf(doc! { "s": bad }).unwrap_err();
+            assert!(
+                matches!(err, TranslateError::Malformed(Input::Filter, _)),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// `$eq` with a regex compares stored values by value (a stored regex),
+    /// like any other `$eq`; `$in` with a regex entry stays rejected.
+    #[test]
+    fn eq_regex_compares_by_value() {
+        let value = || Expression::Value(Bson::RegularExpression(re("x", "i")));
+        assert_eq!(
+            tf(doc! { "s": { "$eq": re("x", "i") } }).unwrap().unwrap(),
+            mongo_eq("s", value())
+        );
+        let err = tf(doc! { "s": { "$in": [re("x", "")] } }).unwrap_err();
+        assert!(
+            matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+            "{err:?}"
+        );
+    }
+
+    /// A regex on a trailing `.[]` path tests the array's elements only; a
+    /// `.[]` elsewhere in the path is rejected rather than resolving to nothing.
+    #[test]
+    fn regex_on_multikey_path() {
+        let elements = Expression::Function {
+            name: "ARRAY_ANY_REGEXMATCH".into(),
+            args: vec![path("tags"), Expression::Literal(Literal::Str("^a".into()))],
+        };
+        assert_eq!(
+            tf(doc! { "tags.[]": re("^a", "") }).unwrap().unwrap(),
+            elements
+        );
+        assert_eq!(
+            tf(doc! { "tags.[]": { "$regex": "^a" } }).unwrap().unwrap(),
+            elements
+        );
+        for field in ["items.[].sku", "[]", "a.[].[]"] {
+            let err = tf(doc! { field: re("^a", "") }).unwrap_err();
+            assert!(
+                matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+                "{field}: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1050,11 +1315,7 @@ mod tests {
         let expr = tf(doc! { "when": { "$gt": dt } }).unwrap().unwrap();
         assert_eq!(
             expr,
-            binary(
-                BinOp::Gt,
-                path("when"),
-                Expression::Value(Bson::DateTime(dt))
-            )
+            mongo_range("when", BinOp::Gt, Expression::Value(Bson::DateTime(dt)))
         );
     }
 

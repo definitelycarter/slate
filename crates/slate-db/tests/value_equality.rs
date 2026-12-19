@@ -298,8 +298,8 @@ fn update_and_delete_filters_match_object_ids() {
 /// Binary, timestamp and regex values inside an array compare by value too.
 /// (A top-level or nested field of these types still reads as missing to the
 /// evaluator, because slate-rawbson's field lookup doesn't convert them, so
-/// only array elements are covered here. A regex value in a filter is an
-/// equality, not a pattern match: use `$regex` for that.)
+/// only array elements are covered here. A bare regex value in a filter is a
+/// pattern match (issue #94), so the by-value equality is `$eq`.)
 #[test]
 fn find_compares_binary_timestamp_and_regex_by_value_in_arrays() {
     let bin = |b: u8| {
@@ -339,7 +339,7 @@ fn find_compares_binary_timestamp_and_regex_by_value_in_arrays() {
             (re("a"), vec!["5"]),
         ] {
             assert_eq!(
-                find_ids(&db, doc! { "r": value.clone() }),
+                find_ids(&db, doc! { "r": { "$eq": value.clone() } }),
                 want,
                 "{value} ({index:?})"
             );
