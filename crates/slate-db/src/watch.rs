@@ -517,7 +517,8 @@ pub(crate) fn parse_watch_filter(sql: &str) -> Result<WatchFilter, DbError> {
     reject_unknown_functions(&filter)?;
     Ok(WatchFilter {
         alias,
-        dialect: query.dialect,
+        // A SQL watch is the Cosmos API.
+        dialect: Dialect::Cosmos,
         expr: filter,
     })
 }

@@ -38,13 +38,13 @@ pub mod validate;
 
 pub use lower::lower;
 pub use plan::{
-    AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, GroupKey,
+    AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, DistinctMode, GroupKey,
     IndexIntersectPart, IndexScanRange, LogicalOp, Node, Plan, RowBinding, ScanDirection,
     UpsertMode, VectorDataType, VectorMetric, WriteHooks,
 };
 pub use planner::{PlanContext, plan};
 pub use sargable::{CollectionMeta, VectorIndexMeta, mongo_eq_fields};
-pub use slate_ast::{Dialect, Statement};
+pub use slate_ast::Statement;
 pub use stats::PlanStats;
 pub use validate::{
     PlanError, find_udf, find_unknown_function, validate_bindings, validate_grouping,

@@ -6,7 +6,7 @@
 //! deliberately small for now — see the crate docs for the planned set.
 
 use bson::{Bson, RawBson, RawDocumentBuf};
-use slate_ast::{Dialect, Expression, OrderByItem, SubqueryKind};
+use slate_ast::{Expression, OrderByItem, SubqueryKind};
 
 /// A top-level plan: a read query, or a write whose `source` is a read-node
 /// tree yielding the documents to write.
@@ -36,12 +36,9 @@ pub enum Plan {
 
     /// Apply `assignments` to each document yielded by `source` and write it
     /// back. Yields the mutated documents (unchanged documents are dropped).
-    /// `dialect` is the comparator the assignments' right-hand sides evaluate
-    /// under (the statement's, like every node in `source`).
     Update {
         collection: CollectionRef,
         assignments: Vec<slate_ast::Assignment>,
-        dialect: Dialect,
         hooks: WriteHooks,
         source: Node,
     },
@@ -77,89 +74,6 @@ pub enum Plan {
         hooks: WriteHooks,
         source: Node,
     },
-}
-
-impl Plan {
-    /// The dialect of every node (and of an `Update`'s assignments) in this
-    /// plan, in pre-order. One plan has one dialect, so these are all the
-    /// statement's; an empty list means no node compares values (an insert, a
-    /// bare scan).
-    pub fn dialects(&self) -> Vec<Dialect> {
-        let mut out = Vec::new();
-        match self {
-            Plan::Query(node) => node.collect_dialects(&mut out),
-            Plan::Update {
-                dialect, source, ..
-            } => {
-                out.push(*dialect);
-                source.collect_dialects(&mut out);
-            }
-            Plan::Insert { source, .. }
-            | Plan::Delete { source, .. }
-            | Plan::Replace { source, .. }
-            | Plan::Upsert { source, .. } => source.collect_dialects(&mut out),
-            Plan::Trigger { plan, .. } => out.extend(plan.dialects()),
-        }
-        out
-    }
-}
-
-impl Node {
-    /// Push this node's dialect (if it carries one) and its descendants', in
-    /// pre-order. See [`Plan::dialects`].
-    fn collect_dialects(&self, out: &mut Vec<Dialect>) {
-        match self {
-            Node::Values(_)
-            | Node::Scan { .. }
-            | Node::IndexScan { .. }
-            | Node::CompoundIndexScan { .. }
-            | Node::IndexIntersect { .. }
-            | Node::CurrentRow => {}
-            Node::KeyLookup { source, .. }
-            | Node::Bind { source, .. }
-            | Node::Limit { source, .. }
-            | Node::Trigger { source, .. } => source.collect_dialects(out),
-            Node::Unwind {
-                source, dialect, ..
-            }
-            | Node::Project {
-                source, dialect, ..
-            }
-            | Node::Filter {
-                source, dialect, ..
-            }
-            | Node::Sort {
-                source, dialect, ..
-            }
-            | Node::Distinct {
-                source, dialect, ..
-            }
-            | Node::Aggregate {
-                source, dialect, ..
-            } => {
-                out.push(*dialect);
-                source.collect_dialects(out);
-            }
-            Node::VectorTopK {
-                source, dialect, ..
-            } => {
-                out.push(*dialect);
-                if let Some(source) = source {
-                    source.collect_dialects(out);
-                }
-            }
-            Node::IndexMerge { lhs, rhs, .. } => {
-                lhs.collect_dialects(out);
-                rhs.collect_dialects(out);
-            }
-            Node::Subquery {
-                source, subplan, ..
-            } => {
-                source.collect_dialects(out);
-                subplan.collect_dialects(out);
-            }
-        }
-    }
 }
 
 /// The hooks a write runs itself, once it has built the document it will store:
@@ -207,6 +121,22 @@ pub struct CollectionRef {
 }
 
 /// Direction of an index scan.
+/// What a [`Node::Distinct`] treats as the same row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistinctMode {
+    /// Rows equal by value under the query's comparison dialect (`1` and `1.0`
+    /// are one value): SQL `SELECT DISTINCT`, where an array is one value.
+    Values,
+    /// As [`DistinctMode::Values`], but an array row is flattened one level
+    /// first, so its elements are the distinct values: Mongo's
+    /// `distinct("tags")`.
+    FlattenedValues,
+    /// Rows equal byte for byte, ignoring the dialect: the document ids a
+    /// multikey index scan yields. Ids `1` and `1.0` name two documents, which
+    /// value equality would wrongly merge.
+    Ids,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanDirection {
     Forward,
@@ -343,15 +273,6 @@ pub enum CompoundScanTail {
 /// first attaches; [`Node::Unwind`] adds a binding per array element. So bare
 /// identifiers (`c`, `t`) in expressions resolve against those fields.
 ///
-/// ## The dialect
-///
-/// Every node that evaluates an expression or compares values carries the
-/// query's [`Dialect`] (`Unwind`, `Project`, `Filter`, `Sort`, `Distinct`,
-/// `Aggregate`, `VectorTopK`): the executor compiles that node's expressions
-/// under it and hashes/compares with it. One plan has one dialect; it is a
-/// field of each node, not of the plan, so a node (or a subplan) is
-/// self-describing wherever the planner moves it.
-///
 /// Future work: the write path.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
@@ -443,8 +364,6 @@ pub enum Node {
         k: usize,
         /// The pre-filter candidate-id source, or `None` for a whole-field scan.
         source: Option<Box<Node>>,
-        /// The comparator `query_vector` is compiled under.
-        dialect: Dialect,
     },
 
     /// Point read by ID — takes IDs (or documents, from which the pk is
@@ -490,7 +409,6 @@ pub enum Node {
         alias: String,
         array: Expression,
         source: Box<Node>,
-        dialect: Dialect,
     },
 
     /// `SELECT VALUE <expr>` — evaluate `expr` against the row environment and
@@ -501,7 +419,6 @@ pub enum Node {
         expr: Expression,
         binding: RowBinding,
         source: Box<Node>,
-        dialect: Dialect,
     },
 
     /// `WHERE <predicate>` — keep only rows where `predicate` evaluates to true.
@@ -514,7 +431,6 @@ pub enum Node {
         predicate: Expression,
         binding: RowBinding,
         source: Box<Node>,
-        dialect: Dialect,
     },
 
     /// `ORDER BY <expr> [ASC|DESC], ...` — reorder rows by the evaluated keys.
@@ -523,7 +439,6 @@ pub enum Node {
         keys: Vec<OrderByItem>,
         binding: RowBinding,
         source: Box<Node>,
-        dialect: Dialect,
     },
 
     /// `OFFSET <skip> LIMIT <take>` — skip then take. `take` is unbounded when
@@ -534,21 +449,13 @@ pub enum Node {
         source: Box<Node>,
     },
 
-    /// `DISTINCT` — deduplicate the input stream by value identity, emitting the
-    /// first occurrence of each distinct value. Composes with `Project`
-    /// (`Project(c.city) → Distinct` yields distinct cities).
-    ///
-    /// `flatten` selects the array semantics: Mongo's `distinct("tags")`
-    /// flattens an array row one level (its elements are the distinct values),
-    /// whereas SQL `SELECT DISTINCT` dedups whole rows — an array value is one
-    /// value, matching Cosmos.
-    ///
-    /// `dialect` is the comparator two values are "the same" under (the hash
-    /// and the confirming equality follow it).
+    /// `DISTINCT` — deduplicate the input stream, emitting the first occurrence
+    /// of each distinct row. Composes with `Project` (`Project(c.city) →
+    /// Distinct` yields distinct cities). `mode` says what counts as the same
+    /// row; see [`DistinctMode`].
     Distinct {
         source: Box<Node>,
-        flatten: bool,
-        dialect: Dialect,
+        mode: DistinctMode,
     },
 
     /// Aggregation — `GROUP BY` and/or aggregate functions in `SELECT`. A
@@ -559,14 +466,11 @@ pub enum Node {
     /// still emits one row (so `COUNT` is `0`). The downstream `Project` shapes
     /// the output, referencing the `$keyN`/`$aggN` slots the lowering substituted
     /// in.
-    /// `dialect` is the comparator group keys are matched under (and the
-    /// keys and arguments are compiled under).
     Aggregate {
         group_keys: Vec<GroupKey>,
         aggregates: Vec<AggregateExpr>,
         binding: RowBinding,
         source: Box<Node>,
-        dialect: Dialect,
     },
 
     /// Before-delete trigger tap (other writes carry [`WriteHooks`]): fire `triggers` with `action` on each

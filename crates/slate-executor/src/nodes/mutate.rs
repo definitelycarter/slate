@@ -14,7 +14,7 @@
 use std::rc::Rc;
 
 use bson::{Document, RawBson};
-use slate_ast::{Assignment, Dialect};
+use slate_ast::Assignment;
 use slate_engine::{Catalog, CollectionHandle, EngineTransaction};
 
 use super::hooks::WriteGate;
@@ -32,9 +32,9 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     handle: CollectionHandle<T::Cf>,
     gate: WriteGate<'a>,
     assignments: Vec<Assignment>,
-    dialect: Dialect,
     source: ValueIter<'a>,
     watch: Option<Rc<WatchSink>>,
+    dialect: slate_ast::Dialect,
 ) -> Result<ValueIter<'a>, ExecError> {
     // Update assignments never reference `@parameters`, so an empty set suffices.
     let params = Document::new();

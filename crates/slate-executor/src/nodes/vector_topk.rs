@@ -47,7 +47,7 @@ use std::collections::{BinaryHeap, HashSet};
 
 use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, RawBson};
-use slate_ast::{Dialect, Expression};
+use slate_ast::Expression;
 use slate_engine::{Catalog, EngineTransaction};
 use slate_eval::VectorMetric;
 use slate_eval::raweval;
@@ -141,7 +141,6 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     dtype: VectorDataType,
     k: usize,
     source: Option<ValueIter<'a>>,
-    dialect: Dialect,
     env: ExecEnv<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
     let handle = txn.collection(&collection.cf, &collection.collection)?;
@@ -154,7 +153,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
 
     // Evaluate the query vector ONCE — it is row-independent (a literal array or
     // an `@parameter`), so it binds against no row, only the query parameters.
-    let query = eval_query_vector(&query_vector, dialect, &env)?;
+    let query = eval_query_vector(&query_vector, &env)?;
     let Some(query) = query else {
         // An undefined / non-vector query (e.g. a missing `@q`) can match nothing
         // — the scalar `VECTORDISTANCE` would be undefined for every row, so the
@@ -334,13 +333,9 @@ fn vector_to_f32(query: &[f64]) -> Vec<f32> {
 /// matching the scalar `VECTORDISTANCE`'s argument reading: a defined array whose
 /// every element is a number, widened to `f64`. `Ok(None)` for an undefined or
 /// non-vector result (the kNN then matches nothing).
-fn eval_query_vector(
-    expr: &Expression,
-    dialect: Dialect,
-    env: &ExecEnv,
-) -> Result<Option<Vec<f64>>, ExecError> {
+fn eval_query_vector(expr: &Expression, env: &ExecEnv) -> Result<Option<Vec<f64>>, ExecError> {
     // No row bindings — the query vector references only literals / `@params`.
-    let program = raweval::compile(expr, None, env.udf_ctx(), dialect);
+    let program = raweval::compile(expr, None, env.compile_ctx());
     let binds: [(&str, bson::raw::RawBsonRef<'_>); 0] = [];
     let renv = row_env(&binds, env);
     let value = raweval::eval_compiled(&program, &renv)?.into_value()?;
@@ -679,7 +674,9 @@ mod tests {
         let txn = engine.begin(true).unwrap();
         let plan =
             slate_planner::lower(slate_sql::parse(sql).unwrap(), photos_ref(), &photos_meta());
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         out.into_iter()
             .map(|v| match v {
                 RawBson::Document(d) => d.get_str("_id").unwrap().to_string(),
@@ -773,7 +770,9 @@ mod tests {
         let sql = "SELECT VALUE c FROM c \
              ORDER BY VECTORDISTANCE(c.embedding, [1.0, 0.0, 0.0], 'euclidean') ASC LIMIT 2";
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), photos_ref(), &meta);
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         let ids: Vec<String> = out
             .into_iter()
             .map(|v| match v {
@@ -831,7 +830,9 @@ mod tests {
         let txn = engine.begin(true).unwrap();
         let sql = "SELECT VALUE c FROM c ORDER BY VECTORDISTANCE(c.embedding, [0.1, 0.92, 0.2]) DESC LIMIT 3";
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), photos_ref(), &meta);
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         let got: Vec<String> = out
             .into_iter()
             .map(|v| match v {
@@ -901,7 +902,9 @@ mod tests {
         let txn = engine.begin(true).unwrap();
         let sql = "SELECT VALUE c FROM c ORDER BY VECTORDISTANCE(c.embedding, [0.1, 0.92, 0.2]) DESC LIMIT 3";
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), photos_ref(), &meta);
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         let got: Vec<String> = out
             .into_iter()
             .map(|v| match v {
@@ -976,7 +979,9 @@ mod tests {
         let sql = "SELECT VALUE c FROM c WHERE c.tenant = 'acme' \
              ORDER BY VECTORDISTANCE(c.embedding, [0.1, 0.92, 0.2]) DESC LIMIT 3";
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), photos_ref(), &meta);
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         let got: Vec<String> = out
             .into_iter()
             .map(|v| match v {
@@ -1034,7 +1039,7 @@ mod tests {
         // proving the flat-vector source is now deadline-bounded.
         let engine = seeded_photos();
         let deadline = Rc::new(Deadline::new(Rc::new(|| 1_000_000_i64), 0));
-        let env = ExecEnv::new().with_deadline(Some(deadline));
+        let env = ExecEnv::new(slate_ast::Dialect::Cosmos).with_deadline(Some(deadline));
         let result = run_with_env(&engine, KNN_SQL, env);
         assert!(matches!(result, Err(ExecError::Timeout)), "got {result:?}");
     }
@@ -1045,7 +1050,7 @@ mod tests {
         // (a, c, b — the cosine ordering the e2e test pins).
         let engine = seeded_photos();
         let deadline = Rc::new(Deadline::new(Rc::new(|| 0_i64), i64::MAX));
-        let env = ExecEnv::new().with_deadline(Some(deadline));
+        let env = ExecEnv::new(slate_ast::Dialect::Cosmos).with_deadline(Some(deadline));
         let ids: Vec<String> = run_with_env(&engine, KNN_SQL, env)
             .unwrap()
             .into_iter()
@@ -1063,7 +1068,7 @@ mod tests {
         // IndexMerge's id set). `tenant = 'acme'` admits three candidates; a cap of
         // 1 aborts with LimitExceeded as that set grows, before the top-k runs.
         let engine = seeded_photos();
-        let env = ExecEnv::new().with_materialization_cap(Some(1));
+        let env = ExecEnv::new(slate_ast::Dialect::Cosmos).with_materialization_cap(Some(1));
         let sql = "SELECT VALUE c FROM c WHERE c.tenant = 'acme' \
              ORDER BY VECTORDISTANCE(c.embedding, [1.0, 0.0, 0.0]) DESC LIMIT 3";
         let result = run_with_env(&engine, sql, env);
@@ -1077,7 +1082,7 @@ mod tests {
     fn materialization_cap_passes_under_the_limit() {
         // The same pre-filtered kNN under a generous cap returns its top-k.
         let engine = seeded_photos();
-        let env = ExecEnv::new().with_materialization_cap(Some(1000));
+        let env = ExecEnv::new(slate_ast::Dialect::Cosmos).with_materialization_cap(Some(1000));
         let sql = "SELECT VALUE c FROM c WHERE c.tenant = 'acme' \
              ORDER BY VECTORDISTANCE(c.embedding, [1.0, 0.0, 0.0]) DESC LIMIT 3";
         let ids: Vec<String> = run_with_env(&engine, sql, env)

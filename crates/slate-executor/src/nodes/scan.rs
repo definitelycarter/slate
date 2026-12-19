@@ -48,7 +48,7 @@ mod tests {
     fn scan_yields_all_documents() {
         let engine = seeded_people();
         let txn = engine.begin(true).unwrap();
-        let out = Executor::new(&txn)
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
             .execute_collect(Plan::Query(Node::Scan {
                 collection: people_ref(),
             }))
@@ -73,11 +73,11 @@ mod tests {
                         collection: people_ref(),
                     }),
                 }),
-                dialect: slate_ast::Dialect::Cosmos,
             }),
-            dialect: slate_ast::Dialect::Cosmos,
         });
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         assert_eq!(
             out,
             vec![

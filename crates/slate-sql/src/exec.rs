@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use bson::{Bson, Document};
 
 use crate::error::{Result, SqlError};
-use slate_ast::{FromSource, OrderByItem, Query, SortDirection};
+use slate_ast::{Dialect, FromSource, OrderByItem, Query, SortDirection};
 use slate_eval::Value;
 use slate_eval::eval::{self, Env};
 
@@ -83,7 +83,7 @@ pub fn execute_with_params(query: &Query, docs: &[Bson], params: &Document) -> R
         let mut next: Vec<Row> = Vec::new();
         for row in &rows {
             let binds = bindings(row);
-            let env = Env::new(&binds, params, query.dialect);
+            let env = Env::new(&binds, params, Dialect::Cosmos);
             if let Value::Defined(Bson::Array(items)) = eval::eval(&join.array, &env)? {
                 for item in items {
                     let mut new_row = dup_row(row);
@@ -103,7 +103,7 @@ pub fn execute_with_params(query: &Query, docs: &[Bson], params: &Document) -> R
     let mut projected: Vec<(Vec<Value>, Bson)> = Vec::new();
     for row in &rows {
         let binds = bindings(row);
-        let env = Env::new(&binds, params, query.dialect);
+        let env = Env::new(&binds, params, Dialect::Cosmos);
 
         if let Some(pred) = &query.filter {
             // Keep the row only when the predicate is *exactly* true; undefined

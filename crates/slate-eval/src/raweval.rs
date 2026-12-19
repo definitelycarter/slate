@@ -1091,30 +1091,42 @@ pub enum ObjKey {
     Lazy(String),
 }
 
-/// The UDF resolution inputs `compile` threads while lowering: the
-/// per-collection binding (`query_name -> native_name`) and the live bag
-/// (`native_name -> Arc<dyn Udf>`). Resolving `udf.tax` is a two-step lookup —
-/// binding then bag — split so the *unbound* and *unregistered* cases surface
-/// distinctly. `Copy` so it rides the recursion with no ceremony; the default
-/// (both `None`) resolves no UDF.
-#[derive(Clone, Copy, Default)]
-pub struct UdfCtx<'a> {
+/// The per-query inputs `compile` threads while lowering.
+///
+/// `dialect` is the query's comparator, baked into every compiled node that
+/// compares values (`=`, `!=`, the Mongo equalities, `ARRAY_CONTAINS` and the
+/// other value-comparing functions).
+///
+/// `bindings` (`query_name -> native_name`) and `bag` (`native_name -> Arc<dyn
+/// Udf>`) resolve UDFs. Resolving `udf.tax` is a two-step lookup — binding
+/// then bag — split so the *unbound* and *unregistered* cases surface
+/// distinctly. Both `None` resolves no UDF.
+///
+/// `Copy` so it rides the recursion with no ceremony. There is no default:
+/// every caller names its dialect.
+#[derive(Clone, Copy)]
+pub struct CompileCtx<'a> {
+    pub dialect: Dialect,
     pub bindings: Option<&'a HashMap<String, String>>,
     pub bag: Option<&'a UdfBag>,
+}
+
+impl CompileCtx<'_> {
+    /// A context comparing under `dialect` that resolves no UDF.
+    pub fn new(dialect: Dialect) -> Self {
+        Self {
+            dialect,
+            bindings: None,
+            bag: None,
+        }
+    }
 }
 
 /// Compile `expr` for repeated evaluation. `sole` is the single `FROM` alias
 /// when the node reads bare rows ([`RowBinding::Alias`] mode); pass `None` for
 /// the multi-binding environment shape so identifiers fall back to name lookup.
-/// `dialect` is the query's comparator, baked into every compiled node that
-/// compares values (`=`, `!=`, the Mongo equalities, `ARRAY_CONTAINS` and the
-/// other value-comparing functions).
-pub fn compile(
-    expr: &Expression,
-    sole: Option<&str>,
-    udf: UdfCtx<'_>,
-    dialect: Dialect,
-) -> Compiled {
+/// `ctx` carries the comparison dialect and the UDF lookup.
+pub fn compile(expr: &Expression, sole: Option<&str>, ctx: CompileCtx<'_>) -> Compiled {
     match expr {
         Expression::Literal(l) => Compiled::Literal(l.clone()),
         // Pre-convert the constant to raw bytes once. The common scalar/array
@@ -1134,7 +1146,7 @@ pub fn compile(
         Expression::Member { base, field } => {
             // Collapse `<sole-alias>.<field>` to a direct field read on the row,
             // dropping the identifier lookup and its intermediate value.
-            match compile(base, sole, udf, dialect) {
+            match compile(base, sole, ctx) {
                 Compiled::Row => Compiled::RowField(field.clone()),
                 base => Compiled::Member {
                     base: Box::new(base),
@@ -1143,12 +1155,12 @@ pub fn compile(
             }
         }
         Expression::Index { base, index } => Compiled::Index {
-            base: Box::new(compile(base, sole, udf, dialect)),
-            index: Box::new(compile(index, sole, udf, dialect)),
+            base: Box::new(compile(base, sole, ctx)),
+            index: Box::new(compile(index, sole, ctx)),
         },
         Expression::Unary { op, expr } => Compiled::Unary {
             op: *op,
-            expr: Box::new(compile(expr, sole, udf, dialect)),
+            expr: Box::new(compile(expr, sole, ctx)),
         },
         Expression::Binary { op, lhs, rhs } => {
             // Fuse the Mongo implicit-equality idiom so the field is read once.
@@ -1156,19 +1168,19 @@ pub fn compile(
                 && let Some((base, value)) = as_eq_or_contains(lhs, rhs)
             {
                 return Compiled::MongoEq {
-                    base: Box::new(compile(base, sole, udf, dialect)),
-                    value: Box::new(compile(value, sole, udf, dialect)),
-                    dialect,
+                    base: Box::new(compile(base, sole, ctx)),
+                    value: Box::new(compile(value, sole, ctx)),
+                    dialect: ctx.dialect,
                 };
             }
             Compiled::Binary {
                 op: *op,
-                lhs: Box::new(compile(lhs, sole, udf, dialect)),
-                rhs: Box::new(compile(rhs, sole, udf, dialect)),
-                dialect,
+                lhs: Box::new(compile(lhs, sole, ctx)),
+                rhs: Box::new(compile(rhs, sole, ctx)),
+                dialect: ctx.dialect,
             }
         }
-        Expression::Function { name, args } => compile_function(name, args, sole, udf, dialect),
+        Expression::Function { name, args } => compile_function(name, args, sole, ctx),
         Expression::Object(fields) => Compiled::Object(
             fields
                 .iter()
@@ -1178,18 +1190,15 @@ pub fn compile(
                         Ok(c) => ObjKey::Ready(c),
                         Err(_) => ObjKey::Lazy(k.clone()),
                     };
-                    (key, compile(v, sole, udf, dialect))
+                    (key, compile(v, sole, ctx))
                 })
                 .collect(),
         ),
-        Expression::Array(items) => Compiled::Array(
-            items
-                .iter()
-                .map(|e| compile(e, sole, udf, dialect))
-                .collect(),
-        ),
+        Expression::Array(items) => {
+            Compiled::Array(items.iter().map(|e| compile(e, sole, ctx)).collect())
+        }
         Expression::PathGet { base, path } => Compiled::PathGet {
-            base: Box::new(compile(base, sole, udf, dialect)),
+            base: Box::new(compile(base, sole, ctx)),
             path: path.clone(),
         },
         Expression::MultikeyEq {
@@ -1197,7 +1206,7 @@ pub fn compile(
             index_path,
             value,
         } => Compiled::MultikeyEq {
-            base: Box::new(compile(base, sole, udf, dialect)),
+            base: Box::new(compile(base, sole, ctx)),
             // `.[]` markers only mean "an array is here"; drop them once. The
             // verbatim path was for the planner.
             path: index_path
@@ -1205,8 +1214,8 @@ pub fn compile(
                 .filter(|s| *s != "[]")
                 .map(str::to_string)
                 .collect(),
-            value: Box::new(compile(value, sole, udf, dialect)),
-            dialect,
+            value: Box::new(compile(value, sole, ctx)),
+            dialect: ctx.dialect,
         },
         Expression::Subquery { .. } => {
             Compiled::Unsupported("subquery must be lowered by the planner".into())
@@ -1217,18 +1226,15 @@ pub fn compile(
         // code. The two misses are distinct: no binding is *unbound*, no bag
         // entry is *unregistered*. Both defer to an eval-time error, like the
         // other `Unsupported` cases.
-        Expression::Udf { name, args } => match udf.bindings.and_then(|b| b.get(name)) {
+        Expression::Udf { name, args } => match ctx.bindings.and_then(|b| b.get(name)) {
             None => Compiled::Unsupported(format!(
                 "user-defined function udf.{name} is not bound on this collection"
             )),
-            Some(native) => match udf.bag.and_then(|bag| bag.get(native)) {
+            Some(native) => match ctx.bag.and_then(|bag| bag.get(native)) {
                 Some(func) => Compiled::Udf {
                     name: name.clone(),
                     udf: func,
-                    args: args
-                        .iter()
-                        .map(|a| compile(a, sole, udf, dialect))
-                        .collect(),
+                    args: args.iter().map(|a| compile(a, sole, ctx)).collect(),
                 },
                 None => Compiled::Unsupported(format!(
                     "native function `{native}` bound to udf.{name} is not registered"
@@ -1275,10 +1281,9 @@ fn compile_function(
     name: &str,
     args: &[Expression],
     sole: Option<&str>,
-    udf: UdfCtx<'_>,
-    dialect: Dialect,
+    ctx: CompileCtx<'_>,
 ) -> Compiled {
-    let c = |e| Box::new(compile(e, sole, udf, dialect));
+    let c = |e| Box::new(compile(e, sole, ctx));
     if args.len() == 1 {
         if name.eq_ignore_ascii_case("IS_DEFINED") {
             return Compiled::IsDefined(c(&args[0]));
@@ -1291,21 +1296,18 @@ fn compile_function(
         return Compiled::ArrayContains {
             arr: c(&args[0]),
             needle: c(&args[1]),
-            dialect,
+            dialect: ctx.dialect,
         };
     }
     if name.eq_ignore_ascii_case("REGEXMATCH")
-        && let Some(compiled) = compile_regexmatch(args, sole, udf, dialect)
+        && let Some(compiled) = compile_regexmatch(args, sole, ctx)
     {
         return compiled;
     }
     Compiled::Call {
         name: name.to_string(),
-        args: args
-            .iter()
-            .map(|a| compile(a, sole, udf, dialect))
-            .collect(),
-        dialect,
+        args: args.iter().map(|a| compile(a, sole, ctx)).collect(),
+        dialect: ctx.dialect,
     }
 }
 
@@ -1317,8 +1319,7 @@ fn compile_function(
 fn compile_regexmatch(
     args: &[Expression],
     sole: Option<&str>,
-    udf: UdfCtx<'_>,
-    dialect: Dialect,
+    ctx: CompileCtx<'_>,
 ) -> Option<Compiled> {
     let (subject, pattern, modifiers) = match args {
         [subject, pattern] => (subject, string_literal(pattern)?, None),
@@ -1330,7 +1331,7 @@ fn compile_regexmatch(
         _ => return None,
     };
     Some(Compiled::RegexMatch {
-        subject: Box::new(compile(subject, sole, udf, dialect)),
+        subject: Box::new(compile(subject, sole, ctx)),
         regex: crate::functions::regexmatch::compile_pattern(pattern, modifiers),
     })
 }
@@ -1838,12 +1839,7 @@ mod tests {
     #[test]
     fn compile_bakes_the_dialect_into_comparing_nodes() {
         for dialect in [Dialect::Cosmos, Dialect::Mongo] {
-            let eq = compile(
-                &parse_expr("c.a = 1"),
-                Some("c"),
-                UdfCtx::default(),
-                dialect,
-            );
+            let eq = compile(&parse_expr("c.a = 1"), Some("c"), CompileCtx::new(dialect));
             assert!(
                 matches!(eq, Compiled::Binary { dialect: d, .. } if d == dialect),
                 "`=` lost the {dialect:?} dialect"
@@ -1851,8 +1847,7 @@ mod tests {
             let contains = compile(
                 &parse_expr("ARRAY_CONTAINS(c.a, 1)"),
                 Some("c"),
-                UdfCtx::default(),
-                dialect,
+                CompileCtx::new(dialect),
             );
             assert!(
                 matches!(contains, Compiled::ArrayContains { dialect: d, .. } if d == dialect),
@@ -1901,7 +1896,7 @@ mod tests {
         // single-binding fast path (`sole = Some("c")`, exercising `Row`/
         // `RowField`) and the generic name-lookup path (`sole = None`).
         for sole in [Some("c"), None] {
-            let prog = compile(&expr, sole, UdfCtx::default(), slate_ast::Dialect::Cosmos);
+            let prog = compile(&expr, sole, CompileCtx::new(slate_ast::Dialect::Cosmos));
             let compiled = eval_compiled(&prog, &RowEnv::new(&rbinds, None))
                 .unwrap()
                 .into_value()
@@ -2098,8 +2093,7 @@ mod tests {
             let prog = compile(
                 &parse_expr(src),
                 Some("c"),
-                UdfCtx::default(),
-                slate_ast::Dialect::Cosmos,
+                CompileCtx::new(slate_ast::Dialect::Cosmos),
             );
             eval_compiled(&prog, &RowEnv::new(&rbinds, None))
                 .unwrap()
@@ -2140,8 +2134,7 @@ mod tests {
             compile(
                 &parse_expr(src),
                 Some("c"),
-                UdfCtx::default(),
-                slate_ast::Dialect::Cosmos,
+                CompileCtx::new(slate_ast::Dialect::Cosmos),
             )
         };
 
@@ -2197,8 +2190,7 @@ mod tests {
             let prog = compile(
                 &call,
                 Some("c"),
-                UdfCtx::default(),
-                slate_ast::Dialect::Cosmos,
+                CompileCtx::new(slate_ast::Dialect::Cosmos),
             );
             assert!(matches!(prog, Compiled::RegexMatch { regex: Ok(_), .. }));
             let got = eval_compiled(&prog, &RowEnv::new(&rbinds, None))
@@ -2259,8 +2251,7 @@ mod tests {
         let prog = compile(
             &expr,
             Some("c"),
-            UdfCtx::default(),
-            slate_ast::Dialect::Cosmos,
+            CompileCtx::new(slate_ast::Dialect::Cosmos),
         );
         let got = eval_compiled(&prog, &env).unwrap().into_value().unwrap();
         assert_eq!(got, Value::Defined(bson::Bson::Double(seq[0])));

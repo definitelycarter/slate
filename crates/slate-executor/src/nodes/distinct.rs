@@ -1,18 +1,25 @@
-//! The `Distinct` node — deduplicate the input stream by value.
+//! The `Distinct` node — deduplicate the input stream.
 //!
 //! A lazy transform: emit the first occurrence of each distinct value, drop
-//! later duplicates. Two values are the same when `GROUP BY` would put them in
-//! one group under the query's dialect ([`raw_group_values_equal`], the raw
-//! form of `group_values_equal`): numbers by value (`1`, `1.0` and a decimal
-//! `1` are one value), `NaN` with `NaN`, arrays element by element and
-//! documents field by field in any key order (both dialects, for now). Because v2 has expression
-//! `Project`, this needs no field argument — `Project(c.city) → Distinct`
-//! yields distinct cities; over documents it dedups whole documents.
+//! later duplicates. What counts as the same value is the plan's
+//! [`DistinctMode`]:
 //!
-//! **Multikey:** an array input is flattened one level — its elements are the
-//! distinct values, not the array as a whole. This matches v1's `distinct`
-//! (the node's only caller today): `distinct("tags")` over `["a","b"]` and
-//! `["b","c"]` yields `a, b, c`.
+//! - **Values** (SQL `SELECT DISTINCT`, Mongo `distinct`): two values are the
+//!   same when `GROUP BY` would put them in one group under the query's dialect
+//!   ([`raw_group_values_equal`], the raw form of `group_values_equal`):
+//!   numbers by value (`1`, `1.0` and a decimal `1` are one value), `NaN` with
+//!   `NaN`, arrays element by element and documents field by field in any key
+//!   order (both dialects, for now). Because v2 has expression `Project`, this
+//!   needs no field argument — `Project(c.city) → Distinct` yields distinct
+//!   cities; over documents it dedups whole documents.
+//! - **Ids** (the document ids of a multikey index scan): the same bytes of
+//!   the same BSON type, whatever the dialect. Ids `1` and `1.0` name two
+//!   documents.
+//!
+//! **Multikey:** with [`DistinctMode::FlattenedValues`] an array input is
+//! flattened one level — its elements are the distinct values, not the array
+//! as a whole. This matches Mongo's `distinct`: `distinct("tags")` over
+//! `["a","b"]` and `["b","c"]` yields `a, b, c`.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -24,25 +31,30 @@ use bson::raw::RawBsonRef;
 use slate_ast::Dialect;
 use slate_eval::EvalError;
 use slate_eval::raweval::{hash_group_raw, raw_group_values_equal};
+use slate_planner::DistinctMode;
 
 use crate::budget;
 use crate::{ExecError, ValueIter};
 
-/// Wrap `source`, emitting each distinct value once. When `flatten` is set an
-/// array row is flattened one level (Mongo `distinct` multikey); otherwise the
-/// whole array is one value (SQL `SELECT DISTINCT`, matching Cosmos). `dialect`
-/// decides which values are the same.
+/// Wrap `source`, emitting each distinct value once. `mode` says what counts
+/// as the same value (see the module docs); `dialect` is the comparator
+/// [`DistinctMode::Values`] and [`DistinctMode::FlattenedValues`] use.
 ///
 /// `cap` is the materialization cap (Resource Limits RFC, B): the distinct set
 /// (`seen`) is the buffer that grows, so the stream aborts with `LimitExceeded`
 /// once it exceeds `cap`. `None` is unbounded.
 pub(crate) fn execute<'a>(
     source: ValueIter<'a>,
-    flatten: bool,
+    mode: DistinctMode,
     dialect: Dialect,
     cap: Option<usize>,
 ) -> ValueIter<'a> {
-    let mut seen = Seen::new(dialect);
+    let (flatten, equality) = match mode {
+        DistinctMode::Values => (false, Equality::Value(dialect)),
+        DistinctMode::FlattenedValues => (true, Equality::Value(dialect)),
+        DistinctMode::Ids => (false, Equality::Bytes),
+    };
+    let mut seen = Seen::new(equality);
     Box::new(source.flat_map(move |item| {
         let mut emitted: Vec<Result<Option<RawBson>, ExecError>> = match item {
             Ok(Some(value)) => emit_distinct(value, flatten, &mut seen),
@@ -91,24 +103,55 @@ fn emit_distinct(
     }
 }
 
-/// The distinct values seen so far, bucketed by a hash that agrees with
-/// [`raw_group_values_equal`] ([`hash_group_raw`]). The values themselves are
-/// kept, not just their hashes, so a hash collision can never merge two
-/// different values: a hash match is confirmed by comparing the values.
+/// When two values are the same for a [`Seen`] set.
+#[derive(Clone, Copy)]
+enum Equality {
+    /// The `GROUP BY` equality under the dialect.
+    Value(Dialect),
+    /// The same BSON type and bytes.
+    Bytes,
+}
+
+impl Equality {
+    /// The dialect whose [`hash_group_raw`] buckets the values. Byte-identical
+    /// values are equal under every dialect, so they hash alike under any of
+    /// them: [`Equality::Bytes`] can bucket by any dialect's value hash. Values
+    /// that are equal but stored differently share a bucket and are told apart
+    /// by [`Equality::same`].
+    fn hash_dialect(self) -> Dialect {
+        match self {
+            Equality::Value(dialect) => dialect,
+            Equality::Bytes => Dialect::Cosmos,
+        }
+    }
+
+    /// Whether `a` and `b`, whose hashes matched, are the same value.
+    fn same(self, a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool, ExecError> {
+        match self {
+            Equality::Value(dialect) => same_value(a, b, dialect),
+            Equality::Bytes => Ok(same_bytes(a, b)),
+        }
+    }
+}
+
+/// The distinct values seen so far, bucketed by a hash that agrees with the
+/// set's [`Equality`] ([`hash_group_raw`]). The values themselves are kept, not
+/// just their hashes, so a hash collision can never merge two different
+/// values: a hash match is confirmed by comparing the values.
 struct Seen {
     buckets: HashMap<u64, Bucket, BuildHasherDefault<PassThrough>>,
     /// Distinct values kept, across all buckets (the materialization count).
     len: usize,
-    /// The comparator (and matching hash) values are deduplicated under.
-    dialect: Dialect,
+    /// When two values are the same.
+    equality: Equality,
 }
 
 impl Seen {
-    fn new(dialect: Dialect) -> Self {
+    fn new(equality: Equality) -> Self {
         Self {
             buckets: HashMap::default(),
             len: 0,
-            dialect,
+            equality,
         }
     }
 
@@ -116,7 +159,7 @@ impl Seen {
     /// value was seen before.
     fn insert(&mut self, value: RawBsonRef<'_>) -> Result<bool, ExecError> {
         let mut hasher = ValueHasher::default();
-        hash_group_raw(value, self.dialect, &mut hasher)?;
+        hash_group_raw(value, self.equality.hash_dialect(), &mut hasher)?;
         // Copying the value to keep it (`RawBson::from` below) happens once per
         // *distinct* value: the caller emits its own copy, and the set must
         // outlive the row. That is the least keeping values (rather than bare
@@ -130,11 +173,11 @@ impl Seen {
             }
             Entry::Occupied(mut slot) => {
                 let bucket = slot.get_mut();
-                if same_value(bucket.first.as_raw_bson_ref(), value, self.dialect)? {
+                if self.equality.same(bucket.first.as_raw_bson_ref(), value)? {
                     return Ok(false);
                 }
                 for kept in &bucket.rest {
-                    if same_value(kept.as_raw_bson_ref(), value, self.dialect)? {
+                    if self.equality.same(kept.as_raw_bson_ref(), value)? {
                         return Ok(false);
                     }
                 }
@@ -251,13 +294,25 @@ fn same_value(a: RawBsonRef<'_>, b: RawBsonRef<'_>, dialect: Dialect) -> Result<
     Ok(raw_group_values_equal(a, b, dialect)?)
 }
 
+/// Whether `a` and `b` are the same BSON type with the same bytes. The derived
+/// `==` compares a double as an `f64` (`0.0 == -0.0`, `NaN != NaN`), so
+/// doubles compare by their bits; every other variant's `==` already compares
+/// its stored contents exactly, and different variants are never equal.
+fn same_bytes(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> bool {
+    match (a, b) {
+        (RawBsonRef::Double(x), RawBsonRef::Double(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Seen, execute};
+    use super::{Equality, Seen, execute};
     use crate::collect;
     use crate::nodes::test_support::{bind_c, sv};
     use crate::nodes::{project, values};
     use bson::{RawBson, rawbson, rawdoc};
+    use slate_planner::DistinctMode;
     use slate_planner::RowBinding;
 
     #[test]
@@ -270,7 +325,7 @@ mod tests {
                 RawBson::Int32(3),
                 RawBson::Int32(2),
             ]),
-            true,
+            DistinctMode::FlattenedValues,
             slate_ast::Dialect::Cosmos,
             None,
         ))
@@ -286,7 +341,7 @@ mod tests {
         let doc = RawBson::Document(rawdoc! { "a": 1 });
         let out = collect(execute(
             values::execute(vec![doc.clone(), doc.clone()]),
-            true,
+            DistinctMode::FlattenedValues,
             slate_ast::Dialect::Cosmos,
             None,
         ))
@@ -306,10 +361,15 @@ mod tests {
             sv("c.team"),
             RowBinding::Env,
             bind_c(docs),
-            slate_ast::Dialect::Cosmos,
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         );
-        let out = collect(execute(projected, true, slate_ast::Dialect::Cosmos, None)).unwrap();
+        let out = collect(execute(
+            projected,
+            DistinctMode::FlattenedValues,
+            slate_ast::Dialect::Cosmos,
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             out,
             vec![RawBson::String("a".into()), RawBson::String("b".into())]
@@ -322,7 +382,7 @@ mod tests {
         let rows = vec![bson::rawbson!(["a", "b"]), bson::rawbson!(["b", "c"])];
         let out = collect(execute(
             values::execute(rows),
-            true,
+            DistinctMode::FlattenedValues,
             slate_ast::Dialect::Cosmos,
             None,
         ))
@@ -346,12 +406,52 @@ mod tests {
         let rows = vec![ab.clone(), ab.clone(), bc.clone()];
         let out = collect(execute(
             values::execute(rows),
-            false,
+            DistinctMode::Values,
             slate_ast::Dialect::Cosmos,
             None,
         ))
         .unwrap();
         assert_eq!(out, vec![ab, bc]);
+    }
+
+    /// Ids are deduplicated byte for byte: `1`, `1L`, `1.0`, `0.0` and `-0.0`
+    /// name different documents, so none merge, while an exact repeat (also of
+    /// a NaN) does.
+    #[test]
+    fn ids_mode_dedups_byte_for_byte() {
+        let nan = RawBson::Double(f64::NAN);
+        let rows = vec![
+            RawBson::Int32(1),
+            RawBson::Int64(1),
+            RawBson::Double(1.0),
+            dec("1"),
+            RawBson::Double(0.0),
+            RawBson::Double(-0.0),
+            nan.clone(),
+            RawBson::Int32(1),
+            RawBson::Double(-0.0),
+            nan.clone(),
+        ];
+        let out = collect(execute(
+            values::execute(rows),
+            DistinctMode::Ids,
+            slate_ast::Dialect::Cosmos,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(out.len(), 7, "{out:?}");
+        assert_eq!(
+            out[..6],
+            [
+                RawBson::Int32(1),
+                RawBson::Int64(1),
+                RawBson::Double(1.0),
+                dec("1"),
+                RawBson::Double(0.0),
+                RawBson::Double(-0.0),
+            ]
+        );
+        assert!(matches!(out[6], RawBson::Double(x) if x.is_nan()));
     }
 
     fn dec(s: &str) -> RawBson {
@@ -361,7 +461,11 @@ mod tests {
     fn distinct(rows: Vec<RawBson>, flatten: bool) -> Vec<RawBson> {
         collect(execute(
             values::execute(rows),
-            flatten,
+            if flatten {
+                DistinctMode::FlattenedValues
+            } else {
+                DistinctMode::Values
+            },
             slate_ast::Dialect::Cosmos,
             None,
         ))
@@ -448,7 +552,7 @@ mod tests {
     fn hash_collision_does_not_merge_different_values() {
         let a = RawBson::String("a".into());
         let b = RawBson::String("b".into());
-        let mut seen = Seen::new(slate_ast::Dialect::Cosmos);
+        let mut seen = Seen::new(Equality::Value(slate_ast::Dialect::Cosmos));
         assert!(seen.insert(b.as_raw_bson_ref()).unwrap());
         // Move `b` into `a`'s bucket, as if the two hashes collided.
         let mut h = super::ValueHasher::default();
@@ -475,7 +579,7 @@ mod tests {
         assert!(
             collect(execute(
                 values::execute(rows.clone()),
-                false,
+                DistinctMode::Values,
                 slate_ast::Dialect::Cosmos,
                 Some(2)
             ))
@@ -484,7 +588,7 @@ mod tests {
         assert!(
             collect(execute(
                 values::execute(rows),
-                false,
+                DistinctMode::Values,
                 slate_ast::Dialect::Cosmos,
                 Some(1)
             ))

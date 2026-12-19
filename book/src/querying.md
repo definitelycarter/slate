@@ -401,7 +401,7 @@ db.collection("people")
 Scan → [Filter] → Project(field) → Distinct → [Sort] → [Limit]
 ```
 
-`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates by value, with the same equality as `GROUP BY` (numbers by value, so `1`, `1.0` and a Decimal128 `1` are one value; arrays element by element; documents field by field in any key order), and streams the first occurrence of each value as its own row. It keeps each distinct value, bucketed by a hash that agrees with that equality, and compares values on a hash match, so a hash collision never merges two different values. An array value is flattened one level, Mongo-style, so its elements are the distinct values (`["a","b"]` and `["b","c"]` yield `a`, `b`, `c`). The plan renderer labels this node `Distinct (flatten) dialect=mongo`; SQL `SELECT DISTINCT` prints a plain `Distinct dialect=cosmos`. The dialect names the comparator the node deduplicates with (see [the comparison dialect](./architecture-engine.md#the-comparison-dialect-slate_astdialect)).
+`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates by value, with the same equality as `GROUP BY` (numbers by value, so `1`, `1.0` and a Decimal128 `1` are one value; arrays element by element; documents field by field in any key order), and streams the first occurrence of each value as its own row. It keeps each distinct value, bucketed by a hash that agrees with that equality, and compares values on a hash match, so a hash collision never merges two different values. An array value is flattened one level, Mongo-style, so its elements are the distinct values (`["a","b"]` and `["b","c"]` yield `a`, `b`, `c`). The plan renderer labels this node `Distinct (flatten)`; SQL `SELECT DISTINCT` prints a plain `Distinct`. The id dedup after a multikey index scan prints `Distinct (ids)`: it compares document ids byte for byte, not by value.
 
 ### Plan Trees
 
@@ -473,7 +473,7 @@ It runs eagerly (a blocking node) so the result stream borrows only the transact
 
 ### Plan Trees
 
-These trees are schematic: `.explain` prints the source child before the subplan, without the `subplan:`/`source:` labels, and names the nodes as `Subquery $sub0 (scalar)` and `Aggregate group=[] aggregates=[COUNT(1) AS $agg0] dialect=cosmos`.
+These trees are schematic: `.explain` prints the source child before the subplan, without the `subplan:`/`source:` labels, and names the nodes as `Subquery $sub0 (scalar)` and `Aggregate group=[] aggregates=[COUNT(1) AS $agg0]`.
 
 **Scalar — `SELECT VALUE (SELECT VALUE COUNT(1) FROM t IN c.tags) FROM c`** (count each doc's tags):
 

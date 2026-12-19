@@ -21,10 +21,12 @@ use crate::{FindOptions, QueryLimits, RawDocumentBuf};
 /// Run `plan` under EXPLAIN ANALYZE and render the annotated operator tree.
 ///
 /// `params` is the query's bound parameters (`None` for `find`); they are merged
-/// with the injected `$now` exactly as the cursor does. The result rows are run
-/// and dropped — only the per-node statistics are kept.
+/// with the injected `$now` exactly as the cursor does. `dialect` is the
+/// calling API's comparison dialect (SQL and `find` share this path). The
+/// result rows are run and dropped — only the per-node statistics are kept.
 pub(crate) fn analyze_plan<S: Store>(
     plan: slate_planner::Plan,
+    dialect: slate_ast::Dialect,
     params: Option<RawDocumentBuf>,
     txn: &Transaction<'_, S>,
 ) -> Result<String, DbError> {
@@ -34,7 +36,7 @@ pub(crate) fn analyze_plan<S: Store>(
     // `exec_env` translation the cursor uses.
     let render_plan = plan.clone();
     // Analyze inherits the database-wide limits (no per-query override here).
-    let env = txn.exec_env(params, QueryLimits::default());
+    let env = txn.exec_env(dialect, params, QueryLimits::default());
     let (_rows, stats) =
         slate_executor::Executor::with_env(txn.engine_txn(), env).execute_analyze(plan)?;
     Ok(render_plan.explain_analyze(&stats))
@@ -90,10 +92,11 @@ where
 {
     // Writes inherit the database-wide limits (e.g. the default deadline still
     // bounds a runaway DELETE/UPDATE over a full scan); no per-query override.
+    // Every write plan comes from the Mongo API (SQL has no write statements).
     Cursor::new(
         txn.engine_txn(),
         plan,
-        txn.exec_env(None, QueryLimits::default()),
+        txn.exec_env(slate_ast::Dialect::Mongo, None, QueryLimits::default()),
     )
 }
 

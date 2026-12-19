@@ -12,7 +12,7 @@
 use std::cmp::Ordering;
 
 use bson::RawBson;
-use slate_ast::{Dialect, OrderByItem, SortDirection};
+use slate_ast::{OrderByItem, SortDirection};
 use slate_eval::Value;
 use slate_eval::eval::order_values;
 use slate_eval::raweval::{self, Compiled};
@@ -27,13 +27,12 @@ pub(crate) fn execute<'a>(
     keys: Vec<OrderByItem>,
     binding: RowBinding,
     source: ValueIter<'a>,
-    dialect: Dialect,
     env: ExecEnv<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
     // Compile the key expressions once; each row evaluates the resolved form.
     let programs: Vec<Compiled> = keys
         .iter()
-        .map(|key| raweval::compile(&key.expr, sole_alias(&binding), env.udf_ctx(), dialect))
+        .map(|key| raweval::compile(&key.expr, sole_alias(&binding), env.compile_ctx()))
         .collect();
     let mut rows: Vec<(Vec<Value>, RawBson)> = Vec::new();
     for item in source {
@@ -108,16 +107,14 @@ mod tests {
             order_by(order_src),
             RowBinding::Env,
             bind_c(docs),
-            slate_ast::Dialect::Cosmos,
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         )
         .unwrap();
         collect(project::execute(
             sv("c"),
             RowBinding::Env,
             sorted,
-            slate_ast::Dialect::Cosmos,
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         ))
         .unwrap()
     }

@@ -134,12 +134,12 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
         }
     }
 
-    /// Construct an executor with an empty [`ExecEnv`] (no params, rand, watch,
-    /// or bags). The capabilities are attached on the env via
-    /// [`with_env`](Self::with_env); the db layer's `Transaction::exec_env`
-    /// builds the populated bundle.
-    pub fn new(txn: &'a T) -> Self {
-        Self::with_env(txn, ExecEnv::new())
+    /// Construct an executor with an otherwise empty [`ExecEnv`] comparing
+    /// under `dialect` (no params, rand, watch, or bags). The capabilities are
+    /// attached on the env via [`with_env`](Self::with_env); the db layer's
+    /// `Transaction::exec_env` builds the populated bundle.
+    pub fn new(txn: &'a T, dialect: slate_ast::Dialect) -> Self {
+        Self::with_env(txn, ExecEnv::new(dialect))
     }
 
     /// Execute a plan into a streaming iterator. For write plans, the mutations
@@ -206,7 +206,6 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
             Plan::Update {
                 collection,
                 assignments,
-                dialect,
                 hooks,
                 source,
             } => {
@@ -220,9 +219,9 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                     handle,
                     gate,
                     assignments,
-                    dialect,
                     source,
                     self.env.watch.clone(),
+                    self.env.dialect,
                 )
             }
 
@@ -369,7 +368,6 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 dtype,
                 k,
                 source,
-                dialect,
             } => {
                 // The optional pre-filter sub-plan yields the candidate doc-ids
                 // (rule 1); `None` scans the whole field.
@@ -383,7 +381,6 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                     dtype,
                     k,
                     source,
-                    dialect,
                     self.env.clone(),
                 )?
             }
@@ -419,40 +416,36 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 alias,
                 array,
                 source,
-                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::unwind::execute(alias, array, source, dialect, self.env.clone())
+                nodes::unwind::execute(alias, array, source, self.env.clone())
             }
 
             Node::Project {
                 expr,
                 binding,
                 source,
-                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::project::execute(expr, binding, source, dialect, self.env.clone())
+                nodes::project::execute(expr, binding, source, self.env.clone())
             }
 
             Node::Filter {
                 predicate,
                 binding,
                 source,
-                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::filter::execute(predicate, binding, source, dialect, self.env.clone())
+                nodes::filter::execute(predicate, binding, source, self.env.clone())
             }
 
             Node::Sort {
                 keys,
                 binding,
                 source,
-                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::sort::execute(keys, binding, source, dialect, self.env.clone())?
+                nodes::sort::execute(keys, binding, source, self.env.clone())?
             }
 
             Node::Limit { skip, take, source } => {
@@ -460,13 +453,14 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 nodes::limit::execute(skip, take, source)
             }
 
-            Node::Distinct {
-                source,
-                flatten,
-                dialect,
-            } => {
+            Node::Distinct { source, mode } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::distinct::execute(source, flatten, dialect, self.env.materialization_cap)
+                nodes::distinct::execute(
+                    source,
+                    mode,
+                    self.env.dialect,
+                    self.env.materialization_cap,
+                )
             }
 
             Node::Aggregate {
@@ -474,7 +468,6 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 aggregates,
                 binding,
                 source,
-                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
                 nodes::aggregate::execute(
@@ -482,7 +475,6 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                     aggregates,
                     binding,
                     source,
-                    dialect,
                     self.env.clone(),
                 )?
             }
@@ -623,7 +615,9 @@ mod end_to_end {
             scalar_only: Vec::new(),
         };
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), people_ref(), &meta);
-        Executor::new(&txn).execute_collect(plan).unwrap()
+        Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap()
     }
 
     /// Convert a `bson!([...])` array into the `RawBson::Array` an executor emits.
@@ -645,7 +639,9 @@ mod end_to_end {
         };
         let plan = slate_planner::lower(slate_sql::parse(sql).unwrap(), people_ref(), &meta);
         let render_plan = plan.clone();
-        let (_rows, stats) = Executor::new(&txn).execute_analyze(plan).unwrap();
+        let (_rows, stats) = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_analyze(plan)
+            .unwrap();
         render_plan.explain_analyze(&stats)
     }
 
@@ -996,9 +992,12 @@ mod hooks {
         let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
         bag.register("pass", |_: &ValidatorCtx<'_>| Ok(Verdict::Accept));
-        let out = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validated_insert("pass"))
-            .unwrap();
+        let out = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_validator(Some(&bag)),
+        )
+        .execute_collect(validated_insert("pass"))
+        .unwrap();
         assert_eq!(out, vec![new_doc()]);
     }
 
@@ -1008,9 +1007,12 @@ mod hooks {
         let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
         bag.register("reject", |_: &ValidatorCtx<'_>| Ok(Verdict::reject("nope")));
-        let err = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validated_insert("reject"))
-            .unwrap_err();
+        let err = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_validator(Some(&bag)),
+        )
+        .execute_collect(validated_insert("reject"))
+        .unwrap_err();
         assert!(matches!(err, ExecError::Validation(_)), "got {err:?}");
     }
 
@@ -1021,9 +1023,12 @@ mod hooks {
         let engine = seeded_people();
         let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
-        let err = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validated_insert("absent"))
-            .unwrap_err();
+        let err = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_validator(Some(&bag)),
+        )
+        .execute_collect(validated_insert("absent"))
+        .unwrap_err();
         assert!(matches!(err, ExecError::Validation(_)), "got {err:?}");
     }
 
@@ -1034,9 +1039,12 @@ mod hooks {
         let txn = engine.begin(false).unwrap();
         let bag = ValidatorBag::new();
         bag.register("boom", |_: &ValidatorCtx<'_>| panic!("kaboom"));
-        let err = Executor::with_env(&txn, ExecEnv::new().with_validator(Some(&bag)))
-            .execute_collect(validated_insert("boom"))
-            .unwrap_err();
+        let err = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_validator(Some(&bag)),
+        )
+        .execute_collect(validated_insert("boom"))
+        .unwrap_err();
         assert!(matches!(err, ExecError::Validation(_)), "got {err:?}");
     }
 
@@ -1046,7 +1054,7 @@ mod hooks {
         let txn = engine.begin(false).unwrap();
         // No validator bag attached → validation skipped → document passes,
         // even though the plan names a (here unregistered) validator.
-        let out = Executor::new(&txn)
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
             .execute_collect(validated_insert("reject"))
             .unwrap();
         assert_eq!(out, vec![new_doc()]);
@@ -1069,9 +1077,12 @@ mod hooks {
         let txn = engine.begin(false).unwrap();
         let bag = TriggerBag::new();
         bag.register("noop", |_: &TriggerCtx<'_>| Ok(()));
-        let out = Executor::with_env(&txn, ExecEnv::new().with_trigger(Some(&bag)))
-            .execute_collect(trigger_plan("noop", "inserted"))
-            .unwrap();
+        let out = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_trigger(Some(&bag)),
+        )
+        .execute_collect(trigger_plan("noop", "inserted"))
+        .unwrap();
         assert_eq!(out, vec![doc()]);
     }
 
@@ -1083,9 +1094,12 @@ mod hooks {
         bag.register("boom", |_: &TriggerCtx<'_>| {
             Err(TriggerError::Body("boom".into()))
         });
-        let err = Executor::with_env(&txn, ExecEnv::new().with_trigger(Some(&bag)))
-            .execute_collect(trigger_plan("boom", "inserted"))
-            .unwrap_err();
+        let err = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_trigger(Some(&bag)),
+        )
+        .execute_collect(trigger_plan("boom", "inserted"))
+        .unwrap_err();
         assert!(matches!(err, ExecError::Trigger(_)), "got {err:?}");
     }
 
@@ -1096,9 +1110,12 @@ mod hooks {
         let txn = engine.begin(false).unwrap();
         let bag = TriggerBag::new();
         bag.register("panic", |_: &TriggerCtx<'_>| panic!("kaboom"));
-        let err = Executor::with_env(&txn, ExecEnv::new().with_trigger(Some(&bag)))
-            .execute_collect(trigger_plan("panic", "inserted"))
-            .unwrap_err();
+        let err = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_trigger(Some(&bag)),
+        )
+        .execute_collect(trigger_plan("panic", "inserted"))
+        .unwrap_err();
         assert!(matches!(err, ExecError::Trigger(_)), "got {err:?}");
     }
 
@@ -1109,9 +1126,12 @@ mod hooks {
         let engine = seeded_people();
         let txn = engine.begin(false).unwrap();
         let bag = TriggerBag::new();
-        let err = Executor::with_env(&txn, ExecEnv::new().with_trigger(Some(&bag)))
-            .execute_collect(trigger_plan("absent", "inserted"))
-            .unwrap_err();
+        let err = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_trigger(Some(&bag)),
+        )
+        .execute_collect(trigger_plan("absent", "inserted"))
+        .unwrap_err();
         assert!(matches!(err, ExecError::Trigger(_)), "got {err:?}");
     }
 
@@ -1121,7 +1141,7 @@ mod hooks {
         let txn = engine.begin(false).unwrap();
         // No trigger bag attached → triggers skipped → document passes, even
         // though the plan names a (here unregistered) trigger.
-        let out = Executor::new(&txn)
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
             .execute_collect(trigger_plan("whatever", "inserted"))
             .unwrap();
         assert_eq!(out, vec![doc()]);
@@ -1143,9 +1163,12 @@ mod hooks {
             ctx.put("people", &rawdoc! { "_id": "mirror", "name": name })?;
             Ok(())
         });
-        Executor::with_env(&txn, ExecEnv::new().with_trigger(Some(&bag)))
-            .execute_collect(trigger_plan("mirror", "inserted"))
-            .unwrap();
+        Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_trigger(Some(&bag)),
+        )
+        .execute_collect(trigger_plan("mirror", "inserted"))
+        .unwrap();
 
         let handle = txn.collection(DEFAULT_CF, "people").unwrap();
         let got = txn
@@ -1180,9 +1203,12 @@ mod hooks {
             ctx.merge("directory", ctx.doc())?;
             Ok(())
         });
-        Executor::with_env(&txn, ExecEnv::new().with_trigger(Some(&bag)))
-            .execute_collect(trigger_plan("rollup", "inserted"))
-            .unwrap();
+        Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_trigger(Some(&bag)),
+        )
+        .execute_collect(trigger_plan("rollup", "inserted"))
+        .unwrap();
 
         let handle = txn.collection(DEFAULT_CF, "directory").unwrap();
         let got = txn
@@ -1208,9 +1234,12 @@ mod hooks {
             )?;
             Ok(())
         });
-        Executor::with_env(&txn, ExecEnv::new().with_trigger(Some(&bag)))
-            .execute_collect(trigger_plan("seed", "inserted"))
-            .unwrap();
+        Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_trigger(Some(&bag)),
+        )
+        .execute_collect(trigger_plan("seed", "inserted"))
+        .unwrap();
 
         let handle = txn.collection(DEFAULT_CF, "people").unwrap();
         let got = txn
@@ -1245,7 +1274,7 @@ mod write_path {
 
     fn scan_all(engine: &KvEngine<MemoryStore>) -> Vec<RawBson> {
         let txn = engine.begin(true).unwrap();
-        Executor::new(&txn)
+        Executor::new(&txn, slate_ast::Dialect::Cosmos)
             .execute_collect(Plan::Query(Node::Scan {
                 collection: people_ref(),
             }))
@@ -1255,7 +1284,9 @@ mod write_path {
     /// Run a write plan in a write txn, commit, return the affected documents.
     fn write(engine: &KvEngine<MemoryStore>, plan: Plan) -> Vec<RawBson> {
         let txn = engine.begin(false).unwrap();
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         txn.commit().unwrap();
         out
     }
@@ -1273,9 +1304,7 @@ mod write_path {
                 source: Box::new(Node::Scan {
                     collection: people_ref(),
                 }),
-                dialect: slate_ast::Dialect::Cosmos,
             }),
-            dialect: slate_ast::Dialect::Cosmos,
         }
     }
 
@@ -1369,7 +1398,6 @@ mod write_path {
                 }],
                 hooks: WriteHooks::default(),
                 source: matched_docs("c.age > 40"),
-                dialect: slate_ast::Dialect::Cosmos,
             },
         );
         // `Int + Int` normalizes to Int64, so read either width.
@@ -1509,9 +1537,12 @@ mod exec_env {
         let txn = engine.begin(true).unwrap();
         let plan = people_plan(&txn, "SELECT VALUE c.name FROM c WHERE c.name = @who");
         let params: Option<Rc<RawDocumentBuf>> = Some(Rc::new(rawdoc! { "who": "alan" }));
-        let out = Executor::with_env(&txn, ExecEnv::new().with_params(params))
-            .execute_collect(plan)
-            .unwrap();
+        let out = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_params(params),
+        )
+        .execute_collect(plan)
+        .unwrap();
         assert_eq!(out, vec![RawBson::String("alan".into())]);
     }
 
@@ -1522,9 +1553,12 @@ mod exec_env {
         let txn = engine.begin(true).unwrap();
         let plan = people_plan(&txn, "SELECT VALUE RAND() FROM c");
         let source: Rc<dyn Fn() -> f64> = Rc::new(|| 0.42);
-        let out = Executor::with_env(&txn, ExecEnv::new().with_rand(Some(source)))
-            .execute_collect(plan)
-            .unwrap();
+        let out = Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_rand(Some(source)),
+        )
+        .execute_collect(plan)
+        .unwrap();
         assert_eq!(
             out,
             vec![
@@ -1542,7 +1576,7 @@ mod exec_env {
         let engine = seeded_people();
         let txn = engine.begin(true).unwrap();
         let plan = people_plan(&txn, "SELECT VALUE RAND() FROM c");
-        let out = Executor::with_env(&txn, ExecEnv::new())
+        let out = Executor::with_env(&txn, ExecEnv::new(slate_ast::Dialect::Cosmos))
             .execute_collect(plan)
             .unwrap();
         assert!(out.is_empty());
@@ -1571,9 +1605,12 @@ mod exec_env {
                 rawdoc! { "_id": "9", "name": "kay", "age": 50 },
             )]),
         };
-        Executor::with_env(&txn, ExecEnv::new().with_watch(Some(Rc::clone(&sink))))
-            .execute_collect(insert)
-            .unwrap();
+        Executor::with_env(
+            &txn,
+            ExecEnv::new(slate_ast::Dialect::Cosmos).with_watch(Some(Rc::clone(&sink))),
+        )
+        .execute_collect(insert)
+        .unwrap();
 
         let captured = sink.take();
         assert_eq!(captured.len(), 1);

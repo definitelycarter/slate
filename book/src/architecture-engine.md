@@ -52,11 +52,18 @@ The meaning of the AST: an `owned` evaluator (`eval`, walks `bson::Bson`) and a 
 
 ### The comparison dialect (`slate_ast::Dialect`)
 
-Each query carries a `Dialect` that names the API it came from. That API decides how values compare. `Dialect::Cosmos` is SQL: documents compare in any key order, numbers by value, arrays element by element. `Dialect::Mongo` is `find`, the Mongo write filters and `distinct`. For now it compares exactly like Cosmos; ordered document equality for Mongo is planned (see [Roadmap — Query & Execution](roadmap.md#query--execution)).
+Each query runs under a `Dialect` that names the API it came through. That API decides how values compare. `Dialect::Cosmos` is SQL: documents compare in any key order, numbers by value, arrays element by element. `Dialect::Mongo` is `find`, the Mongo write filters and `distinct`. For now it compares exactly like Cosmos; ordered document equality for Mongo is planned (see [Roadmap — Query & Execution](roadmap.md#query--execution)).
 
-The front-end sets it when it builds the `Query`: `slate-sql`'s parser sets Cosmos on the query and on each subquery, and `slate-query`'s `find_to_query` sets Mongo. A Mongo `distinct` is its own `Statement::Distinct`, which carries `Mongo` as well. Watches build no `Query`. A watch's compiled filter takes the dialect of the API that registered it: `watch_sql` gives Cosmos and `watch_bson` gives Mongo.
+The dialect is part of how a query runs, not of its plan, so it lives on the per-query `ExecEnv`, next to the parameters, clock and UDF bags. A plan is the same whichever API asked for it. The db layer picks the dialect in `Transaction::exec_env(dialect, params, limits)`. The argument is required (`ExecEnv::new(dialect)` has no default), so each entry point names its own:
 
-The planner copies the dialect onto every node that evaluates expressions or compares values: `Filter`, `Project`, `Unwind`, `Sort`, `Distinct`, `Aggregate` and `VectorTopK`. It also copies it onto `Plan::Update`, for its assignments. `Plan::dialects()` lists them in plan order, and EXPLAIN prints `dialect=…` on `Distinct` and `Aggregate`, the two nodes whose job is comparing values. Each executor node passes the dialect to `slate-eval`. `raweval::compile(expr, sole, udf, dialect)` stores it in the comparing nodes (`=`/`!=`, the fused Mongo equality, multikey equality, `ARRAY_CONTAINS`). The interpreted `raweval::eval` takes it as an argument, and the owned evaluator keeps it in its `Env`. `GROUP BY` and `DISTINCT` hash and compare raw values under it (`hash_group_raw`, `raw_group_values_equal`). Both walk the raw bytes without decoding the document. A document with a repeated key is decoded instead, and the decoded form keeps the key's last value.
+- the SQL read and EXPLAIN ANALYZE paths pass Cosmos;
+- `find`, `distinct`, the filter writes and their EXPLAIN ANALYZE pass Mongo.
+
+Watch filters are compiled at registration, outside any query. Their `WatchFilter` carries the dialect of the API that registered them: `watch_sql` gives Cosmos and `watch_bson` gives Mongo.
+
+The executor hands the dialect to `slate-eval` in the `CompileCtx` (`env.compile_ctx()`). That context carries the dialect along with the UDF lookup. `raweval::compile(expr, sole, ctx)` stores it in the comparing nodes (`=`/`!=`, the fused Mongo equality, multikey equality, `ARRAY_CONTAINS`, function calls). The interpreted `raweval::eval` takes it as an argument, and the owned evaluator keeps it in its `Env`. The `Distinct` and `Aggregate` nodes read it from the env to compare rows, and the update node passes it to its assignments. `GROUP BY` and `DISTINCT` hash and compare raw values under it (`hash_group_raw`, `raw_group_values_equal`). Both walk the raw bytes without decoding the document. A document with a repeated key is decoded instead, and the decoded form keeps the key's last value.
+
+The id dedup after a multikey index scan doesn't use the dialect. Its `Distinct` runs in `DistinctMode::Ids`, which compares ids byte for byte. Ids `1` and `1.0` name two documents, and value equality would merge them.
 
 ### Planning + execution (`slate-planner`, `slate-executor`)
 

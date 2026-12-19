@@ -26,7 +26,6 @@ pub(crate) fn execute<'a>(
     aggregates: Vec<AggregateExpr>,
     binding: RowBinding,
     source: ValueIter<'a>,
-    dialect: Dialect,
     env: ExecEnv<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
     // Resolve each aggregate's function name once (the planner only routes real
@@ -46,11 +45,11 @@ pub(crate) fn execute<'a>(
     let sole = sole_alias(&binding);
     let key_programs: Vec<Compiled> = group_keys
         .iter()
-        .map(|gk| raweval::compile(&gk.expr, sole, env.udf_ctx(), dialect))
+        .map(|gk| raweval::compile(&gk.expr, sole, env.compile_ctx()))
         .collect();
     let arg_programs: Vec<Compiled> = aggregates
         .iter()
-        .map(|agg| raweval::compile(&agg.arg, sole, env.udf_ctx(), dialect))
+        .map(|agg| raweval::compile(&agg.arg, sole, env.compile_ctx()))
         .collect();
 
     // Each group is its key tuple plus one accumulator per aggregate.
@@ -77,7 +76,10 @@ pub(crate) fn execute<'a>(
             Ok((keys, args))
         })?;
 
-        let idx = match groups.iter().position(|(k, _)| keys_eq(k, &keys, dialect)) {
+        let idx = match groups
+            .iter()
+            .position(|(k, _)| keys_eq(k, &keys, env.dialect))
+        {
             Some(i) => i,
             None => {
                 groups.push((keys, funcs.iter().map(|f| f.accumulator()).collect()));

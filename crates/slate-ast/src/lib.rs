@@ -206,12 +206,12 @@ pub enum SortDirection {
 /// values.
 ///
 /// Slate serves two query APIs whose value equality differs, so the comparator
-/// is a property of the query, not of the engine: each front-end stamps the
-/// [`Query`] (or [`Statement::Distinct`]) it builds, the planner copies the
-/// dialect into every plan node that compares or hashes values, and the
-/// evaluator bakes it into the compiled comparisons (`=`, `!=`, the Mongo
-/// implicit equality, multikey equality, `ARRAY_CONTAINS` and the set
-/// functions) and the `GROUP BY`/`DISTINCT` hashers.
+/// is a property of the query's execution, not of the plan. The db layer picks
+/// the dialect for the API it was called through and puts it in the query's
+/// execution environment. The evaluator then bakes it into the compiled
+/// comparisons (`=`, `!=`, the Mongo implicit equality, multikey equality,
+/// `ARRAY_CONTAINS` and the set functions) and the `GROUP BY`/`DISTINCT`
+/// hashers.
 ///
 /// Both dialects compare numbers by value (`1`, `1L`, `1.0` and a decimal `1`
 /// are equal), arrays element by element in order, and every other BSON type
@@ -241,11 +241,6 @@ pub enum Dialect {
 /// A complete query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
-    /// The API the query came through, which decides how it compares values.
-    /// Set by the front-end: `slate-sql` stamps [`Dialect::Cosmos`],
-    /// `slate-query` (the Mongo translation) [`Dialect::Mongo`]. A subquery
-    /// carries its own, which is always the enclosing query's.
-    pub dialect: Dialect,
     pub select: SelectClause,
     /// `SELECT DISTINCT …` — deduplicate the projected result rows by value
     /// (an array value counts as one whole value, matching Cosmos).
@@ -439,9 +434,6 @@ pub enum Statement {
     /// flattening array values one level (Mongo `distinct` semantics, which —
     /// unlike SQL `SELECT DISTINCT` — treats each array element as a value).
     Distinct {
-        /// The API the request came through (always [`Dialect::Mongo`] today;
-        /// SQL `SELECT DISTINCT` is a [`Query`] with `distinct: true`).
-        dialect: Dialect,
         alias: String,
         field: String,
         predicate: Option<Expression>,
@@ -550,7 +542,6 @@ mod tests {
     #[test]
     fn parameter_names_covers_all_clauses() {
         let q = Query {
-            dialect: Dialect::Cosmos,
             select: SelectClause::Value(param("sel")),
             distinct: false,
             from: Some(FromClause {

@@ -54,8 +54,7 @@ pub fn compile_filter(expr: &Expression, alias: &str, dialect: Dialect) -> Arc<C
     Arc::new(raweval::compile(
         expr,
         Some(alias),
-        raweval::UdfCtx::default(),
-        dialect,
+        raweval::CompileCtx::new(dialect),
     ))
 }
 
