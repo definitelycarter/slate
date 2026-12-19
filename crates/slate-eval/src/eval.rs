@@ -6,6 +6,7 @@
 //! storage-backed lowering, not a v1 concern.
 
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 use bson::{Bson, Document};
 
@@ -346,6 +347,183 @@ fn deep_equal(a: &Bson, b: &Bson, nan_equal: bool) -> bool {
     }
 }
 
+// ── Hashing that agrees with group_values_equal ─────────────────
+
+/// Type tags for [`hash_group_value`] and its raw twin
+/// [`crate::raweval::hash_group_raw`]. Values of different tags are never equal
+/// under [`group_values_equal`]; all numbers share one tag because numbers of
+/// any width compare by value.
+pub(crate) mod group_tag {
+    pub const UNDEFINED: u8 = 0;
+    pub const NUMBER: u8 = 1;
+    pub const STRING: u8 = 2;
+    pub const BOOLEAN: u8 = 3;
+    pub const NULL: u8 = 4;
+    pub const DATE_TIME: u8 = 5;
+    pub const ARRAY: u8 = 6;
+    pub const DOCUMENT: u8 = 7;
+    /// A `Decimal128` that doesn't read as a number (so it isn't a scalar).
+    pub const DECIMAL_BYTES: u8 = 8;
+    pub const OBJECT_ID: u8 = 9;
+    pub const BINARY: u8 = 10;
+    pub const TIMESTAMP: u8 = 11;
+    pub const REGEX: u8 = 12;
+    pub const JS_CODE: u8 = 13;
+    pub const JS_CODE_WITH_SCOPE: u8 = 14;
+    pub const SYMBOL: u8 = 15;
+    pub const DB_POINTER: u8 = 16;
+    pub const BSON_UNDEFINED: u8 = 17;
+    pub const MAX_KEY: u8 = 18;
+    pub const MIN_KEY: u8 = 19;
+}
+
+/// Feed a hash of `v` into `state` that agrees with [`group_values_equal`]:
+///
+/// **If `group_values_equal(a, b)`, then `a` and `b` hash equal.**
+///
+/// The converse doesn't hold (different values may collide), so a hash table
+/// keyed by this hash must confirm a match with [`group_values_equal`]. To keep
+/// the invariant, the hash normalizes exactly what the equality ignores:
+///
+/// - Numbers of every width (`Int32`, `Int64`, `Double`, a readable
+///   `Decimal128`) hash as their `f64` value, the domain the equality compares
+///   in, so `1`, `1L`, `1.0` and a decimal `1` agree. `-0.0` hashes as `0.0`,
+///   and every `NaN` alike.
+/// - Arrays hash their elements in order; documents hash each field
+///   (key and value) and combine the fields with a commutative sum, so key
+///   order doesn't matter.
+/// - Every other BSON type hashes its type and (some of) its content. Hashing
+///   only part of a value, such as a regex's pattern without its options, is
+///   allowed: it can only add collisions, never split equal values.
+///
+/// [`crate::raweval::hash_group_raw`] is the twin over raw BSON; a raw value
+/// and its decoded form hash the same.
+pub fn hash_group_value<H: Hasher>(v: &Value, state: &mut H) {
+    match v {
+        Value::Undefined => state.write_u8(group_tag::UNDEFINED),
+        Value::Defined(b) => hash_group_bson(b, state),
+    }
+}
+
+/// [`hash_group_value`] for a defined value.
+fn hash_group_bson<H: Hasher>(b: &Bson, state: &mut H) {
+    match b {
+        Bson::Int32(_)
+        | Bson::Int64(_)
+        | Bson::Double(_)
+        | Bson::Decimal128(_)
+        | Bson::String(_)
+        | Bson::Boolean(_)
+        | Bson::Null
+        | Bson::DateTime(_) => match (scalar_of_bson(b), b) {
+            (Some(s), _) => hash_group_scalar(&s, state),
+            // Defensive: every Decimal128 prints as a parseable number today.
+            (None, Bson::Decimal128(d)) => hash_group_decimal_bytes(d, state),
+            // `scalar_of_bson` reads every other type in this arm.
+            (None, _) => state.write_u8(group_tag::DECIMAL_BYTES),
+        },
+        Bson::Array(items) => {
+            state.write_u8(group_tag::ARRAY);
+            for item in items {
+                hash_group_bson(item, state);
+            }
+            state.write_usize(items.len());
+        }
+        Bson::Document(doc) => hash_group_document(doc, state),
+        Bson::ObjectId(oid) => hash_group_object_id(oid, state),
+        Bson::Binary(bin) => hash_group_binary(bin.subtype, &bin.bytes, state),
+        Bson::Timestamp(ts) => hash_group_timestamp(*ts, state),
+        Bson::RegularExpression(re) => hash_group_str(group_tag::REGEX, re.pattern.as_str(), state),
+        Bson::JavaScriptCode(code) => hash_group_str(group_tag::JS_CODE, code, state),
+        Bson::JavaScriptCodeWithScope(c) => {
+            hash_group_str(group_tag::JS_CODE_WITH_SCOPE, &c.code, state)
+        }
+        Bson::Symbol(s) => hash_group_str(group_tag::SYMBOL, s, state),
+        Bson::DbPointer(_) => state.write_u8(group_tag::DB_POINTER),
+        Bson::Undefined => state.write_u8(group_tag::BSON_UNDEFINED),
+        Bson::MaxKey => state.write_u8(group_tag::MAX_KEY),
+        Bson::MinKey => state.write_u8(group_tag::MIN_KEY),
+    }
+}
+
+/// Hash a scalar in the domain [`group_values_equal`] compares it in.
+pub(crate) fn hash_group_scalar<H: Hasher>(s: &Scalar, state: &mut H) {
+    match s {
+        Scalar::Num(n) => {
+            state.write_u8(group_tag::NUMBER);
+            let f = num_f64(n);
+            // Under grouping, NaN equals NaN and -0.0 equals 0.0; every other
+            // pair of equal f64s has equal bits.
+            let bits = if f.is_nan() {
+                f64::NAN.to_bits()
+            } else if f == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            state.write_u64(bits);
+        }
+        Scalar::Str(x) => hash_group_str(group_tag::STRING, x, state),
+        Scalar::Bool(x) => {
+            state.write_u8(group_tag::BOOLEAN);
+            state.write_u8(u8::from(*x));
+        }
+        Scalar::Null => state.write_u8(group_tag::NULL),
+        Scalar::DateTime(ms) => {
+            state.write_u8(group_tag::DATE_TIME);
+            state.write_i64(*ms);
+        }
+    }
+}
+
+/// Hash a document's fields in any order. Each field is hashed on its own and
+/// the results are summed, so `{a: 1, b: 2}` and `{b: 2, a: 1}` agree. An owned
+/// `Document` has unique keys, so two documents equal under
+/// [`group_values_equal`] have the same fields and the same sum.
+pub(crate) fn hash_group_document<H: Hasher>(doc: &Document, state: &mut H) {
+    state.write_u8(group_tag::DOCUMENT);
+    let mut sum = 0_u64;
+    for (key, value) in doc {
+        let mut field = std::hash::DefaultHasher::new();
+        key.hash(&mut field);
+        hash_group_bson(value, &mut field);
+        sum = sum.wrapping_add(field.finish());
+    }
+    state.write_u64(sum);
+    state.write_usize(doc.len());
+}
+
+pub(crate) fn hash_group_str<H: Hasher>(tag: u8, s: &str, state: &mut H) {
+    state.write_u8(tag);
+    s.hash(state);
+}
+
+pub(crate) fn hash_group_decimal_bytes<H: Hasher>(d: &bson::Decimal128, state: &mut H) {
+    state.write_u8(group_tag::DECIMAL_BYTES);
+    d.bytes().hash(state);
+}
+
+pub(crate) fn hash_group_object_id<H: Hasher>(oid: &bson::oid::ObjectId, state: &mut H) {
+    state.write_u8(group_tag::OBJECT_ID);
+    oid.bytes().hash(state);
+}
+
+pub(crate) fn hash_group_binary<H: Hasher>(
+    subtype: bson::spec::BinarySubtype,
+    bytes: &[u8],
+    state: &mut H,
+) {
+    state.write_u8(group_tag::BINARY);
+    state.write_u8(u8::from(subtype));
+    bytes.hash(state);
+}
+
+pub(crate) fn hash_group_timestamp<H: Hasher>(ts: bson::Timestamp, state: &mut H) {
+    state.write_u8(group_tag::TIMESTAMP);
+    state.write_u32(ts.time);
+    state.write_u32(ts.increment);
+}
+
 /// A comparable, borrowing view of a scalar value. This is the neutral domain
 /// the order/equality rules are defined over, so the owned evaluator (here) and
 /// the raw evaluator ([`crate::raweval`]) share one comparison definition and
@@ -565,7 +743,7 @@ pub(crate) fn or3(l: Option<bool>, r: Option<bool>) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bson::{bson, doc};
 
@@ -927,6 +1105,223 @@ mod tests {
             &arr(vec![]),
             &Value::Defined(Bson::Document(doc! {}))
         ));
+    }
+
+    // ── hash_group_value: agrees with group_values_equal (#117) ──
+
+    fn dec(s: &str) -> Bson {
+        Bson::Decimal128(s.parse().unwrap())
+    }
+
+    /// A Decimal128 signalling NaN. It prints as "NaN", so it reads as an f64
+    /// `NaN` and groups with every other `NaN`.
+    fn snan_decimal() -> Bson {
+        let mut bytes = [0_u8; 16];
+        bytes[15] = 0x7e;
+        Bson::Decimal128(bson::Decimal128::from_bytes(bytes))
+    }
+
+    /// One value of every BSON type, plus the representations that
+    /// `group_values_equal` treats as equal: mixed numeric widths, `-0.0`,
+    /// `NaN`s, Decimal128, reordered document keys, nested arrays/documents.
+    pub(crate) fn group_hash_samples() -> Vec<Bson> {
+        let oid = |b: u8| Bson::ObjectId(bson::oid::ObjectId::from_bytes([b; 12]));
+        let bin = |sub: u8, b: u8| {
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::from(sub),
+                bytes: vec![b],
+            })
+        };
+        let re = |p: &str, o: &str| {
+            Bson::RegularExpression(bson::Regex {
+                pattern: bson::raw::CString::try_from(p).unwrap(),
+                options: bson::raw::CString::try_from(o).unwrap(),
+            })
+        };
+        vec![
+            // Numbers: 1 in every width, then 1.5, 0 / -0, infinities, NaNs,
+            // and i64s beyond f64's exact range (equal once read as f64).
+            Bson::Int32(1),
+            Bson::Int64(1),
+            Bson::Double(1.0),
+            dec("1"),
+            dec("1.0"),
+            dec("1.5"),
+            dec("2.5"),
+            dec("3.5"),
+            Bson::Double(1.5),
+            Bson::Int32(0),
+            Bson::Double(0.0),
+            Bson::Double(-0.0),
+            dec("-0"),
+            Bson::Double(f64::INFINITY),
+            dec("Infinity"),
+            Bson::Double(f64::NEG_INFINITY),
+            Bson::Double(f64::NAN),
+            Bson::Double(-f64::NAN),
+            dec("NaN"),
+            Bson::Int64(i64::MAX),
+            Bson::Int64(i64::MAX - 1),
+            Bson::Double(9.223_372_036_854_776e18),
+            snan_decimal(),
+            // Other scalars.
+            Bson::String("1".into()),
+            Bson::String("a".into()),
+            Bson::String(String::new()),
+            Bson::Boolean(true),
+            Bson::Boolean(false),
+            Bson::Null,
+            Bson::DateTime(bson::DateTime::from_millis(1)),
+            Bson::DateTime(bson::DateTime::from_millis(2)),
+            // Arrays, nested, with mixed widths and NaN.
+            Bson::Array(vec![]),
+            bson!([1]),
+            bson!([1.0]),
+            bson!([1_i64, 2]),
+            bson!([2, 1]),
+            bson!([[1], { "a": 1 }]),
+            bson!([[1.0], { "a": 1_i64 }]),
+            Bson::Array(vec![Bson::Double(f64::NAN)]),
+            Bson::Array(vec![Bson::Array(vec![dec("1")])]),
+            // Documents, in either key order, nested.
+            Bson::Document(doc! {}),
+            bson!({ "x": 1 }),
+            bson!({ "x": 1.0 }),
+            bson!({ "x": 2 }),
+            bson!({ "y": 1 }),
+            bson!({ "a": 1, "b": [2] }),
+            bson!({ "b": [2.0], "a": 1_i64 }),
+            bson!({ "a": { "b": 1, "c": -0.0 } }),
+            bson!({ "a": { "c": 0, "b": 1.0 } }),
+            Bson::Document(doc! { "d": dec("1.5") }),
+            Bson::Document(doc! { "d": 1.5 }),
+            // Every other BSON type.
+            oid(1),
+            oid(2),
+            bin(0, 1),
+            bin(0, 2),
+            bin(4, 1),
+            Bson::Timestamp(bson::Timestamp {
+                time: 1,
+                increment: 2,
+            }),
+            Bson::Timestamp(bson::Timestamp {
+                time: 2,
+                increment: 1,
+            }),
+            re("a", "i"),
+            re("a", "m"),
+            re("b", ""),
+            Bson::JavaScriptCode("f()".into()),
+            Bson::JavaScriptCode("g()".into()),
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "f()".into(),
+                scope: doc! { "x": 1 },
+            }),
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "f()".into(),
+                scope: doc! { "x": 2 },
+            }),
+            Bson::Symbol("s".into()),
+            Bson::Undefined,
+            Bson::MaxKey,
+            Bson::MinKey,
+        ]
+    }
+
+    fn group_hash(v: &Value) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        hash_group_value(v, &mut h);
+        h.finish()
+    }
+
+    /// The invariant: values equal under `group_values_equal` hash equal.
+    #[test]
+    fn group_hash_agrees_with_group_equality() {
+        let mut vals: Vec<Value> = group_hash_samples()
+            .into_iter()
+            .map(Value::Defined)
+            .collect();
+        vals.push(Value::Undefined);
+        let mut equal_pairs = 0;
+        for a in &vals {
+            for b in &vals {
+                if group_values_equal(a, b) {
+                    equal_pairs += 1;
+                    assert_eq!(group_hash(a), group_hash(b), "{a:?} == {b:?}");
+                }
+            }
+        }
+        // The samples hold many equal-but-different representations; make sure
+        // the loop actually exercised them, not just reflexive pairs.
+        assert!(equal_pairs > vals.len() + 40, "{equal_pairs}");
+    }
+
+    /// Spot-check the pairs the invariant hinges on, so a regression in
+    /// `group_values_equal` itself can't make the loop above vacuous.
+    #[test]
+    fn group_hash_merges_equal_representations() {
+        let d = Value::Defined;
+        for (a, b) in [
+            (Bson::Int32(1), Bson::Double(1.0)),
+            (Bson::Int64(1), dec("1")),
+            (dec("1.0"), Bson::Int32(1)),
+            (Bson::Double(-0.0), Bson::Int32(0)),
+            (dec("-0"), Bson::Double(0.0)),
+            (Bson::Double(f64::NAN), dec("NaN")),
+            (snan_decimal(), Bson::Double(f64::NAN)),
+            (Bson::Double(-f64::NAN), Bson::Double(f64::NAN)),
+            (bson!([1]), bson!([1.0])),
+            (bson!({ "x": 1 }), bson!({ "x": 1.0 })),
+            (
+                bson!({ "a": 1, "b": [2] }),
+                bson!({ "b": [2.0], "a": 1_i64 }),
+            ),
+            (Bson::Array(vec![dec("1")]), bson!([1])),
+        ] {
+            assert!(
+                group_values_equal(&d(a.clone()), &d(b.clone())),
+                "{a:?} {b:?}"
+            );
+            assert_eq!(group_hash(&d(a)), group_hash(&d(b)));
+        }
+    }
+
+    /// Different values get different hashes here (not guaranteed in general,
+    /// but these are the cases the old DISTINCT hash merged).
+    #[test]
+    fn group_hash_separates_different_values() {
+        let d = Value::Defined;
+        let hashes = [
+            dec("1.5"),
+            dec("2.5"),
+            dec("3.5"),
+            Bson::Binary(bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes: vec![1],
+            }),
+            Bson::Timestamp(bson::Timestamp {
+                time: 1,
+                increment: 2,
+            }),
+            Bson::String("1".into()),
+            Bson::Int32(1),
+            bson!([1, 2]),
+            bson!([2, 1]),
+            bson!({ "x": 1 }),
+            bson!({ "y": 1 }),
+            Bson::Null,
+        ]
+        .map(|b| group_hash(&d(b)));
+        for (i, a) in hashes.iter().enumerate() {
+            for b in &hashes[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_ne!(
+            group_hash(&Value::Undefined),
+            group_hash(&d(Bson::Undefined))
+        );
     }
 
     /// `WHERE` comparisons keep NaN incomparable: the ordering rule above must

@@ -145,14 +145,14 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable: across domains `=` is false and `!=` is true, while `<`, `>`, `<=` and `>=` are undefined, so a `WHERE` with an ordering comparison across domains matches nothing (even under `NOT`). One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
-**Arrays and objects compare by value with `=` and `!=`**, as in Cosmos. Two arrays are equal when they hold equal elements in the same order; two objects are equal when they have the same fields with equal values, in any order. Numbers inside them compare by value too: `c.v = [1]` matches `[1.0]`, and `{a: 1, b: 2}` equals `{b: 2, a: 1}`. Other BSON values, such as an `ObjectId`, are equal when they are the same value. `<`, `>`, `<=` and `>=` on arrays and objects are undefined. `GROUP BY` uses the same equality, so each distinct array, object or `ObjectId` forms its own group.
+**Arrays and objects compare by value with `=` and `!=`**, as in Cosmos. Two arrays are equal when they hold equal elements in the same order; two objects are equal when they have the same fields with equal values, in any order. Numbers inside them compare by value too: `c.v = [1]` matches `[1.0]`, and `{a: 1, b: 2}` equals `{b: 2, a: 1}`. Other BSON values, such as an `ObjectId`, are equal when they are the same value. `<`, `>`, `<=` and `>=` on arrays and objects are undefined. `GROUP BY` and `DISTINCT` use the same equality, so each distinct array, object or `ObjectId` forms its own group (or `DISTINCT` value), and `[1]` and `[1.0]` are one.
 
 #### NaN
 
 Sorting and filtering treat `NaN` differently, on purpose:
 
 - **Ordering follows MongoDB.** In `ORDER BY` / `.sort(...)`, `GROUP BY` and `MIN`/`MAX`, `NaN` equals `NaN` and sorts below every other number, `-Infinity` included (and above `null`). Ascending, `[5, NaN, 1, -Infinity, null]` sorts as `null, NaN, -Infinity, 1, 5`. All `NaN`s form one `GROUP BY` group; over numbers, `MIN` is `NaN` when one is present and `MAX` ignores `NaN` unless every value is `NaN`. `MIN`/`MAX` still rank other types by type, so `null` (which sorts below every number) wins `MIN`: `MIN` over `null`, `NaN` and `5` is `null`.
-- **`DISTINCT` compares exact stored values.** It dedups by type and bits rather than by the sort order's equality, so two `NaN`s with different bit patterns stay distinct, as do `1` and `1.0` — where `GROUP BY` merges each pair into one group.
+- **`DISTINCT` agrees with `GROUP BY`.** All `NaN`s are one distinct value, and so are `1` and `1.0`, and `0.0` and `-0.0` (both in SQL `DISTINCT` and in `find().distinct()`). ([#117](https://github.com/definitelycarter/slate/issues/117))
 - **Comparisons in `WHERE` don't match `NaN`.** `NaN` is incomparable there, as in IEEE 754: `c.v = NaN`, `c.v < NaN` and even `c.v = c.v` are false for a `NaN` value, and `c.v != NaN` is true. The same goes for `find` (`{v: NaN}` and `{v: {$in: [NaN]}}` match nothing), which differs from MongoDB, where `{v: NaN}` matches `NaN`.
 - **An index doesn't change that.** `NaN` is never an index key, and an index scan bounded by `NaN` (`c.v = NaN`, `c.v < NaN`, `c.v IN (NaN)`, `{v: {$lte: NaN}}` and the rest, on a single-field or compound index) scans nothing, so it returns no rows, as the same query does without an index. ([#69](https://github.com/definitelycarter/slate/issues/69))
 
@@ -399,7 +399,7 @@ db.collection("people")
 Scan → [Filter] → Project(field) → Distinct → [Sort] → [Limit]
 ```
 
-`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates by hashing each raw BSON value and streams the first occurrence of each value as its own row. An array value is flattened one level, Mongo-style, so its elements are the distinct values (`["a","b"]` and `["b","c"]` yield `a`, `b`, `c`). The plan renderer labels this node `Distinct (flatten)`; SQL `SELECT DISTINCT` prints a plain `Distinct`.
+`Project` extracts the target field (distributing over arrays when the path reaches into an array of sub-documents); `Distinct` deduplicates by value, with the same equality as `GROUP BY` (numbers by value, so `1`, `1.0` and a Decimal128 `1` are one value; arrays element by element; documents field by field in any key order), and streams the first occurrence of each value as its own row. It keeps each distinct value, bucketed by a hash that agrees with that equality, and compares values on a hash match, so a hash collision never merges two different values. An array value is flattened one level, Mongo-style, so its elements are the distinct values (`["a","b"]` and `["b","c"]` yield `a`, `b`, `c`). The plan renderer labels this node `Distinct (flatten)`; SQL `SELECT DISTINCT` prints a plain `Distinct`.
 
 ### Plan Trees
 
