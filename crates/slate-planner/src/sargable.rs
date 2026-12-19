@@ -72,7 +72,7 @@ pub struct CollectionMeta {
     /// has no entry for an array-valued document, so only for these fields may
     /// the index alone answer the Mongo implicit equality
     /// `f = v OR ARRAY_CONTAINS(f, v)` or a Mongo array-distributing predicate
-    /// such as `REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f, p)` (see
+    /// such as `f > v OR ARRAY_ANY_GT(f, v)` (see
     /// [`mongo_eq_fields`]).
     ///
     /// Fail-safe: a field missing here is treated as *possibly* array-valued, so
@@ -410,8 +410,8 @@ fn mongo_eq_access(
 }
 
 /// The index access for a Mongo array-distributing predicate `scalar OR
-/// element` (`REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f, p)`) on a field
-/// `f` that may hold arrays.
+/// element` (`c.f > v OR ARRAY_ANY_GT(c.f, v)`, `REGEXMATCH(c.f, p) OR
+/// ARRAY_ANY_REGEXMATCH(c.f, p)`) on a field `f` that may hold arrays.
 ///
 /// A scalar index has no entry for an array-valued document, so the scalar
 /// half's scan alone would drop the documents only the element half matches.
@@ -433,11 +433,11 @@ fn array_any_access(
     ))
 }
 
-/// `ARRAY_ANY_REGEXMATCH(alias.<path>, "^prefix…")` → a scan of the prefix
-/// range over the `<path>.[]` element index, if there is one. The element index
-/// stores each element under the same key encoding as a scalar index, so the
-/// same range finds the elements the anchored pattern can match; the recheck
-/// stays.
+/// `ARRAY_ANY_<cmp>(alias.<path>, lit)` or `ARRAY_ANY_REGEXMATCH(alias.<path>,
+/// "^prefix…")` → a scan of the matching range over the `<path>.[]` element
+/// index, if there is one. The element index stores each element under the
+/// same key encoding as a scalar index, so the same range finds the elements
+/// the comparison (or anchored pattern) can match; the recheck stays.
 fn element_access(pred: &Expression, alias: &str, meta: &CollectionMeta) -> Option<IndexAccess> {
     let Expression::Function { name, args } = pred else {
         return None;
@@ -445,7 +445,20 @@ fn element_access(pred: &Expression, alias: &str, meta: &CollectionMeta) -> Opti
     let [arr, operand] = args.as_slice() else {
         return None;
     };
-    let range = if name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH) {
+    let range = if let Some(op) = slate_eval::functions::array_any::op_of(name) {
+        // The same bound a range atom gives a scalar index (`as_atom`'s rule:
+        // a null or non-scalar literal can't be answered from an index).
+        let value = as_literal(operand)?;
+        if !is_indexable_scalar(&value) {
+            return None;
+        }
+        match op {
+            BinOp::Gt => range_bound(Some((value, false)), None),
+            BinOp::Gte => range_bound(Some((value, true)), None),
+            BinOp::Lt => range_bound(None, Some((value, false))),
+            _ => range_bound(None, Some((value, true))),
+        }
+    } else if name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH) {
         let Bson::String(pattern) = as_literal(operand)? else {
             return None;
         };
@@ -459,8 +472,9 @@ fn element_access(pred: &Expression, alias: &str, meta: &CollectionMeta) -> Opti
 
 /// The field of a Mongo array-distributing idiom `lhs OR rhs`: `rhs` an
 /// `ARRAY_ANY_*` call over `alias.<path>` and `lhs` the same test as a scalar
-/// over the same operands — `REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f,
-/// p)`. `None` for anything else.
+/// over the same operands — `c.f <op> v OR ARRAY_ANY_<op>(c.f, v)` or
+/// `REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f, p)`. `None` for anything
+/// else.
 fn array_any_idiom(lhs: &Expression, rhs: &Expression, alias: &str) -> Option<String> {
     let Expression::Function { name, args } = rhs else {
         return None;
@@ -473,6 +487,15 @@ fn array_any_idiom(lhs: &Expression, rhs: &Expression, alias: &str) -> Option<St
             scalar.eq_ignore_ascii_case("REGEXMATCH")
                 && name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH)
                 && scalar_args == args
+        }
+        Expression::Binary {
+            op,
+            lhs: subject,
+            rhs: operand,
+        } => {
+            slate_eval::functions::array_any::op_of(name) == Some(*op)
+                && matches!(args.as_slice(), [a, v]
+                    if slate_eval::functions::array_any::same_operand(a, subject) && slate_eval::functions::array_any::same_operand(v, operand))
         }
         _ => false,
     };
@@ -514,8 +537,8 @@ fn narrow_array_free(expr: Expression, alias: &str, meta: &CollectionMeta) -> Ex
 
 /// The fields whose array-freedom planning `query` can depend on: each field of
 /// a Mongo implicit equality (`f = v OR ARRAY_CONTAINS(f, v)`) or of a Mongo
-/// array-distributing predicate (`REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f,
-/// p)`) in the top-level `WHERE` that has a single-field index (other than the
+/// array-distributing predicate (a range bound `f > v OR ARRAY_ANY_GT(f, v)`,
+/// a pattern `REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f, p)`) in the top-level `WHERE` that has a single-field index (other than the
 /// primary key, which is never an array). A caller confirms just these — one
 /// array-marker check each — and records the array-free ones in
 /// [`CollectionMeta::scalar_only`]; a query without such a predicate (a pk
@@ -571,7 +594,7 @@ fn collect_mongo_eq_fields(
         rhs,
     } = expr
     {
-        // An array-distributing idiom (`{f: /x/}`) on a non-pk single-field
+        // An array-distributing idiom (`{f: {$gt: v}}`, `{f: /x/}`) on a non-pk single-field
         // index: whether `f` holds arrays decides its plan (see
         // [`narrow_array_free`]). Same cheap gate first: the `ARRAY_ANY_*`
         // operand must be such an index's path.
@@ -598,7 +621,8 @@ fn collect_mongo_eq_fields(
 fn array_any_operand(expr: &Expression) -> Option<&Expression> {
     match expr {
         Expression::Function { name, args }
-            if name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH) =>
+            if name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH)
+                || slate_eval::functions::array_any::op_of(name).is_some() =>
         {
             args.first()
         }
@@ -1946,6 +1970,19 @@ mod tests {
         );
         // The bare element form is answered by `a.[]` alone.
         assert!(fields(r#"ARRAY_ANY_REGEXMATCH(c.a, "^x")"#, &["a"]).is_empty());
+        // Range bounds, through AND/OR, deduplicated; the operator must agree.
+        assert_eq!(
+            fields(
+                "(c.a > 1 OR ARRAY_ANY_GT(c.a, 1)) AND ((c.a <= 9 OR ARRAY_ANY_LTE(c.a, 9)) \
+                 OR (c.b >= 2 OR ARRAY_ANY_GTE(c.b, 2)))",
+                &["a", "b"]
+            ),
+            vec!["a", "b"]
+        );
+        assert!(fields("c.a > 1 OR ARRAY_ANY_GTE(c.a, 1)", &["a"]).is_empty());
+        assert!(fields("c.a > 1 OR ARRAY_ANY_GT(c.a, 2)", &["a"]).is_empty());
+        // A plain SQL range never matches an array: nothing to check.
+        assert!(fields("c.a > 1", &["a"]).is_empty());
     }
 
     /// An idiom on an array-free field (the pk, or one in `scalar_only`) is
@@ -1978,6 +2015,60 @@ mod tests {
                 idiom("b"),
                 scalar("a")
             ))
+        );
+        assert_eq!(
+            narrowed("(c.a > 1 OR ARRAY_ANY_GT(c.a, 1)) AND (c.b < 2 OR ARRAY_ANY_LT(c.b, 2))"),
+            parse("c.a > 1 AND (c.b < 2 OR ARRAY_ANY_LT(c.b, 2))")
+        );
+    }
+
+    /// A range bound on a possibly-array field: unioned with the `f.[]`
+    /// element scan when there is one (retained), else not sargable; a bare
+    /// `ARRAY_ANY_<cmp>` uses the element index alone.
+    #[test]
+    fn array_any_range_access() {
+        let pred = |sql: &str| {
+            slate_sql::parse(&format!("SELECT * FROM c WHERE {sql}"))
+                .unwrap()
+                .filter
+                .unwrap()
+        };
+        let gt = || range_bound(Some((Bson::Int64(10), false)), None);
+        let idiom = pred("c.a > 10 OR ARRAY_ANY_GT(c.a, 10)");
+        assert_eq!(
+            sargable(&idiom, "c", &meta(&["a", "a.[]"])),
+            Some((
+                merge(
+                    LogicalOp::Or,
+                    vec![
+                        IndexAccess::Scan {
+                            field: "a".into(),
+                            range: gt(),
+                        },
+                        IndexAccess::Elements {
+                            field: "a.[]".into(),
+                            range: gt(),
+                        },
+                    ]
+                ),
+                Residual::Retained
+            ))
+        );
+        assert_eq!(sargable(&idiom, "c", &meta(&["a"])), None);
+        assert_eq!(
+            sargable(&pred("ARRAY_ANY_GT(c.a, 10)"), "c", &meta(&["a.[]"])),
+            Some((
+                IndexAccess::Elements {
+                    field: "a.[]".into(),
+                    range: gt(),
+                },
+                Residual::Retained
+            ))
+        );
+        // A null bound has no index range, like a plain atom's.
+        assert_eq!(
+            sargable(&pred("ARRAY_ANY_GTE(c.a, null)"), "c", &meta(&["a.[]"])),
+            None
         );
     }
 }

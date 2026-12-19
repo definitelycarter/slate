@@ -60,6 +60,13 @@ Sargable today (`crates/slate-planner/src/sargable.rs`), all confirmed by
   - sometimes an array, no `x.[]` → not sargable (filtered scan).
 - Mongo `{x.[]: lit}` → `MultikeyEq` (`as_multikey_eq`, `sargable.rs:412`) →
   multikey `Eq`, kept as a residual recheck (`sargable.rs:119-125`).
+- Mongo ranges and patterns (`{x: {$gt: lit}}`, `{x: /^p/}`) → the
+  array-distributing idioms `x > lit OR ARRAY_ANY_GT(x, lit)` and
+  `REGEXMATCH(x, p) OR ARRAY_ANY_REGEXMATCH(x, p)` (#93, #94). Their fields are
+  confirmed like the equality's; an array-free one is narrowed to the scalar
+  half (`narrow_array_free`) and plans as the plain atom or prefix, an
+  array-valued one unions the scalar scan with the same range over `x.[]`
+  (`array_any_access`, **retained**) or is not sargable.
 
 Every match keeps the original predicate as a **residual `Filter`** — the
 `(scan_node, residual)` contract `plan_source` returns (`sargable.rs:39`) — so a

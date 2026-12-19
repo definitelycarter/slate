@@ -260,15 +260,16 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
     let mut conds = Vec::new();
     for entry in doc.iter() {
         let (op, value) = entry.map_err(malformed)?;
-        // Only equality (`$eq`, `$in`) is supported on an explicit multikey
-        // path; range, `$exists`, `$ne` and `$nin` over `.[]` are rejected.
+        // On an explicit multikey path equality (`$eq`, `$in`) and range work
+        // (range on a trailing `.[]` only); `$exists`, `$ne` and `$nin` over
+        // `.[]` are rejected.
         let multikey = field.contains("[]");
         let cond = match op.as_str() {
             "$eq" => eq_or_contains(field, value)?,
-            "$gt" if !multikey => binary(BinOp::Gt, path(field), literal(value)?),
-            "$gte" if !multikey => binary(BinOp::Gte, path(field), literal(value)?),
-            "$lt" if !multikey => binary(BinOp::Lt, path(field), literal(value)?),
-            "$lte" if !multikey => binary(BinOp::Lte, path(field), literal(value)?),
+            "$gt" => range(field, BinOp::Gt, value)?,
+            "$gte" => range(field, BinOp::Gte, value)?,
+            "$lt" => range(field, BinOp::Lt, value)?,
+            "$lte" => range(field, BinOp::Lte, value)?,
             "$exists" if !multikey => translate_exists(field, value)?,
             "$in" => translate_in(field, value)?,
             "$ne" if !multikey => not_matching(eq_or_contains(field, value)?),
@@ -292,6 +293,49 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
             format!("empty operator document for '{field}'"),
         )
     })
+}
+
+/// A range operator (`$gt`/`$gte`/`$lt`/`$lte`, as `op`) on `field`, MongoDB's
+/// way: it matches when the field's value satisfies the bound **or** any
+/// element of an array value does — `c.f > v OR ARRAY_ANY_GT(c.f, v)`, the
+/// range counterpart of equality's `= OR ARRAY_CONTAINS`. Each bound is tested
+/// on its own, so `{f: {$gt: 10, $lt: 20}}` matches an array with some element
+/// above 10 and some (possibly other) element below 20, as in MongoDB (one
+/// element satisfying both is `$elemMatch`, which isn't translated). A trailing
+/// `.[]` path (`scores.[]`) tests the elements only.
+fn range(field: &str, op: BinOp, value: RawBsonRef) -> Result<Expression> {
+    let any_element = |array: Expression| -> Result<Expression> {
+        Ok(Expression::Function {
+            name: array_any_name(op).into(),
+            args: vec![array, literal(value)?],
+        })
+    };
+    if field.contains("[]") {
+        return any_element(element_array(field, range_op_name(op))?);
+    }
+    // `literal` is built twice rather than cloned (both are cheap leaf nodes).
+    let scalar = binary(op, path(field), literal(value)?);
+    Ok(binary(BinOp::Or, scalar, any_element(path(field))?))
+}
+
+/// The element-wise function for a range operator.
+fn array_any_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Gt => "ARRAY_ANY_GT",
+        BinOp::Gte => "ARRAY_ANY_GTE",
+        BinOp::Lt => "ARRAY_ANY_LT",
+        _ => "ARRAY_ANY_LTE",
+    }
+}
+
+/// The Mongo operator for a range `op`, for error messages.
+fn range_op_name(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Gt => "$gt",
+        BinOp::Gte => "$gte",
+        BinOp::Lt => "$lt",
+        _ => "$lte",
+    }
 }
 
 /// `$in: [a, b, …]` → `eq(a) OR eq(b) OR …`, each branch the same
@@ -879,23 +923,94 @@ mod tests {
         assert_eq!(expr, expected);
     }
 
+    /// `c.f <op> v OR ARRAY_ANY_<op>(c.f, v)` — a Mongo range bound.
+    fn mongo_range(field: &str, op: BinOp, v: Expression) -> Expression {
+        binary(
+            BinOp::Or,
+            binary(op, path(field), v.clone()),
+            Expression::Function {
+                name: array_any_name(op).into(),
+                args: vec![path(field), v],
+            },
+        )
+    }
+
+    /// Issue #93: a range bound matches the field's value or any element of an
+    /// array value (it used to compare the whole array and never match).
     #[test]
     fn comparison_operators() {
         assert_eq!(
             tf(doc! { "age": { "$gt": 30 } }).unwrap().unwrap(),
-            binary(BinOp::Gt, path("age"), lit_i(30))
+            mongo_range("age", BinOp::Gt, lit_i(30))
         );
         assert_eq!(
             tf(doc! { "age": { "$lte": 5 } }).unwrap().unwrap(),
-            binary(BinOp::Lte, path("age"), lit_i(5))
+            mongo_range("age", BinOp::Lte, lit_i(5))
         );
+        let names: Vec<&str> = [BinOp::Gt, BinOp::Gte, BinOp::Lt, BinOp::Lte]
+            .into_iter()
+            .map(array_any_name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "ARRAY_ANY_GT",
+                "ARRAY_ANY_GTE",
+                "ARRAY_ANY_LT",
+                "ARRAY_ANY_LTE"
+            ]
+        );
+    }
+
+    /// Two bounds stay two independent element tests (MongoDB's rule; one
+    /// element for both is `$elemMatch`).
+    #[test]
+    fn two_bounds_are_tested_independently() {
+        assert_eq!(
+            tf(doc! { "scores": { "$gt": 10, "$lt": 20 } })
+                .unwrap()
+                .unwrap(),
+            binary(
+                BinOp::And,
+                mongo_range("scores", BinOp::Gt, lit_i(10)),
+                mongo_range("scores", BinOp::Lt, lit_i(20)),
+            )
+        );
+    }
+
+    /// On a trailing `.[]` path a bound tests the elements only; other `.[]`
+    /// paths are rejected rather than resolving to nothing.
+    #[test]
+    fn range_on_multikey_path() {
+        assert_eq!(
+            tf(doc! { "scores.[]": { "$gte": 10 } }).unwrap().unwrap(),
+            Expression::Function {
+                name: "ARRAY_ANY_GTE".into(),
+                args: vec![path("scores"), lit_i(10)],
+            }
+        );
+        assert_eq!(
+            tf(doc! { "a.b.[]": { "$lt": 1 } }).unwrap().unwrap(),
+            Expression::Function {
+                name: "ARRAY_ANY_LT".into(),
+                args: vec![path("a.b"), lit_i(1)],
+            }
+        );
+        for field in ["items.[].price", "[]", "a.[].[]"] {
+            let err = tf(doc! { field: { "$gt": 1 } }).unwrap_err();
+            assert!(
+                matches!(err, TranslateError::Unsupported(Input::Filter, _)),
+                "{field}: {err:?}"
+            );
+            assert!(err.to_string().contains("$gt"), "{err}");
+        }
     }
 
     #[test]
     fn dotted_path() {
         let expr = tf(doc! { "address.city": { "$gt": 1 } }).unwrap().unwrap();
         // path("address.city") == c.address.city
-        assert_eq!(expr, binary(BinOp::Gt, path("address.city"), lit_i(1)));
+        assert_eq!(expr, mongo_range("address.city", BinOp::Gt, lit_i(1)));
     }
 
     #[test]
@@ -905,8 +1020,8 @@ mod tests {
             .unwrap();
         let expected = binary(
             BinOp::And,
-            binary(BinOp::Gt, path("a"), lit_i(1)),
-            binary(BinOp::Lt, path("b"), lit_i(2)),
+            mongo_range("a", BinOp::Gt, lit_i(1)),
+            mongo_range("b", BinOp::Lt, lit_i(2)),
         );
         assert_eq!(expr, expected);
     }
@@ -918,8 +1033,8 @@ mod tests {
             .unwrap();
         let expected = binary(
             BinOp::Or,
-            binary(BinOp::Gt, path("a"), lit_i(1)),
-            binary(BinOp::Lt, path("b"), lit_i(2)),
+            mongo_range("a", BinOp::Gt, lit_i(1)),
+            mongo_range("b", BinOp::Lt, lit_i(2)),
         );
         assert_eq!(expr, expected);
     }
@@ -1200,11 +1315,7 @@ mod tests {
         let expr = tf(doc! { "when": { "$gt": dt } }).unwrap().unwrap();
         assert_eq!(
             expr,
-            binary(
-                BinOp::Gt,
-                path("when"),
-                Expression::Value(Bson::DateTime(dt))
-            )
+            mongo_range("when", BinOp::Gt, Expression::Value(Bson::DateTime(dt)))
         );
     }
 

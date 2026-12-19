@@ -863,7 +863,8 @@ pub enum Compiled {
     },
     /// A Mongo array-distributing idiom — the scalar test `OR` its
     /// `ARRAY_ANY_*` twin over the same operands, which `slate-query` emits for
-    /// `{f: /x/}` (`REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f, p)`) — fused so
+    /// `{f: {$gt: v}}` (`f > v OR ARRAY_ANY_GT(f, v)`) and `{f: /x/}`
+    /// (`REGEXMATCH(f, p) OR ARRAY_ANY_REGEXMATCH(f, p)`) — fused so
     /// `base` is read **once** per row, like [`Compiled::MongoEq`].
     /// Semantically identical to the source `Or`.
     MongoAny {
@@ -903,14 +904,18 @@ pub enum ElemTest {
     /// `REGEXMATCH` with a literal pattern, built once (`Err` makes every test
     /// undefined, as for [`Compiled::RegexMatch`]). Only strings can match.
     Regex(std::result::Result<regex::Regex, InvalidRegex>),
+    /// `<value> <op> operand` with the shared `WHERE` comparator; `op` is one
+    /// of `<`, `<=`, `>`, `>=`.
+    Cmp { op: BinOp, operand: Box<Compiled> },
 }
 
 /// An [`ElemTest`] ready for one row: its operands resolved to borrowed
 /// scalars, so each element is tested without allocating.
 enum ReadyTest<'r> {
     Regex(&'r regex::Regex),
-    /// Undefined for every value: an invalid pattern, or (for a comparison) an
-    /// undefined or non-scalar operand.
+    Cmp(BinOp, RawValue<'r>),
+    /// Undefined for every value: an invalid pattern, or an undefined
+    /// comparison operand.
     Never,
 }
 
@@ -921,6 +926,9 @@ impl ReadyTest<'_> {
     fn test(&self, v: Option<Scalar<'_>>) -> Option<bool> {
         match (self, v) {
             (ReadyTest::Regex(re), Some(Scalar::Str(text))) => Some(re.is_match(text)),
+            (ReadyTest::Cmp(op, operand), Some(v)) => {
+                compare_scalar(&v, &value_scalar(operand)?).map(|o| cmp_pred(*op, o))
+            }
             _ => None,
         }
     }
@@ -953,11 +961,15 @@ fn any_raw(arr: &bson::RawArray, passes: impl Fn(Option<Scalar<'_>>) -> bool) ->
 
 impl ElemTest {
     /// Resolve the test's operands for one row.
-    fn ready(&self) -> ReadyTest<'_> {
-        match self {
+    fn ready<'a>(&'a self, env: &RowEnv<'a>) -> Result<ReadyTest<'a>> {
+        Ok(match self {
             ElemTest::Regex(Ok(re)) => ReadyTest::Regex(re),
             ElemTest::Regex(Err(_)) => ReadyTest::Never,
-        }
+            ElemTest::Cmp { op, operand } => match eval_compiled(operand, env)? {
+                RawValue::Undefined => ReadyTest::Never,
+                operand => ReadyTest::Cmp(*op, operand),
+            },
+        })
     }
 }
 
@@ -1022,7 +1034,7 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
                     value: Box::new(compile(value, sole, udf)),
                 };
             }
-            // Likewise the array-distributing idioms (`{f: /x/}`).
+            // Likewise the array-distributing idioms (`{f: {$gt: v}}`, `{f: /x/}`).
             if *op == BinOp::Or
                 && let Some((base, test)) = as_mongo_any(lhs, rhs, sole, udf)
             {
@@ -1227,9 +1239,16 @@ fn compile_array_any(
 fn elem_test<'e>(
     name: &str,
     args: &'e [Expression],
-    _sole: Option<&str>,
-    _udf: UdfCtx<'_>,
+    sole: Option<&str>,
+    udf: UdfCtx<'_>,
 ) -> Option<(&'e Expression, ElemTest)> {
+    if let Some(op) = crate::functions::array_any::op_of(name) {
+        let [arr, operand] = args else {
+            return None;
+        };
+        let operand = Box::new(compile(operand, sole, udf));
+        return Some((arr, ElemTest::Cmp { op, operand }));
+    }
     if name.eq_ignore_ascii_case(crate::functions::array_any::REGEXMATCH) {
         let (arr, regex) = literal_regex(args)?;
         return Some((arr, ElemTest::Regex(regex)));
@@ -1258,6 +1277,15 @@ fn as_mongo_any<'e>(
             scalar.eq_ignore_ascii_case("REGEXMATCH")
                 && name.eq_ignore_ascii_case(crate::functions::array_any::REGEXMATCH)
                 && scalar_args == args
+        }
+        Expression::Binary {
+            op,
+            lhs: subject,
+            rhs: operand,
+        } => {
+            crate::functions::array_any::op_of(name) == Some(*op)
+                && matches!(args.as_slice(), [a, v]
+                    if crate::functions::array_any::same_operand(a, subject) && crate::functions::array_any::same_operand(v, operand))
         }
         _ => false,
     };
@@ -1391,7 +1419,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
         }
         Compiled::ArrayAny { arr, test } => {
             let arr = eval_compiled(arr, env)?;
-            Ok(three_valued(test.ready().any(&arr)?))
+            Ok(three_valued(test.ready(env)?.any(&arr)?))
         }
         Compiled::MongoAny { base, test } => {
             // `scalar(base) OR ARRAY_ANY(base)`, reading `base` once. The
@@ -1400,7 +1428,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             // yields `true` when that side is `true`, otherwise undefined —
             // the `or3` the interpreter computes from the two calls.
             let b = eval_compiled(base, env)?;
-            let test = test.ready();
+            let test = test.ready(env)?;
             let side = match test.any(&b)? {
                 Some(any) => Some(any),
                 None => test.test(value_scalar(&b)),
@@ -1878,6 +1906,7 @@ mod tests {
             "empty": [],
             "objs": [{ "t": "beta" }, { "t": "delta" }],
             "nested": [["beta"]],
+            "nan": f64::NAN,
         });
         let regex_idiom = |f: &str, p: &str| {
             format!(r#"REGEXMATCH(c.{f}, "{p}") OR ARRAY_ANY_REGEXMATCH(c.{f}, "{p}")"#)
@@ -1895,6 +1924,21 @@ mod tests {
         // literal stands in for an owned array).
         cases.push(r#"ARRAY_ANY_REGEXMATCH(["x", c.s], "^al")"#.into());
         cases.push(format!("NOT ({})", regex_idiom("tags", "^b")));
+        // Comparisons: every operator against numbers, strings, null, NaN (a
+        // non-literal), a missing operand and a non-scalar operand.
+        for f in ["n", "s", "tags", "nums", "empty", "nope", "nested", "objs"] {
+            for (op, name) in [(">", "GT"), (">=", "GTE"), ("<", "LT"), ("<=", "LTE")] {
+                for v in ["7", "2.5", "40", "\"b\"", "null", "c.nope", "[1]", "c.nan"] {
+                    cases.push(format!("c.{f} {op} {v} OR ARRAY_ANY_{name}(c.{f}, {v})"));
+                    cases.push(format!("ARRAY_ANY_{name}(c.{f}, {v})"));
+                }
+            }
+        }
+        cases.push(
+            "(c.nums > 2 OR ARRAY_ANY_GT(c.nums, 2)) AND (c.nums < 2 OR ARRAY_ANY_LT(c.nums, 2))"
+                .into(),
+        );
+        cases.push("ARRAY_ANY_GT([1, c.n], 5)".into());
         for src in &cases {
             assert_agree(src, &doc);
         }
@@ -1922,6 +1966,25 @@ mod tests {
         assert!(matches!(
             compiled("ARRAY_ANY_REGEXMATCH(c.tags, c.s)"),
             Compiled::Call { .. }
+        ));
+        assert!(matches!(
+            compiled("c.nums > 2 OR ARRAY_ANY_GT(c.nums, 2)"),
+            Compiled::MongoAny {
+                test: ElemTest::Cmp { op: BinOp::Gt, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            compiled("ARRAY_ANY_LTE(c.nums, c.n)"),
+            Compiled::ArrayAny {
+                test: ElemTest::Cmp { op: BinOp::Lte, .. },
+                ..
+            }
+        ));
+        // A different operator on the scalar side is not the idiom.
+        assert!(matches!(
+            compiled("c.nums >= 2 OR ARRAY_ANY_GT(c.nums, 2)"),
+            Compiled::Binary { .. }
         ));
     }
 

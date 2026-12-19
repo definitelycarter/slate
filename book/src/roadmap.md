@@ -32,8 +32,8 @@ for each document whose single-field index path holds an array, maintained by th
 same index diff as the `i` entries (so it disappears when the field stops being an
 array, and is rebuilt by import, repair and the v1 → v2 index-encoding migration).
 Planning a query checks for markers only on the fields its Mongo equalities
-name (`mongo_eq_fields`) — never the pk — so an `_id` lookup, a range, a sort or
-plain SQL does no extra seek. For each such field:
+(and, since #93/#94, its `find` ranges and regexes) name (`mongo_eq_fields`) —
+never the pk — so an `_id` lookup, a sort or plain SQL does no extra seek. For each such field:
 
 - no arrays → the consumed `IndexScan Eq`, unchanged;
 - arrays and an `f.[]` index → `IndexMerge(Or)` of the scalar `Eq` and the element
@@ -59,6 +59,19 @@ pattern now matches a string **or an array with a matching string element**:
 idiom like the equality one: its field is checked for array markers, an
 array-free field keeps the scalar prefix scan, and an array-valued one unions
 the `s.[]` element prefix scan or filters a scan.
+
+**Range operators on array fields — Done ([#93](https://github.com/definitelycarter/slate/issues/93)).**
+`{scores: {$gt: 10}}` compared the whole array with the bound and never matched
+`[5, 50]`. Each bound is now `c.f > v OR ARRAY_ANY_GT(c.f, v)`, tested
+independently as in MongoDB (one element for every bound is `$elemMatch`, not
+done). Planned like the regex idiom: an array-free field keeps its combined
+range `IndexScan`; an array-valued one unions the scalar and `f.[]` element
+range scans per bound, or scans. A trailing `.[]` path (`scores.[]`) now takes
+range operators too. Cost: an indexed `find` range pays one array-marker seek
+per field when planned, and a range on a field indexed only by a compound index
+no longer uses that index (it can't be confirmed array-free, and it was
+dropping array documents). Follow-ups: `$elemMatch`; MongoDB's `NaN` and
+`null`-bound matching (#55).
 
 ## Database Hardening
 

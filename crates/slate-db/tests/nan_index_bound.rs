@@ -78,8 +78,6 @@ const INDEXED: &[Setup] = &[Setup::V, Setup::VAndW, Setup::VW, Setup::WV];
 /// The setups with a single-field index on `v`, the only kind that serves an
 /// `IN` list (an `OR` of equalities).
 const V_SINGLE: &[Setup] = &[Setup::V, Setup::VAndW];
-/// The setups with an index whose leading field is `v`.
-const V_LEADS: &[Setup] = &[Setup::V, Setup::VAndW, Setup::VW];
 /// No setup.
 const NOWHERE: &[Setup] = &[];
 
@@ -191,18 +189,21 @@ fn find_nan_bound_returns_no_rows_with_or_without_an_index() {
     // the NaN bound). `find`'s equality is `v = x OR ARRAY_CONTAINS(v, x)`,
     // which an index on `v` serves only once no document's `v` is confirmed to
     // be an array, so those run as a filter and pin only the results. Its
-    // `w: 1` is the same idiom, so a `[w, v]` index can't lead with it.
+    // `w: 1` is the same idiom, so a `[w, v]` index can't lead with it. A range
+    // is `v < x OR ARRAY_ANY_LT(v, x)` (#93), confirmed the same way; only a
+    // single-field index can be confirmed array-free, so a `[v, w]` index
+    // doesn't serve it.
     let cases: Vec<(Document, &[&str], &[Setup])> = vec![
         (doc! { "v": nan }, NONE, NOWHERE),
         (doc! { "v": { "$eq": nan } }, NONE, NOWHERE),
-        (doc! { "v": { "$lt": nan } }, NONE, V_LEADS),
-        (doc! { "v": { "$lte": nan } }, NONE, V_LEADS),
-        (doc! { "v": { "$gt": nan } }, NONE, V_LEADS),
-        (doc! { "v": { "$gte": nan } }, NONE, V_LEADS),
+        (doc! { "v": { "$lt": nan } }, NONE, V_SINGLE),
+        (doc! { "v": { "$lte": nan } }, NONE, V_SINGLE),
+        (doc! { "v": { "$gt": nan } }, NONE, V_SINGLE),
+        (doc! { "v": { "$gte": nan } }, NONE, V_SINGLE),
         (doc! { "v": { "$in": [nan] } }, NONE, NOWHERE),
         (doc! { "v": { "$in": [nan, 1] } }, ONE, NOWHERE),
-        (doc! { "v": { "$gt": nan, "$lt": 2 } }, NONE, V_LEADS),
-        (doc! { "v": { "$gt": 0, "$lt": nan } }, NONE, V_LEADS),
+        (doc! { "v": { "$gt": nan, "$lt": 2 } }, NONE, V_SINGLE),
+        (doc! { "v": { "$gt": 0, "$lt": nan } }, NONE, V_SINGLE),
         // Sanity: real bounds still find their rows through every index.
         (doc! { "v": { "$gt": 0 } }, ONE, NOWHERE),
         (doc! { "v": { "$lt": 2 } }, &["ninf", "one"], NOWHERE),
