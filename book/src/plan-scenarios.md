@@ -318,13 +318,13 @@ Filter(ARRAY_CONTAINS(tags, "renewal_due"))
 ```
 Filter(ARRAY_CONTAINS(tags, "renewal_due"))
   └── KeyLookup
-        └── Distinct
+        └── Distinct (ids)
               └── IndexScan(tags.[] = "renewal_due")
 ```
 
 The `tags.[]` multikey index has one entry per array element, so a containment test becomes an element `IndexScan`. Two details make this correct:
 
-- **Dedup.** A document whose array has the value more than once (`tags: ["db", "db"]`) yields its doc-id once per matching element, and `KeyLookup` doesn't deduplicate — so a `Distinct` collapses the id stream before the lookup, or the same document would return as two rows. (Every multikey `IndexScan` is deduplicated this way, including the Mongo `{tags.[]: v}` / `MultikeyEq` form; `ARRAY_CONTAINS_ALL`'s `IndexIntersect` already yields each id once.)
+- **Dedup.** A document whose array has the value more than once (`tags: ["db", "db"]`) yields its doc-id once per matching element, and `KeyLookup` doesn't deduplicate — so a `Distinct (ids)` collapses the id stream before the lookup, or the same document would return as two rows. It compares ids byte for byte, not by value: ids `1` and `1.0` are two documents. (Every multikey `IndexScan` is deduplicated this way, including the Mongo `{tags.[]: v}` / `MultikeyEq` form; `ARRAY_CONTAINS_ALL`'s `IndexIntersect` already yields each id once.)
 - **Retained recheck.** The predicate stays as a residual `Filter`: the element index is a conservative superset (numeric needles scan cross-type, then the recheck keeps it exact), never a false negative.
 
 The index name is derived — SQL carries the bare path `tags`, matched against the registered `tags.[]` index. The Mongo `{tags.[]: v}` form (a `MultikeyEq`) lowers to the identical deduped `IndexScan`. The set forms fan out per value: `ARRAY_CONTAINS_ANY(c.tags, 'a', 'b')` is an `IndexMerge(Or)` of per-value element scans (union), and `ARRAY_CONTAINS_ALL` an `IndexIntersect` of per-value element scans (intersection). A non-scalar or non-literal needle, or the 3-arg `partial` form, is not sargable and stays a `Scan`.

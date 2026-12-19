@@ -31,7 +31,7 @@ mod inplace;
 
 use bson::raw::RawDocument;
 use bson::{Bson, Document, RawDocumentBuf};
-use slate_ast::{Assignment, UpdateOp};
+use slate_ast::{Assignment, Dialect, UpdateOp};
 
 use crate::error::{ApplyError, EvalError, TypeMismatch, bson_type_name};
 use crate::eval::{Env, eval};
@@ -47,8 +47,9 @@ fn bson_err(e: impl std::fmt::Display) -> ApplyError {
 }
 
 /// Apply `assignments` to `old`, evaluating each right-hand side against the
-/// original document bound to `alias`. Returns the new document, or `None` if it
-/// is byte-identical to `old`.
+/// original document bound to `alias` under the query's `dialect` (which
+/// decides how any value comparison in a right-hand side compares). Returns the
+/// new document, or `None` if it is byte-identical to `old`.
 ///
 /// An operator that meets a stored value of the wrong type (`$inc` on a string,
 /// `$push` onto a non-array, a dotted path through a non-document) fails the
@@ -63,10 +64,11 @@ pub fn apply_assignments(
     alias: &str,
     assignments: &[Assignment],
     params: &Document,
+    dialect: Dialect,
 ) -> ApplyResult<Option<RawDocumentBuf>> {
-    match inplace::try_apply(old, alias, assignments, params)? {
+    match inplace::try_apply(old, alias, assignments, params, dialect)? {
         inplace::Outcome::Done(out) => Ok(out),
-        inplace::Outcome::Fallback => rebuild(old, alias, assignments, params),
+        inplace::Outcome::Fallback => rebuild(old, alias, assignments, params, dialect),
     }
 }
 
@@ -99,6 +101,7 @@ fn rebuild(
     alias: &str,
     assignments: &[Assignment],
     params: &Document,
+    dialect: Dialect,
 ) -> ApplyResult<Option<RawDocumentBuf>> {
     let original: Document = bson::deserialize_from_slice(old.as_bytes()).map_err(bson_err)?;
     // One immutable copy for evaluating each RHS; the original is moved into the
@@ -108,7 +111,7 @@ fn rebuild(
 
     for assignment in assignments {
         let binds = [(alias, &snapshot)];
-        let env = Env::new(&binds, params);
+        let env = Env::new(&binds, params, dialect);
         let path = &assignment.path;
         let blocked = match eval(&assignment.value, &env)? {
             Value::Defined(value) => set_path(&mut doc, path, 0, value),
@@ -234,9 +237,15 @@ mod tests {
     use slate_ast::Expression;
 
     fn apply(old: bson::RawDocumentBuf, assignments: &[Assignment]) -> Option<Document> {
-        apply_assignments(&old, "c", assignments, &Document::new())
-            .unwrap()
-            .map(|raw| bson::deserialize_from_slice(raw.as_bytes()).unwrap())
+        apply_assignments(
+            &old,
+            "c",
+            assignments,
+            &Document::new(),
+            slate_ast::Dialect::Cosmos,
+        )
+        .unwrap()
+        .map(|raw| bson::deserialize_from_slice(raw.as_bytes()).unwrap())
     }
 
     fn set(path: &str, value: Bson) -> Assignment {
@@ -456,8 +465,8 @@ mod tests {
         let mut errored = 0usize;
         for old in corpus_docs() {
             for update in corpus_updates() {
-                let rebuilt = rebuild(&old, "c", &update, &params);
-                match inplace::try_apply(&old, "c", &update, &params) {
+                let rebuilt = rebuild(&old, "c", &update, &params, slate_ast::Dialect::Cosmos);
+                match inplace::try_apply(&old, "c", &update, &params, slate_ast::Dialect::Cosmos) {
                     Ok(inplace::Outcome::Done(got)) => {
                         handled += 1;
                         let rebuilt = rebuilt.unwrap_or_else(|e| {
@@ -498,7 +507,7 @@ mod tests {
         let doc = rawdoc! { "_id": "1", "n": 1_i32, "name": "x", "tags": [1_i32, 2_i32] };
         let inplace = |a: Vec<Assignment>| {
             matches!(
-                inplace::try_apply(&doc, "c", &a, &params).unwrap(),
+                inplace::try_apply(&doc, "c", &a, &params, slate_ast::Dialect::Cosmos).unwrap(),
                 inplace::Outcome::Done(_)
             )
         };
@@ -516,7 +525,7 @@ mod tests {
         let doc = rawdoc! { "_id": "1", "a": { "b": 1_i32 }, "tags": [1_i32], "name": "x" };
         let falls_back = |a: Vec<Assignment>| {
             matches!(
-                inplace::try_apply(&doc, "c", &a, &params).unwrap(),
+                inplace::try_apply(&doc, "c", &a, &params, slate_ast::Dialect::Cosmos).unwrap(),
                 inplace::Outcome::Fallback
             )
         };
@@ -546,12 +555,18 @@ mod tests {
 
     /// The rebuild's result.
     fn via_rebuild(old: &RawDocumentBuf, a: &[Assignment]) -> Applied {
-        decode(rebuild(old, "c", a, &Document::new()))
+        decode(rebuild(
+            old,
+            "c",
+            a,
+            &Document::new(),
+            slate_ast::Dialect::Cosmos,
+        ))
     }
 
     /// The in-place path's result; panics if it falls back.
     fn via_inplace(old: &RawDocumentBuf, a: &[Assignment]) -> Applied {
-        match inplace::try_apply(old, "c", a, &Document::new()) {
+        match inplace::try_apply(old, "c", a, &Document::new(), slate_ast::Dialect::Cosmos) {
             Ok(inplace::Outcome::Done(out)) => decode(Ok(out)),
             Ok(inplace::Outcome::Fallback) => panic!("{a:?} fell back"),
             Err(e) => Err(e),
@@ -861,7 +876,8 @@ mod tests {
                 &scalars(),
                 "c",
                 &[set("m.x", Bson::Int32(1)), inc("s", Bson::Int32(1))],
-                &Document::new()
+                &Document::new(),
+                slate_ast::Dialect::Cosmos
             ),
             Err(ApplyError::TypeMismatch(_))
         ));

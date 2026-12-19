@@ -202,6 +202,42 @@ pub enum SortDirection {
     Desc,
 }
 
+/// The query API a statement came through, which decides how it compares
+/// values.
+///
+/// Slate serves two query APIs whose value equality differs, so the comparator
+/// is a property of the query's execution, not of the plan. The db layer picks
+/// the dialect for the API it was called through and puts it in the query's
+/// execution environment. The evaluator then bakes it into the compiled
+/// comparisons (`=`, `!=`, the Mongo implicit equality, multikey equality,
+/// `ARRAY_CONTAINS` and the set functions) and the `GROUP BY`/`DISTINCT`
+/// hashers.
+///
+/// Both dialects compare numbers by value (`1`, `1L`, `1.0` and a decimal `1`
+/// are equal), arrays element by element in order, and every other BSON type
+/// by exact value. They differ on embedded documents:
+///
+/// - [`Dialect::Mongo`]: key order is significant. `{a: 1, b: 2}` and
+///   `{b: 2, a: 1}` are different values, as in MongoDB, which compares
+///   documents field by field in stored (BSON) order.
+/// - [`Dialect::Cosmos`]: key order is ignored. JSON objects are unordered in
+///   Cosmos DB, so the two documents above are one value (for `=`, `GROUP BY`
+///   and `DISTINCT`).
+///
+/// Ordering comparisons (`<`, `ORDER BY`) don't depend on the dialect.
+///
+/// For now both dialects use the Cosmos rule; giving [`Dialect::Mongo`] its
+/// ordered document equality is planned work (see the roadmap). Only the
+/// plumbing is in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dialect {
+    /// The Mongo-style API (`find`, `distinct`, updates and deletes by filter,
+    /// BSON-filter watches).
+    Mongo,
+    /// The Cosmos DB SQL API (SQL text, SQL watches).
+    Cosmos,
+}
+
 /// A complete query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {

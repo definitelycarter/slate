@@ -31,7 +31,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bson::RawDocumentBuf;
-use slate_eval::raweval::UdfCtx;
+use slate_ast::Dialect;
+use slate_eval::raweval::CompileCtx;
 use slate_trigger::TriggerBag;
 use slate_udf::UdfBag;
 use slate_validator::ValidatorBag;
@@ -56,7 +57,9 @@ pub trait ValidatorBindings {
 /// evaluation for one query.
 ///
 /// An absent capability stays `None` and costs nothing — the empty/`None` state
-/// is the zero-cost default, attached only when the query needs it.
+/// is the zero-cost default, attached only when the query needs it. The one
+/// required input is the comparison [`Dialect`]: it has no default, so whoever
+/// builds the env names the API the query came through.
 ///
 /// `'a` ties the borrowed bags (UDF/validator/trigger) to the transaction they
 /// live alongside; the remaining capabilities are `Rc`/owned and outlive nothing
@@ -66,8 +69,14 @@ pub trait ValidatorBindings {
 /// bag references — no allocation, no deep copy. The eval nodes each take an owned clone
 /// (so a node's result stream can outlive the executor, borrowing only the txn),
 /// exactly as they previously cloned the `params`/`rand` handles individually.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct ExecEnv<'a> {
+    /// The query API's comparison dialect, which decides how values compare
+    /// (`=`, `ARRAY_CONTAINS`, `GROUP BY`, `DISTINCT`, …). Baked into each
+    /// compiled expression through [`compile_ctx`](Self::compile_ctx), and read
+    /// by the nodes that compare rows themselves (`Distinct`, `Aggregate`) and
+    /// by the update node's assignments.
+    pub(crate) dialect: Dialect,
     /// Query `@`-parameters, shared (by `Rc`) into each evaluating node so they
     /// outlive this executor. `None` means the query had no parameters.
     pub(crate) params: Option<Rc<RawDocumentBuf>>,
@@ -124,10 +133,23 @@ pub struct ExecEnv<'a> {
 }
 
 impl<'a> ExecEnv<'a> {
-    /// An empty bundle: no pool, params, rand, or watch. Each capability is
-    /// absent (and zero-cost) until attached with a `with_*` builder.
-    pub fn new() -> Self {
-        Self::default()
+    /// A bundle comparing under `dialect`, with every other capability absent
+    /// (and zero-cost) until attached with a `with_*` builder.
+    pub fn new(dialect: Dialect) -> Self {
+        Self {
+            dialect,
+            params: None,
+            rand: None,
+            watch: None,
+            clock: None,
+            udf: None,
+            udf_bindings: None,
+            validator: None,
+            trigger: None,
+            validator_bindings: None,
+            deadline: None,
+            materialization_cap: None,
+        }
     }
 
     /// Attach the query's `@`-parameter document, shared by `Rc` into each
@@ -210,9 +232,11 @@ impl<'a> ExecEnv<'a> {
         self
     }
 
-    /// Bundle the binding map and the bag into the [`UdfCtx`] `compile` consumes.
-    pub(crate) fn udf_ctx(&self) -> UdfCtx<'_> {
-        UdfCtx {
+    /// Bundle the dialect, the binding map and the bag into the [`CompileCtx`]
+    /// `compile` consumes.
+    pub(crate) fn compile_ctx(&self) -> CompileCtx<'_> {
+        CompileCtx {
+            dialect: self.dialect,
             bindings: self.udf_bindings.as_deref(),
             bag: self.udf,
         }

@@ -16,8 +16,8 @@ use bson::Bson;
 use slate_ast::{BinOp, Expression, Literal, OrderByItem, SortDirection, SubqueryKind, UnaryOp};
 
 use crate::plan::{
-    AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, GroupKey, IndexScanRange,
-    LogicalOp, Node, Plan, ScanDirection, UpsertMode, VectorMetric, WriteHooks,
+    AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, DistinctMode, GroupKey,
+    IndexScanRange, LogicalOp, Node, Plan, ScanDirection, UpsertMode, VectorMetric, WriteHooks,
 };
 use crate::stats::PlanStats;
 
@@ -393,8 +393,12 @@ fn render_node(node: &Node, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
             );
             render_node(source, depth + 1, lines, ctx);
         }
-        Node::Distinct { source, flatten } => {
-            let tag = if *flatten { " (flatten)" } else { "" };
+        Node::Distinct { source, mode } => {
+            let tag = match mode {
+                DistinctMode::Values => "",
+                DistinctMode::FlattenedValues => " (flatten)",
+                DistinctMode::Ids => " (ids)",
+            };
             let suffix = ctx.annotate(index, child_examined());
             line(lines, depth, format!("Distinct{tag}{suffix}"));
             render_node(source, depth + 1, lines, ctx);

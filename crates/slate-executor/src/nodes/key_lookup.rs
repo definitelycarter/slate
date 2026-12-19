@@ -69,7 +69,9 @@ mod tests {
             collection: people_ref(),
             source: Box::new(index_eq(41)),
         });
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         assert_eq!(
             out,
             vec![RawBson::Document(
@@ -86,7 +88,9 @@ mod tests {
             collection: people_ref(),
             source: Box::new(Node::Values(vec![RawBson::String("3".into())])),
         });
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         assert_eq!(
             out,
             vec![RawBson::Document(
@@ -104,7 +108,7 @@ mod tests {
             source: Box::new(Node::Values(vec![RawBson::String("999".into())])),
         });
         assert!(
-            Executor::new(&txn)
+            Executor::new(&txn, slate_ast::Dialect::Cosmos)
                 .execute_collect(plan)
                 .unwrap()
                 .is_empty()
@@ -127,7 +131,9 @@ mod tests {
                 }),
             }),
         });
-        let out = Executor::new(&txn).execute_collect(plan).unwrap();
+        let out = Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap();
         assert_eq!(out, vec![RawBson::String("alan".into())]);
     }
 }

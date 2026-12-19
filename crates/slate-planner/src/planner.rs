@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use slate_ast::{Assignment, Expression, OrderByItem, SortDirection, Statement};
 
 use crate::lower::lower_query;
-use crate::plan::{CollectionRef, Node, Plan, RowBinding, WriteHooks};
+use crate::plan::{CollectionRef, DistinctMode, Node, Plan, RowBinding, WriteHooks};
 use crate::sargable::CollectionMeta;
 use crate::validate::{
     PlanError, validate_bindings, validate_functions, validate_grouping, validate_udfs,
@@ -229,7 +229,7 @@ fn build_distinct(
     };
     node = Node::Distinct {
         source: Box::new(node),
-        flatten: true,
+        mode: DistinctMode::FlattenedValues,
     };
     if let Some(direction) = sort {
         // The distinct values are the bare rows (bound to `alias`), so ordering
@@ -400,10 +400,14 @@ mod tests {
             skip: None,
             take: None,
         };
-        let Plan::Query(Node::Distinct { source, flatten }) = plan(stmt, &ctx()).unwrap() else {
+        let Plan::Query(Node::Distinct { source, mode }) = plan(stmt, &ctx()).unwrap() else {
             panic!("expected a Distinct pipeline");
         };
-        assert!(flatten, "Mongo distinct flattens arrays one level");
+        assert_eq!(
+            mode,
+            DistinctMode::FlattenedValues,
+            "Mongo distinct flattens arrays one level"
+        );
         assert!(matches!(*source, Node::Project { .. }));
     }
 

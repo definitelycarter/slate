@@ -213,6 +213,7 @@ fn bench_apply(c: &mut Criterion) {
                     ALIAS,
                     black_box(&s.assignments),
                     &params,
+                    slate_ast::Dialect::Cosmos,
                 )
                 .expect("apply ok");
                 black_box(out)

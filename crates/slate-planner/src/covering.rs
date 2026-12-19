@@ -272,9 +272,9 @@ fn rewrite(node: Node, compound_indexes: &[(String, Vec<String>)]) -> Node {
             take,
             source: Box::new(rewrite(*source, compound_indexes)),
         },
-        Node::Distinct { source, flatten } => Node::Distinct {
+        Node::Distinct { source, mode } => Node::Distinct {
             source: Box::new(rewrite(*source, compound_indexes)),
-            flatten,
+            mode,
         },
         Node::Project {
             expr,

@@ -898,17 +898,25 @@ impl<'db, S: Store + 'db> Transaction<'db, S> {
     /// transaction's capabilities to an executor env — the cursor and `analyze`
     /// both go through it, so a new capability is wired here once.
     ///
+    /// `dialect` is the comparison dialect of the API the query came through,
+    /// with no default, so each entry point names its own: SQL is
+    /// [`Dialect::Cosmos`](slate_ast::Dialect::Cosmos); `find`, `distinct`
+    /// and the filter writes are [`Dialect::Mongo`](slate_ast::Dialect::Mongo).
+    ///
     /// `limits` is the per-query override; each field it leaves `None` inherits
     /// the database-wide default ([`QueryLimits::or`]). The read terminals pass
     /// the builder's override; `analyze` and the write path pass
     /// [`QueryLimits::default`] (inherit the default).
     pub(crate) fn exec_env(
         &self,
+        dialect: slate_ast::Dialect,
         params: Option<bson::RawDocumentBuf>,
         limits: QueryLimits,
     ) -> ExecEnv<'db> {
+        #[cfg(test)]
+        test_support::record_dialect(dialect);
         let effective = limits.or(self.limits);
-        ExecEnv::new()
+        ExecEnv::new(dialect)
             .with_udf(Some(self.udf_bag))
             .with_validator(Some(self.validator_bag))
             .with_trigger(Some(self.trigger_bag))
@@ -1061,5 +1069,29 @@ fn map_vector_dtype(dtype: slate_engine::VectorDataType) -> slate_planner::Vecto
         slate_engine::VectorDataType::Float32 => slate_planner::VectorDataType::Float32,
         slate_engine::VectorDataType::Float16 => slate_planner::VectorDataType::Float16,
         slate_engine::VectorDataType::Int8 => slate_planner::VectorDataType::Int8,
+    }
+}
+
+/// Test-only record of the dialect each [`Transaction::exec_env`] call names,
+/// so tests can check the dialect an API path executes under. (Both dialects
+/// behave alike until the Mongo comparator lands, so results can't tell them
+/// apart.)
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::cell::RefCell;
+
+    use slate_ast::Dialect;
+
+    thread_local! {
+        static DIALECTS: RefCell<Vec<Dialect>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record_dialect(dialect: Dialect) {
+        DIALECTS.with(|d| d.borrow_mut().push(dialect));
+    }
+
+    /// The dialects recorded on this thread since the last call, in order.
+    pub(crate) fn take_dialects() -> Vec<Dialect> {
+        DIALECTS.with(|d| std::mem::take(&mut *d.borrow_mut()))
     }
 }

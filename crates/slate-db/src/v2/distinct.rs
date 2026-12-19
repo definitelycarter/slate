@@ -132,7 +132,7 @@ where
     };
     let plan = slate_planner::plan(stmt, &ctx)?;
     let env = txn
-        .exec_env(None, limits)
+        .exec_env(slate_ast::Dialect::Mongo, None, limits)
         .with_udf_bindings(txn.udf_bindings(cf, collection));
     Ok(Cursor::new(txn.engine_txn(), plan, env))
 }

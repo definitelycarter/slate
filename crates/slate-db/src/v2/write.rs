@@ -250,7 +250,7 @@ impl<F: Serialize, U: Serialize> UpdateBuilder<'_, F, U> {
 
     /// Run the update and render its plan annotated with per-node actuals.
     pub fn analyze<S: Store>(&self, txn: &Transaction<'_, S>) -> Result<String, DbError> {
-        super::exec::analyze_plan(self.build_plan(txn)?, None, txn)
+        super::exec::analyze_plan(self.build_plan(txn)?, slate_ast::Dialect::Mongo, None, txn)
     }
 }
 
@@ -330,7 +330,7 @@ impl<F: Serialize> DeleteBuilder<'_, F> {
 
     /// Run the delete and render its plan annotated with per-node actuals.
     pub fn analyze<S: Store>(&self, txn: &Transaction<'_, S>) -> Result<String, DbError> {
-        super::exec::analyze_plan(self.build_plan(txn)?, None, txn)
+        super::exec::analyze_plan(self.build_plan(txn)?, slate_ast::Dialect::Mongo, None, txn)
     }
 }
 
@@ -412,7 +412,7 @@ impl<F: Serialize, R: Serialize> ReplaceBuilder<'_, F, R> {
 
     /// Run the replace and render its plan annotated with per-node actuals.
     pub fn analyze<S: Store>(&self, txn: &Transaction<'_, S>) -> Result<String, DbError> {
-        super::exec::analyze_plan(self.build_plan(txn)?, None, txn)
+        super::exec::analyze_plan(self.build_plan(txn)?, slate_ast::Dialect::Mongo, None, txn)
     }
 }
 
@@ -486,7 +486,7 @@ impl<D: Serialize> InsertBuilder<'_, D> {
 
     /// Run the insert and render its plan annotated with per-node actuals.
     pub fn analyze<S: Store>(&self, txn: &Transaction<'_, S>) -> Result<String, DbError> {
-        super::exec::analyze_plan(self.build_plan(txn)?, None, txn)
+        super::exec::analyze_plan(self.build_plan(txn)?, slate_ast::Dialect::Mongo, None, txn)
     }
 }
 
@@ -563,7 +563,7 @@ impl<D: Serialize> UpsertBuilder<'_, D> {
 
     /// Run the upsert/merge and render its plan annotated with per-node actuals.
     pub fn analyze<S: Store>(&self, txn: &Transaction<'_, S>) -> Result<String, DbError> {
-        super::exec::analyze_plan(self.build_plan(txn)?, None, txn)
+        super::exec::analyze_plan(self.build_plan(txn)?, slate_ast::Dialect::Mongo, None, txn)
     }
 }
 

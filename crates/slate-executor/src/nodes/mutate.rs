@@ -34,6 +34,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     assignments: Vec<Assignment>,
     source: ValueIter<'a>,
     watch: Option<Rc<WatchSink>>,
+    dialect: slate_ast::Dialect,
 ) -> Result<ValueIter<'a>, ExecError> {
     // Update assignments never reference `@parameters`, so an empty set suffices.
     let params = Document::new();
@@ -43,7 +44,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
             _ => return Ok(None),
         };
 
-        match slate_eval::apply_assignments(&old, UPDATE_ALIAS, &assignments, &params)? {
+        match slate_eval::apply_assignments(&old, UPDATE_ALIAS, &assignments, &params, dialect)? {
             Some(mutated) => {
                 gate.before_write(txn, "updating", &old, &mutated)?;
                 txn.put(&handle, &mutated)?;

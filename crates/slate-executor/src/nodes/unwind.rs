@@ -38,7 +38,7 @@ pub(crate) fn execute<'a>(
     // Compile the array expression once. The node reads environment rows (each
     // row's top-level fields are the bindings, see `row_env`), so there is no
     // sole alias: identifiers resolve by name, as in the interpreter.
-    let program = raweval::compile(&array, None, env.udf_ctx());
+    let program = raweval::compile(&array, None, env.compile_ctx());
     Box::new(source.flat_map(move |item| {
         let rows: Box<dyn Iterator<Item = Result<Option<RawBson>, ExecError>>> = match item {
             Ok(Some(row)) => match expand(&row, &alias_key, &program, &env) {
@@ -154,12 +154,17 @@ mod tests {
     /// `SELECT VALUE { "who": c.name, "tag": t } FROM c JOIN t IN c.tags`
     fn join_project(docs: Vec<RawBson>) -> Vec<RawBson> {
         let bound = bind::execute("c".into(), values::execute(docs));
-        let unwound = execute("t".into(), sv("c.tags"), bound, crate::ExecEnv::new());
+        let unwound = execute(
+            "t".into(),
+            sv("c.tags"),
+            bound,
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
+        );
         let projected = project::execute(
             sv(r#"{ "who": c.name, "tag": t }"#),
             RowBinding::Env,
             unwound,
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         );
         collect(projected).unwrap()
     }

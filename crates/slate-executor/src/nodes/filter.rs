@@ -22,7 +22,7 @@ pub(crate) fn execute<'a>(
 ) -> ValueIter<'a> {
     // Compile the predicate once; the per-row closure evaluates the resolved
     // form (see `raweval::compile`).
-    let program = raweval::compile(&predicate, sole_alias(&binding), env.udf_ctx());
+    let program = raweval::compile(&predicate, sole_alias(&binding), env.compile_ctx());
     Box::new(source.filter_map(move |item| {
         match keep_row(item, &binding, &program, &env) {
             Ok(Some(value)) => Some(Ok(Some(value))), // kept
@@ -81,9 +81,9 @@ mod tests {
                 pred(pred_src),
                 RowBinding::Env,
                 bind_c(docs),
-                crate::ExecEnv::new(),
+                crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
             ),
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         ))
         .unwrap()
     }
@@ -127,9 +127,9 @@ mod tests {
                 pred("c.age > 40"),
                 RowBinding::Env,
                 bind_c(people()),
-                crate::ExecEnv::new(),
+                crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
             ),
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         );
         assert_eq!(
             collect(projected).unwrap(),

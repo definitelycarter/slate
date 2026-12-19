@@ -121,6 +121,22 @@ pub struct CollectionRef {
 }
 
 /// Direction of an index scan.
+/// What a [`Node::Distinct`] treats as the same row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistinctMode {
+    /// Rows equal by value under the query's comparison dialect (`1` and `1.0`
+    /// are one value): SQL `SELECT DISTINCT`, where an array is one value.
+    Values,
+    /// As [`DistinctMode::Values`], but an array row is flattened one level
+    /// first, so its elements are the distinct values: Mongo's
+    /// `distinct("tags")`.
+    FlattenedValues,
+    /// Rows equal byte for byte, ignoring the dialect: the document ids a
+    /// multikey index scan yields. Ids `1` and `1.0` name two documents, which
+    /// value equality would wrongly merge.
+    Ids,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanDirection {
     Forward,
@@ -433,15 +449,14 @@ pub enum Node {
         source: Box<Node>,
     },
 
-    /// `DISTINCT` — deduplicate the input stream by value identity, emitting the
-    /// first occurrence of each distinct value. Composes with `Project`
-    /// (`Project(c.city) → Distinct` yields distinct cities).
-    ///
-    /// `flatten` selects the array semantics: Mongo's `distinct("tags")`
-    /// flattens an array row one level (its elements are the distinct values),
-    /// whereas SQL `SELECT DISTINCT` dedups whole rows — an array value is one
-    /// value, matching Cosmos.
-    Distinct { source: Box<Node>, flatten: bool },
+    /// `DISTINCT` — deduplicate the input stream, emitting the first occurrence
+    /// of each distinct row. Composes with `Project` (`Project(c.city) →
+    /// Distinct` yields distinct cities). `mode` says what counts as the same
+    /// row; see [`DistinctMode`].
+    Distinct {
+        source: Box<Node>,
+        mode: DistinctMode,
+    },
 
     /// Aggregation — `GROUP BY` and/or aggregate functions in `SELECT`. A
     /// *blocking* transform: it buffers the source, groups rows by `group_keys`

@@ -26,13 +26,14 @@ use bson::{Bson, RawBson};
 
 use crate::error::{EvalError, Result};
 use crate::eval::{
-    Num, Scalar, and3, arith, as_number, cmp_pred, compare_scalar, decimal_to_f64, group_tag,
-    hash_group_binary, hash_group_decimal_bytes, hash_group_document, hash_group_object_id,
-    hash_group_scalar, hash_group_str, hash_group_timestamp, or3, scalar_of_bson, values_equal,
+    Num, Scalar, and3, arith, as_number, cmp_pred, compare_scalar, decimal_to_f64, field_hasher,
+    finish_group_document, group_tag, group_values_equal, hash_group_binary,
+    hash_group_decimal_bytes, hash_group_document, hash_group_object_id, hash_group_scalar,
+    hash_group_str, hash_group_timestamp, or3, scalar_of_bson, scalars_equal, values_equal,
 };
 use crate::functions::InvalidRegex;
 use crate::value::Value;
-use slate_ast::{BinOp, Expression, Literal, UnaryOp};
+use slate_ast::{BinOp, Dialect, Expression, Literal, UnaryOp};
 use slate_rawbson::RawField;
 use slate_udf::{Udf, UdfBag};
 
@@ -179,8 +180,9 @@ impl<'a> RowEnv<'a> {
 }
 
 /// Evaluate a scalar expression in `env`, borrowing from the input where
-/// possible.
-pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> {
+/// possible. `dialect` decides how `=` and the value-comparing functions
+/// compare (the compiled form bakes it in instead; see [`compile`]).
+pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>, dialect: Dialect) -> Result<RawValue<'a>> {
     match expr {
         Expression::Literal(lit) => Ok(literal_value(lit)),
         // A materialized value: cheap to clone (literals are scalars). The
@@ -201,23 +203,23 @@ pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> 
             message: format!("user-defined function udf.{name} is not supported in this position"),
         }),
 
-        Expression::Member { base, field } => member_access(eval(base, env)?, field),
+        Expression::Member { base, field } => member_access(eval(base, env, dialect)?, field),
         Expression::Index { base, index } => {
-            let b = eval(base, env)?;
-            let i = eval(index, env)?;
+            let b = eval(base, env, dialect)?;
+            let i = eval(index, env, dialect)?;
             index_access(b, i)
         }
 
-        Expression::Unary { op, expr } => Ok(eval_unary(*op, eval(expr, env)?)),
+        Expression::Unary { op, expr } => Ok(eval_unary(*op, eval(expr, env, dialect)?)),
 
-        Expression::Binary { op, lhs, rhs } => eval_binary(*op, lhs, rhs, env),
+        Expression::Binary { op, lhs, rhs } => eval_binary(*op, lhs, rhs, env, dialect),
 
-        Expression::Function { name, args } => eval_function(name, args, env),
+        Expression::Function { name, args } => eval_function(name, args, env, dialect),
 
-        Expression::Object(fields) => build_object(fields, env),
-        Expression::Array(items) => build_array(items, env),
+        Expression::Object(fields) => build_object(fields, env, dialect),
+        Expression::Array(items) => build_array(items, env, dialect),
 
-        Expression::PathGet { base, path } => get_path(eval(base, env)?, path),
+        Expression::PathGet { base, path } => get_path(eval(base, env, dialect)?, path),
         Expression::MultikeyEq {
             base,
             index_path,
@@ -227,10 +229,10 @@ pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> 
                 // `.[]` markers only say "an array is here" — drop them; GET_PATH
                 // distributes over any array. The verbatim path is for the planner.
                 let segments: Vec<&str> = index_path.split('.').filter(|s| *s != "[]").collect();
-                get_path(eval(base, env)?, &segments)?
+                get_path(eval(base, env, dialect)?, &segments)?
             };
-            let needle = eval(value, env)?;
-            array_contains_value(resolved, needle)
+            let needle = eval(value, env, dialect)?;
+            array_contains_value(resolved, needle, dialect)
         }
     }
 }
@@ -240,19 +242,24 @@ pub fn eval<'a>(expr: &'a Expression, env: &RowEnv<'a>) -> Result<RawValue<'a>> 
 /// `Bson` — and must agree with [`crate::functions`], which the differential
 /// `raw_matches_owned` test pins down. Everything else materializes its
 /// arguments and dispatches through the shared [`crate::functions::call`].
-fn eval_function<'a>(name: &str, args: &'a [Expression], env: &RowEnv<'a>) -> Result<RawValue<'a>> {
+fn eval_function<'a>(
+    name: &str,
+    args: &'a [Expression],
+    env: &RowEnv<'a>,
+    dialect: Dialect,
+) -> Result<RawValue<'a>> {
     if args.len() == 1 {
         if name.eq_ignore_ascii_case("IS_DEFINED") {
-            return Ok(bool_value(!eval(&args[0], env)?.is_undefined()));
+            return Ok(bool_value(!eval(&args[0], env, dialect)?.is_undefined()));
         }
         if name.eq_ignore_ascii_case("IS_NULL") {
-            return Ok(bool_value(is_null(&eval(&args[0], env)?)));
+            return Ok(bool_value(is_null(&eval(&args[0], env, dialect)?)));
         }
     }
     if args.len() == 2 && name.eq_ignore_ascii_case("ARRAY_CONTAINS") {
-        let arr = eval(&args[0], env)?;
-        let needle = eval(&args[1], env)?;
-        return array_contains_value(arr, needle);
+        let arr = eval(&args[0], env, dialect)?;
+        let needle = eval(&args[1], env, dialect)?;
+        return array_contains_value(arr, needle, dialect);
     }
     if args.is_empty() && crate::functions::is_current_time(name) {
         return current_time(name, env);
@@ -263,9 +270,9 @@ fn eval_function<'a>(name: &str, args: &'a [Expression], env: &RowEnv<'a>) -> Re
 
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
-        vals.push(eval(a, env)?.into_value()?);
+        vals.push(eval(a, env, dialect)?.into_value()?);
     }
-    crate::functions::call(name, vals).map(RawValue::from_value)
+    crate::functions::call(name, vals, dialect).map(RawValue::from_value)
 }
 
 /// Resolve a `GETCURRENT*` function from the injected clock reading (epoch ms).
@@ -333,13 +340,18 @@ fn array_contains<'a>(arr: &RawValue, needle: &RawValue) -> RawValue<'a> {
 /// raw fast path above; any other needle (an object, array, `ObjectId`, …)
 /// needs value equality ([`crate::eval::values_equal`]), so it defers to the
 /// owned [`crate::functions`] implementation.
-fn array_contains_value<'a>(arr: RawValue<'a>, needle: RawValue<'a>) -> Result<RawValue<'a>> {
+fn array_contains_value<'a>(
+    arr: RawValue<'a>,
+    needle: RawValue<'a>,
+    dialect: Dialect,
+) -> Result<RawValue<'a>> {
     if needle.is_undefined() || value_scalar(&needle).is_some() {
         return Ok(array_contains(&arr, &needle));
     }
     crate::functions::call(
         "ARRAY_CONTAINS",
         vec![arr.into_value()?, needle.into_value()?],
+        dialect,
     )
     .map(RawValue::from_value)
 }
@@ -505,35 +517,46 @@ fn eval_binary<'a>(
     lhs: &'a Expression,
     rhs: &'a Expression,
     env: &RowEnv<'a>,
+    dialect: Dialect,
 ) -> Result<RawValue<'a>> {
     match op {
         BinOp::And => {
-            let l = eval(lhs, env)?.as_bool();
+            let l = eval(lhs, env, dialect)?.as_bool();
             if l == Some(false) {
                 return Ok(bool_value(false));
             }
-            let r = eval(rhs, env)?.as_bool();
+            let r = eval(rhs, env, dialect)?.as_bool();
             Ok(RawValue::from_value(and3(l, r)))
         }
         BinOp::Or => {
-            let l = eval(lhs, env)?.as_bool();
+            let l = eval(lhs, env, dialect)?.as_bool();
             if l == Some(true) {
                 return Ok(bool_value(true));
             }
-            let r = eval(rhs, env)?.as_bool();
+            let r = eval(rhs, env, dialect)?.as_bool();
             Ok(RawValue::from_value(or3(l, r)))
         }
-        _ => eval_binop(op, eval(lhs, env)?, eval(rhs, env)?),
+        _ => eval_binop(
+            op,
+            eval(lhs, env, dialect)?,
+            eval(rhs, env, dialect)?,
+            dialect,
+        ),
     }
 }
 
-fn eval_binop<'a>(op: BinOp, l: RawValue<'a>, r: RawValue<'a>) -> Result<RawValue<'a>> {
+fn eval_binop<'a>(
+    op: BinOp,
+    l: RawValue<'a>,
+    r: RawValue<'a>,
+    dialect: Dialect,
+) -> Result<RawValue<'a>> {
     if l.is_undefined() || r.is_undefined() {
         return Ok(RawValue::Undefined);
     }
     Ok(match op {
-        BinOp::Eq => bool_value(raw_values_equal(&l, &r)?),
-        BinOp::Neq => bool_value(!raw_values_equal(&l, &r)?),
+        BinOp::Eq => bool_value(raw_values_equal(&l, &r, dialect)?),
+        BinOp::Neq => bool_value(!raw_values_equal(&l, &r, dialect)?),
         BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => match compare(&l, &r) {
             Some(o) => bool_value(cmp_pred(op, o)),
             None => RawValue::Undefined,
@@ -556,13 +579,13 @@ fn eval_binop<'a>(op: BinOp, l: RawValue<'a>, r: RawValue<'a>) -> Result<RawValu
 /// documents, `ObjectId`s, …) are decoded and compared deeply by the owned
 /// definition, so the raw and owned evaluators can't disagree on what equal
 /// means.
-fn raw_values_equal(l: &RawValue, r: &RawValue) -> Result<bool> {
+fn raw_values_equal(l: &RawValue, r: &RawValue, dialect: Dialect) -> Result<bool> {
     match (value_scalar(l), value_scalar(r)) {
         (Some(x), Some(y)) => Ok(compare_scalar(&x, &y) == Some(Ordering::Equal)),
         (Some(_), None) | (None, Some(_)) => Ok(false),
         (None, None) if element_type(l) != element_type(r) => Ok(false),
         (None, None) => match (owned_bson(l)?, owned_bson(r)?) {
-            (Some(x), Some(y)) => Ok(values_equal(&x, &y)),
+            (Some(x), Some(y)) => Ok(values_equal(&x, &y, dialect)),
             _ => Ok(false),
         },
     }
@@ -593,7 +616,11 @@ fn owned_bson<'v>(v: &'v RawValue) -> Result<Option<Cow<'v, Bson>>> {
 
 // ── Object / array construction ─────────────────────────────────
 
-fn build_object<'a>(fields: &'a [(String, Expression)], env: &RowEnv<'a>) -> Result<RawValue<'a>> {
+fn build_object<'a>(
+    fields: &'a [(String, Expression)],
+    env: &RowEnv<'a>,
+    dialect: Dialect,
+) -> Result<RawValue<'a>> {
     // Build the result directly in raw form: each field value is appended as
     // raw bytes, so the projected document needs no Bson round-trip on output.
     //
@@ -606,7 +633,7 @@ fn build_object<'a>(fields: &'a [(String, Expression)], env: &RowEnv<'a>) -> Res
     let mut doc = RawDocumentBuf::new();
     for (k, v) in fields {
         // Undefined fields are omitted (Cosmos behavior).
-        if let Some(raw) = eval(v, env)?.into_raw()? {
+        if let Some(raw) = eval(v, env, dialect)?.into_raw()? {
             let key = CString::try_from(k.as_str()).map_err(|e| EvalError {
                 message: format!("invalid object key '{k}': {e}"),
             })?;
@@ -616,11 +643,15 @@ fn build_object<'a>(fields: &'a [(String, Expression)], env: &RowEnv<'a>) -> Res
     Ok(RawValue::OwnedRaw(RawBson::Document(doc)))
 }
 
-fn build_array<'a>(items: &'a [Expression], env: &RowEnv<'a>) -> Result<RawValue<'a>> {
+fn build_array<'a>(
+    items: &'a [Expression],
+    env: &RowEnv<'a>,
+    dialect: Dialect,
+) -> Result<RawValue<'a>> {
     let mut arr = RawArrayBuf::new();
     for it in items {
         // Undefined elements are omitted (Cosmos behavior).
-        if let Some(raw) = eval(it, env)?.into_raw()? {
+        if let Some(raw) = eval(it, env, dialect)?.into_raw()? {
             arr.push(raw);
         }
     }
@@ -657,10 +688,20 @@ fn scalar_of_raw(r: RawBsonRef<'_>) -> Option<Scalar<'_>> {
 /// [`crate::eval::hash_group_value`] over raw BSON: the hash of `r` equals the
 /// hash of its decoded `Value::Defined`, so the same invariant holds — **if two
 /// values are equal under [`crate::eval::group_values_equal`], they hash
-/// equal.** Scalars and arrays hash in place without allocating; a document is
-/// decoded first, because decoding drops duplicate keys (the last value wins)
-/// and the equality sees the decoded form. Errors only on malformed BSON.
-pub fn hash_group_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()> {
+/// equal.** The hash follows `dialect`'s comparator; both dialects use the
+/// order-insensitive one for now (PR 2: ordered comparison). Errors only on
+/// malformed BSON.
+pub fn hash_group_raw<H: Hasher>(r: RawBsonRef<'_>, dialect: Dialect, state: &mut H) -> Result<()> {
+    match dialect {
+        // PR 2: ordered comparison — Mongo will hash document fields in order.
+        Dialect::Cosmos | Dialect::Mongo => hash_unordered_raw(r, state),
+    }
+}
+
+/// The order-insensitive hash behind [`hash_group_raw`]. Everything is hashed
+/// in place without allocating: scalars and arrays directly, documents by
+/// streaming their fields (see [`hash_raw_document`]).
+fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()> {
     match r {
         RawBsonRef::Int32(_)
         | RawBsonRef::Int64(_)
@@ -682,17 +723,12 @@ pub fn hash_group_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()>
                 let item = item.map_err(|e| EvalError {
                     message: format!("could not read array element: {e}"),
                 })?;
-                hash_group_raw(item, state)?;
+                hash_unordered_raw(item, state)?;
                 len += 1;
             }
             state.write_usize(len);
         }
-        RawBsonRef::Document(raw) => {
-            let doc = bson::Document::try_from(raw).map_err(|e| EvalError {
-                message: format!("could not read document: {e}"),
-            })?;
-            hash_group_document(&doc, state);
-        }
+        RawBsonRef::Document(raw) => hash_raw_document(raw, state)?,
         RawBsonRef::ObjectId(oid) => hash_group_object_id(&oid, state),
         RawBsonRef::Binary(bin) => hash_group_binary(bin.subtype, bin.bytes, state),
         RawBsonRef::Timestamp(ts) => hash_group_timestamp(ts, state),
@@ -710,6 +746,176 @@ pub fn hash_group_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()>
         RawBsonRef::MinKey => state.write_u8(group_tag::MIN_KEY),
     }
     Ok(())
+}
+
+/// Hash a raw document the way [`hash_group_document`] hashes its decoded
+/// form, by streaming its fields: each field hashes on its own and the field
+/// hashes are summed, so key order doesn't matter.
+///
+/// Decoding keeps only the **last** occurrence of a repeated key, and the
+/// equality compares the decoded form, so a document with a repeated key is
+/// decoded and hashed that way instead (only that document; nested documents
+/// make the same choice for themselves).
+fn hash_raw_document<H: Hasher>(raw: &RawDocument, state: &mut H) -> Result<()> {
+    let mut keys = KeySet::default();
+    let mut sum = 0_u64;
+    let mut len = 0_usize;
+    for entry in raw {
+        let (key, value) = entry.map_err(|e| EvalError {
+            message: format!("could not read document: {e}"),
+        })?;
+        let key = key.as_str();
+        if !keys.insert(key) {
+            hash_group_document(&decode_document(raw)?, state);
+            return Ok(());
+        }
+        let mut field = field_hasher(key);
+        hash_unordered_raw(value, &mut field)?;
+        sum = sum.wrapping_add(field.finish());
+        len += 1;
+    }
+    finish_group_document(sum, len, state);
+    Ok(())
+}
+
+/// [`crate::eval::group_values_equal`] over two raw values, under `dialect`,
+/// without decoding them: the same answer as decoding both and comparing, for
+/// every pair of well-formed values. Arrays and documents are walked in place;
+/// a document with a repeated key, and the rare BSON types that aren't scalars
+/// (`ObjectId`, binary, …), are decoded and compared by the owned rule. Both
+/// dialects use the order-insensitive comparator for now (PR 2: ordered
+/// comparison).
+pub fn raw_group_values_equal(
+    a: RawBsonRef<'_>,
+    b: RawBsonRef<'_>,
+    dialect: Dialect,
+) -> Result<bool> {
+    match dialect {
+        // PR 2: ordered comparison — Mongo will compare fields pairwise in
+        // stored order.
+        Dialect::Cosmos | Dialect::Mongo => raw_unordered_equal(a, b),
+    }
+}
+
+/// The order-insensitive grouping equality behind [`raw_group_values_equal`]
+/// (`NaN` equals `NaN`), mirroring the owned `unordered_equal` arm by arm.
+fn raw_unordered_equal(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool> {
+    match (a, b) {
+        (RawBsonRef::Array(x), RawBsonRef::Array(y)) => {
+            let (mut xs, mut ys) = (x.into_iter(), y.into_iter());
+            loop {
+                match (xs.next(), ys.next()) {
+                    (None, None) => return Ok(true),
+                    (Some(p), Some(q)) => {
+                        let (p, q) = (p.map_err(decode_err)?, q.map_err(decode_err)?);
+                        if !raw_unordered_equal(p, q)? {
+                            return Ok(false);
+                        }
+                    }
+                    // Different lengths.
+                    _ => return Ok(false),
+                }
+            }
+        }
+        (RawBsonRef::Document(x), RawBsonRef::Document(y)) => raw_documents_equal(x, y),
+        _ => {
+            match (scalar_of_raw(a), scalar_of_raw(b)) {
+                (Some(x), Some(y)) => Ok(scalars_equal(&x, &y, true)),
+                // A scalar never equals a non-scalar.
+                (Some(_), None) | (None, Some(_)) => Ok(false),
+                // Different BSON types (array vs document, `ObjectId` vs binary)
+                // decode to different `Bson` variants, which are never equal.
+                (None, None) if a.element_type() != b.element_type() => Ok(false),
+                // Same rare type: equal when it is the same BSON value, compared
+                // decoded as the owned rule does (decoding normalizes some of them).
+                (None, None) => Ok(Bson::try_from(a).map_err(decode_err)?
+                    == Bson::try_from(b).map_err(decode_err)?),
+            }
+        }
+    }
+}
+
+/// Two raw documents under the order-insensitive rule: the same number of
+/// fields, and each field of `y` present in `x` with an equal value. A
+/// document with a repeated key is compared decoded instead (decoding keeps
+/// the last occurrence, which a by-name lookup wouldn't find).
+fn raw_documents_equal(x: &RawDocument, y: &RawDocument) -> Result<bool> {
+    let (Some(x_len), Some(y_len)) = (unique_field_count(x)?, unique_field_count(y)?) else {
+        let x = Value::Defined(Bson::Document(decode_document(x)?));
+        let y = Value::Defined(Bson::Document(decode_document(y)?));
+        return Ok(group_values_equal(&x, &y, Dialect::Cosmos));
+    };
+    if x_len != y_len {
+        return Ok(false);
+    }
+    for entry in y {
+        let (key, y_value) = entry.map_err(decode_err)?;
+        match x.get(key.as_str()).map_err(decode_err)? {
+            Some(x_value) if raw_unordered_equal(x_value, y_value)? => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The number of fields in `doc`, or `None` if a key repeats.
+fn unique_field_count(doc: &RawDocument) -> Result<Option<usize>> {
+    let mut keys = KeySet::default();
+    for entry in doc {
+        let (key, _) = entry.map_err(decode_err)?;
+        if !keys.insert(key.as_str()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(keys.len()))
+}
+
+fn decode_document(raw: &RawDocument) -> Result<bson::Document> {
+    bson::Document::try_from(raw).map_err(|e| EvalError {
+        message: format!("could not read document: {e}"),
+    })
+}
+
+/// How many keys a [`KeySet`] holds inline before spilling into a hash set.
+const KEYSET_INLINE: usize = 16;
+
+/// The keys seen so far in one walk over a document, to spot a repeated key.
+/// Most documents are small, so the first keys are kept inline and checked by
+/// a linear scan (no allocation); a larger document spills into a hash set.
+#[derive(Default)]
+struct KeySet<'a> {
+    inline: [&'a str; KEYSET_INLINE],
+    len: usize,
+    spill: Option<std::collections::HashSet<&'a str>>,
+}
+
+impl<'a> KeySet<'a> {
+    /// Record `key`; `false` if it was already present.
+    fn insert(&mut self, key: &'a str) -> bool {
+        let inserted = if let Some(spill) = &mut self.spill {
+            spill.insert(key)
+        } else if self.inline[..self.len].contains(&key) {
+            false
+        } else if self.len < KEYSET_INLINE {
+            self.inline[self.len] = key;
+            true
+        } else {
+            let mut spill: std::collections::HashSet<&'a str> =
+                self.inline.iter().copied().collect();
+            spill.insert(key);
+            self.spill = Some(spill);
+            true
+        };
+        if inserted {
+            self.len += 1;
+        }
+        inserted
+    }
+
+    /// The number of distinct keys recorded.
+    fn len(&self) -> usize {
+        self.len
+    }
 }
 
 fn compare(a: &RawValue, b: &RawValue) -> Option<Ordering> {
@@ -806,10 +1012,12 @@ pub enum Compiled {
         op: UnaryOp,
         expr: Box<Compiled>,
     },
+    /// `dialect` is the comparator `=`/`!=` use (other operators ignore it).
     Binary {
         op: BinOp,
         lhs: Box<Compiled>,
         rhs: Box<Compiled>,
+        dialect: Dialect,
     },
     Object(Vec<(ObjKey, Compiled)>),
     Array(Vec<Compiled>),
@@ -823,6 +1031,7 @@ pub enum Compiled {
         base: Box<Compiled>,
         path: Vec<String>,
         value: Box<Compiled>,
+        dialect: Dialect,
     },
     // Function dispatch resolved once: the hot predicates become dedicated
     // variants, everything else a generic call retaining the resolved name.
@@ -831,6 +1040,7 @@ pub enum Compiled {
     ArrayContains {
         arr: Box<Compiled>,
         needle: Box<Compiled>,
+        dialect: Dialect,
     },
     /// The Mongo implicit-equality idiom `base = value OR ARRAY_CONTAINS(base,
     /// value)`, fused so `base` is fetched **once** per row instead of twice
@@ -839,6 +1049,7 @@ pub enum Compiled {
     MongoEq {
         base: Box<Compiled>,
         value: Box<Compiled>,
+        dialect: Dialect,
     },
     /// `REGEXMATCH(subject, "<pattern>" [, "<modifiers>"])` with a literal
     /// pattern and modifiers: the regex is built **once** here instead of per
@@ -850,9 +1061,12 @@ pub enum Compiled {
         subject: Box<Compiled>,
         regex: std::result::Result<regex::Regex, InvalidRegex>,
     },
+    /// `dialect` is passed to [`crate::functions::call`] for the functions
+    /// that compare values (`ARRAY_CONTAINS_ANY`, `SETUNION`, …).
     Call {
         name: String,
         args: Vec<Compiled>,
+        dialect: Dialect,
     },
     /// A resolved user-defined-function call. The `Arc<dyn Udf>` is looked up
     /// from the bag once, at compile time, and baked in — so per-row eval just
@@ -877,22 +1091,42 @@ pub enum ObjKey {
     Lazy(String),
 }
 
-/// The UDF resolution inputs `compile` threads while lowering: the
-/// per-collection binding (`query_name -> native_name`) and the live bag
-/// (`native_name -> Arc<dyn Udf>`). Resolving `udf.tax` is a two-step lookup —
-/// binding then bag — split so the *unbound* and *unregistered* cases surface
-/// distinctly. `Copy` so it rides the recursion with no ceremony; the default
-/// (both `None`) resolves no UDF.
-#[derive(Clone, Copy, Default)]
-pub struct UdfCtx<'a> {
+/// The per-query inputs `compile` threads while lowering.
+///
+/// `dialect` is the query's comparator, baked into every compiled node that
+/// compares values (`=`, `!=`, the Mongo equalities, `ARRAY_CONTAINS` and the
+/// other value-comparing functions).
+///
+/// `bindings` (`query_name -> native_name`) and `bag` (`native_name -> Arc<dyn
+/// Udf>`) resolve UDFs. Resolving `udf.tax` is a two-step lookup — binding
+/// then bag — split so the *unbound* and *unregistered* cases surface
+/// distinctly. Both `None` resolves no UDF.
+///
+/// `Copy` so it rides the recursion with no ceremony. There is no default:
+/// every caller names its dialect.
+#[derive(Clone, Copy)]
+pub struct CompileCtx<'a> {
+    pub dialect: Dialect,
     pub bindings: Option<&'a HashMap<String, String>>,
     pub bag: Option<&'a UdfBag>,
+}
+
+impl CompileCtx<'_> {
+    /// A context comparing under `dialect` that resolves no UDF.
+    pub fn new(dialect: Dialect) -> Self {
+        Self {
+            dialect,
+            bindings: None,
+            bag: None,
+        }
+    }
 }
 
 /// Compile `expr` for repeated evaluation. `sole` is the single `FROM` alias
 /// when the node reads bare rows ([`RowBinding::Alias`] mode); pass `None` for
 /// the multi-binding environment shape so identifiers fall back to name lookup.
-pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compiled {
+/// `ctx` carries the comparison dialect and the UDF lookup.
+pub fn compile(expr: &Expression, sole: Option<&str>, ctx: CompileCtx<'_>) -> Compiled {
     match expr {
         Expression::Literal(l) => Compiled::Literal(l.clone()),
         // Pre-convert the constant to raw bytes once. The common scalar/array
@@ -912,7 +1146,7 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
         Expression::Member { base, field } => {
             // Collapse `<sole-alias>.<field>` to a direct field read on the row,
             // dropping the identifier lookup and its intermediate value.
-            match compile(base, sole, udf) {
+            match compile(base, sole, ctx) {
                 Compiled::Row => Compiled::RowField(field.clone()),
                 base => Compiled::Member {
                     base: Box::new(base),
@@ -921,12 +1155,12 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
             }
         }
         Expression::Index { base, index } => Compiled::Index {
-            base: Box::new(compile(base, sole, udf)),
-            index: Box::new(compile(index, sole, udf)),
+            base: Box::new(compile(base, sole, ctx)),
+            index: Box::new(compile(index, sole, ctx)),
         },
         Expression::Unary { op, expr } => Compiled::Unary {
             op: *op,
-            expr: Box::new(compile(expr, sole, udf)),
+            expr: Box::new(compile(expr, sole, ctx)),
         },
         Expression::Binary { op, lhs, rhs } => {
             // Fuse the Mongo implicit-equality idiom so the field is read once.
@@ -934,17 +1168,19 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
                 && let Some((base, value)) = as_eq_or_contains(lhs, rhs)
             {
                 return Compiled::MongoEq {
-                    base: Box::new(compile(base, sole, udf)),
-                    value: Box::new(compile(value, sole, udf)),
+                    base: Box::new(compile(base, sole, ctx)),
+                    value: Box::new(compile(value, sole, ctx)),
+                    dialect: ctx.dialect,
                 };
             }
             Compiled::Binary {
                 op: *op,
-                lhs: Box::new(compile(lhs, sole, udf)),
-                rhs: Box::new(compile(rhs, sole, udf)),
+                lhs: Box::new(compile(lhs, sole, ctx)),
+                rhs: Box::new(compile(rhs, sole, ctx)),
+                dialect: ctx.dialect,
             }
         }
-        Expression::Function { name, args } => compile_function(name, args, sole, udf),
+        Expression::Function { name, args } => compile_function(name, args, sole, ctx),
         Expression::Object(fields) => Compiled::Object(
             fields
                 .iter()
@@ -954,15 +1190,15 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
                         Ok(c) => ObjKey::Ready(c),
                         Err(_) => ObjKey::Lazy(k.clone()),
                     };
-                    (key, compile(v, sole, udf))
+                    (key, compile(v, sole, ctx))
                 })
                 .collect(),
         ),
         Expression::Array(items) => {
-            Compiled::Array(items.iter().map(|e| compile(e, sole, udf)).collect())
+            Compiled::Array(items.iter().map(|e| compile(e, sole, ctx)).collect())
         }
         Expression::PathGet { base, path } => Compiled::PathGet {
-            base: Box::new(compile(base, sole, udf)),
+            base: Box::new(compile(base, sole, ctx)),
             path: path.clone(),
         },
         Expression::MultikeyEq {
@@ -970,7 +1206,7 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
             index_path,
             value,
         } => Compiled::MultikeyEq {
-            base: Box::new(compile(base, sole, udf)),
+            base: Box::new(compile(base, sole, ctx)),
             // `.[]` markers only mean "an array is here"; drop them once. The
             // verbatim path was for the planner.
             path: index_path
@@ -978,7 +1214,8 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
                 .filter(|s| *s != "[]")
                 .map(str::to_string)
                 .collect(),
-            value: Box::new(compile(value, sole, udf)),
+            value: Box::new(compile(value, sole, ctx)),
+            dialect: ctx.dialect,
         },
         Expression::Subquery { .. } => {
             Compiled::Unsupported("subquery must be lowered by the planner".into())
@@ -989,15 +1226,15 @@ pub fn compile(expr: &Expression, sole: Option<&str>, udf: UdfCtx<'_>) -> Compil
         // code. The two misses are distinct: no binding is *unbound*, no bag
         // entry is *unregistered*. Both defer to an eval-time error, like the
         // other `Unsupported` cases.
-        Expression::Udf { name, args } => match udf.bindings.and_then(|b| b.get(name)) {
+        Expression::Udf { name, args } => match ctx.bindings.and_then(|b| b.get(name)) {
             None => Compiled::Unsupported(format!(
                 "user-defined function udf.{name} is not bound on this collection"
             )),
-            Some(native) => match udf.bag.and_then(|bag| bag.get(native)) {
+            Some(native) => match ctx.bag.and_then(|bag| bag.get(native)) {
                 Some(func) => Compiled::Udf {
                     name: name.clone(),
                     udf: func,
-                    args: args.iter().map(|a| compile(a, sole, udf)).collect(),
+                    args: args.iter().map(|a| compile(a, sole, ctx)).collect(),
                 },
                 None => Compiled::Unsupported(format!(
                     "native function `{native}` bound to udf.{name} is not registered"
@@ -1044,9 +1281,9 @@ fn compile_function(
     name: &str,
     args: &[Expression],
     sole: Option<&str>,
-    udf: UdfCtx<'_>,
+    ctx: CompileCtx<'_>,
 ) -> Compiled {
-    let c = |e| Box::new(compile(e, sole, udf));
+    let c = |e| Box::new(compile(e, sole, ctx));
     if args.len() == 1 {
         if name.eq_ignore_ascii_case("IS_DEFINED") {
             return Compiled::IsDefined(c(&args[0]));
@@ -1059,16 +1296,18 @@ fn compile_function(
         return Compiled::ArrayContains {
             arr: c(&args[0]),
             needle: c(&args[1]),
+            dialect: ctx.dialect,
         };
     }
     if name.eq_ignore_ascii_case("REGEXMATCH")
-        && let Some(compiled) = compile_regexmatch(args, sole, udf)
+        && let Some(compiled) = compile_regexmatch(args, sole, ctx)
     {
         return compiled;
     }
     Compiled::Call {
         name: name.to_string(),
-        args: args.iter().map(|a| compile(a, sole, udf)).collect(),
+        args: args.iter().map(|a| compile(a, sole, ctx)).collect(),
+        dialect: ctx.dialect,
     }
 }
 
@@ -1080,7 +1319,7 @@ fn compile_function(
 fn compile_regexmatch(
     args: &[Expression],
     sole: Option<&str>,
-    udf: UdfCtx<'_>,
+    ctx: CompileCtx<'_>,
 ) -> Option<Compiled> {
     let (subject, pattern, modifiers) = match args {
         [subject, pattern] => (subject, string_literal(pattern)?, None),
@@ -1092,7 +1331,7 @@ fn compile_regexmatch(
         _ => return None,
     };
     Some(Compiled::RegexMatch {
-        subject: Box::new(compile(subject, sole, udf)),
+        subject: Box::new(compile(subject, sole, ctx)),
         regex: crate::functions::regexmatch::compile_pattern(pattern, modifiers),
     })
 }
@@ -1130,7 +1369,12 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
         }
 
         Compiled::Unary { op, expr } => Ok(eval_unary(*op, eval_compiled(expr, env)?)),
-        Compiled::Binary { op, lhs, rhs } => eval_compiled_binary(*op, lhs, rhs, env),
+        Compiled::Binary {
+            op,
+            lhs,
+            rhs,
+            dialect,
+        } => eval_compiled_binary(*op, lhs, rhs, env, *dialect),
 
         Compiled::Object(fields) => {
             let mut doc = RawDocumentBuf::new();
@@ -1164,20 +1408,33 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
         }
 
         Compiled::PathGet { base, path } => get_path(eval_compiled(base, env)?, path),
-        Compiled::MultikeyEq { base, path, value } => {
+        Compiled::MultikeyEq {
+            base,
+            path,
+            value,
+            dialect,
+        } => {
             let resolved = get_path(eval_compiled(base, env)?, path)?;
             let needle = eval_compiled(value, env)?;
-            array_contains_value(resolved, needle)
+            array_contains_value(resolved, needle, *dialect)
         }
 
         Compiled::IsDefined(e) => Ok(bool_value(!eval_compiled(e, env)?.is_undefined())),
         Compiled::IsNull(e) => Ok(bool_value(is_null(&eval_compiled(e, env)?))),
-        Compiled::ArrayContains { arr, needle } => {
+        Compiled::ArrayContains {
+            arr,
+            needle,
+            dialect,
+        } => {
             let a = eval_compiled(arr, env)?;
             let n = eval_compiled(needle, env)?;
-            array_contains_value(a, n)
+            array_contains_value(a, n, *dialect)
         }
-        Compiled::MongoEq { base, value } => {
+        Compiled::MongoEq {
+            base,
+            value,
+            dialect,
+        } => {
             // `base = needle OR ARRAY_CONTAINS(base, needle)`, reusing the single
             // `base` read for both arms. Mirrors `eval_binary`'s `Or`
             // short-circuit exactly (deterministic eval → identical result).
@@ -1188,7 +1445,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             let eq = if b.is_undefined() || needle.is_undefined() {
                 None
             } else {
-                Some(raw_values_equal(&b, &needle)?)
+                Some(raw_values_equal(&b, &needle, *dialect)?)
             };
             if eq == Some(true) {
                 return Ok(bool_value(true));
@@ -1196,7 +1453,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             // The `ARRAY_CONTAINS` arm, exactly as the interpreter dispatches it:
             // `array_contains_value` deep-compares a document/array needle, where
             // the scalar-only `array_contains` would never match one.
-            let contains = array_contains_value(b, needle)?.as_bool();
+            let contains = array_contains_value(b, needle, *dialect)?.as_bool();
             Ok(RawValue::from_value(or3(eq, contains)))
         }
         Compiled::RegexMatch { subject, regex } => {
@@ -1219,7 +1476,11 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
                 }
             }
         }
-        Compiled::Call { name, args } => {
+        Compiled::Call {
+            name,
+            args,
+            dialect,
+        } => {
             if args.is_empty() && crate::functions::is_current_time(name) {
                 return current_time(name, env);
             }
@@ -1230,7 +1491,7 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             for a in args {
                 vals.push(eval_compiled(a, env)?.into_value()?);
             }
-            crate::functions::call(name, vals).map(RawValue::from_value)
+            crate::functions::call(name, vals, *dialect).map(RawValue::from_value)
         }
         Compiled::Udf { name, udf, args } => {
             // UDFs receive owned `Value` arguments, exactly like built-in scalar
@@ -1278,6 +1539,7 @@ fn eval_compiled_binary<'a>(
     lhs: &'a Compiled,
     rhs: &'a Compiled,
     env: &RowEnv<'a>,
+    dialect: Dialect,
 ) -> Result<RawValue<'a>> {
     match op {
         BinOp::And => {
@@ -1296,7 +1558,12 @@ fn eval_compiled_binary<'a>(
             let r = eval_compiled(rhs, env)?.as_bool();
             Ok(RawValue::from_value(or3(l, r)))
         }
-        _ => eval_binop(op, eval_compiled(lhs, env)?, eval_compiled(rhs, env)?),
+        _ => eval_binop(
+            op,
+            eval_compiled(lhs, env)?,
+            eval_compiled(rhs, env)?,
+            dialect,
+        ),
     }
 }
 
@@ -1311,13 +1578,17 @@ mod tests {
 
     fn owned_group_hash(v: &Bson) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
-        crate::eval::hash_group_value(&Value::Defined(v.clone()), &mut h);
+        crate::eval::hash_group_value(
+            &Value::Defined(v.clone()),
+            slate_ast::Dialect::Cosmos,
+            &mut h,
+        );
         h.finish()
     }
 
     fn raw_group_hash(r: RawBsonRef<'_>) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
-        hash_group_raw(r, &mut h).unwrap();
+        hash_group_raw(r, slate_ast::Dialect::Cosmos, &mut h).unwrap();
         h.finish()
     }
 
@@ -1349,6 +1620,242 @@ mod tests {
         );
     }
 
+    // ── raw_group_values_equal and the streaming hash, against decoding ──
+
+    /// `v` as a raw value, stored in a one-field document.
+    fn raw_of(v: &Bson) -> RawDocumentBuf {
+        RawDocumentBuf::try_from(&bson::doc! { "v": v.clone() }).unwrap()
+    }
+
+    fn field(doc: &RawDocumentBuf) -> RawBsonRef<'_> {
+        doc.get("v").unwrap().unwrap()
+    }
+
+    /// A raw document with exactly these fields, repeats included.
+    fn raw_doc(fields: Vec<(&str, RawBson)>) -> RawDocumentBuf {
+        let mut doc = RawDocumentBuf::new();
+        for (k, v) in fields {
+            doc.append(CString::try_from(k).unwrap(), v);
+        }
+        doc
+    }
+
+    fn decoded(doc: &RawDocumentBuf) -> Bson {
+        Bson::Document(Document::try_from(doc.as_ref()).unwrap())
+    }
+
+    /// Check the raw equality and hash of `a` and `b` against the decoded rule:
+    /// equality agrees with `group_values_equal`, and equal values hash alike.
+    fn assert_raw_agrees(a: &RawDocumentBuf, b: &RawDocumentBuf, want: bool) {
+        let (ra, rb) = (RawBsonRef::Document(a), RawBsonRef::Document(b));
+        let (oa, ob) = (decoded(a), decoded(b));
+        for dialect in [Dialect::Cosmos, Dialect::Mongo] {
+            let owned = crate::eval::group_values_equal(
+                &Value::Defined(oa.clone()),
+                &Value::Defined(ob.clone()),
+                dialect,
+            );
+            assert_eq!(owned, want, "decoded {oa:?} vs {ob:?}");
+            assert_eq!(
+                raw_group_values_equal(ra, rb, dialect).unwrap(),
+                want,
+                "raw {oa:?} vs {ob:?} ({dialect:?})"
+            );
+        }
+        assert_eq!(raw_group_hash(ra), owned_group_hash(&oa), "{oa:?}");
+        assert_eq!(raw_group_hash(rb), owned_group_hash(&ob), "{ob:?}");
+        if want {
+            assert_eq!(raw_group_hash(ra), raw_group_hash(rb), "{oa:?} vs {ob:?}");
+        }
+    }
+
+    /// Over every pair of samples, in both dialects, the raw equality gives the
+    /// answer decoding both values and comparing them gives.
+    #[test]
+    fn raw_group_equality_matches_owned_over_all_sample_pairs() {
+        let samples = crate::eval::tests::group_hash_samples();
+        let raws: Vec<_> = samples.iter().map(raw_of).collect();
+        for (a, ra) in samples.iter().zip(&raws) {
+            for (b, rb) in samples.iter().zip(&raws) {
+                for dialect in [Dialect::Cosmos, Dialect::Mongo] {
+                    let owned = crate::eval::group_values_equal(
+                        &Value::Defined(a.clone()),
+                        &Value::Defined(b.clone()),
+                        dialect,
+                    );
+                    let raw = raw_group_values_equal(field(ra), field(rb), dialect).unwrap();
+                    assert_eq!(raw, owned, "{a:?} vs {b:?} ({dialect:?})");
+                }
+            }
+        }
+    }
+
+    /// Until PR 2, the Mongo comparator answers exactly as the Cosmos one: a
+    /// reordered document is still equal under Mongo.
+    #[test]
+    fn mongo_comparator_matches_cosmos_for_now() {
+        let a = raw_of(&bson!({ "a": 1, "b": 2 }));
+        let b = raw_of(&bson!({ "b": 2, "a": 1 }));
+        assert!(raw_group_values_equal(field(&a), field(&b), Dialect::Mongo).unwrap());
+        let mut cosmos = std::hash::DefaultHasher::new();
+        let mut mongo = std::hash::DefaultHasher::new();
+        hash_group_raw(field(&a), Dialect::Cosmos, &mut cosmos).unwrap();
+        hash_group_raw(field(&a), Dialect::Mongo, &mut mongo).unwrap();
+        assert_eq!(cosmos.finish(), mongo.finish());
+    }
+
+    /// Nested documents, documents inside arrays and mixed numeric widths, in
+    /// either key order, compare and hash as their decoded forms do.
+    #[test]
+    fn raw_paths_walk_nested_documents_and_arrays() {
+        let cases = [
+            (
+                bson!({ "a": { "b": { "c": 1, "d": [1, 2] } }, "e": 1 }),
+                bson!({ "e": 1.0, "a": { "b": { "d": [1_i64, 2.0], "c": 1_i64 } } }),
+                true,
+            ),
+            (
+                bson!({ "xs": [{ "a": 1, "b": 2 }, { "c": 3 }] }),
+                bson!({ "xs": [{ "b": 2.0, "a": 1_i64 }, { "c": 3 }] }),
+                true,
+            ),
+            // Arrays stay ordered, even of documents.
+            (
+                bson!({ "xs": [{ "a": 1 }, { "c": 3 }] }),
+                bson!({ "xs": [{ "c": 3 }, { "a": 1 }] }),
+                false,
+            ),
+            (
+                bson!({ "a": { "b": 1 } }),
+                bson!({ "a": { "b": 1, "c": 2 } }),
+                false,
+            ),
+            (
+                bson!({ "a": { "b": 1 } }),
+                bson!({ "a": { "c": 1 } }),
+                false,
+            ),
+            (bson!({ "a": [1] }), bson!({ "a": { "0": 1 } }), false),
+        ];
+        for (a, b, want) in cases {
+            let (Bson::Document(a), Bson::Document(b)) = (a, b) else {
+                unreachable!()
+            };
+            let a = RawDocumentBuf::try_from(&a).unwrap();
+            let b = RawDocumentBuf::try_from(&b).unwrap();
+            assert_raw_agrees(&a, &b, want);
+        }
+    }
+
+    /// Documents wider than the inline key set (so it spills to a hash set)
+    /// compare and hash correctly in either key order.
+    #[test]
+    fn raw_paths_handle_documents_wider_than_the_inline_key_set() {
+        let keys: Vec<String> = (0..KEYSET_INLINE + 4).map(|i| format!("k{i}")).collect();
+        let forward = raw_doc(
+            keys.iter()
+                .enumerate()
+                .map(|(i, k)| (k.as_str(), RawBson::Int32(i as i32)))
+                .collect(),
+        );
+        let reversed = raw_doc(
+            keys.iter()
+                .enumerate()
+                .rev()
+                .map(|(i, k)| (k.as_str(), RawBson::Double(i as f64)))
+                .collect(),
+        );
+        assert_raw_agrees(&forward, &reversed, true);
+
+        let changed = raw_doc(
+            keys.iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    (
+                        k.as_str(),
+                        RawBson::Int32(if i == 0 { 99 } else { i as i32 }),
+                    )
+                })
+                .collect(),
+        );
+        assert_raw_agrees(&forward, &changed, false);
+
+        // A key repeated after the spill: decoding keeps the last value.
+        let mut fields: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), RawBson::Int32(i as i32)))
+            .collect();
+        fields.push(("k0", RawBson::Int32(99)));
+        let dup = raw_doc(fields);
+        assert_raw_agrees(&dup, &changed, true);
+        assert_raw_agrees(&dup, &forward, false);
+    }
+
+    /// A repeated key, at the top level, nested or inside an array element,
+    /// falls back to decoding, where the last occurrence wins.
+    #[test]
+    fn raw_paths_decode_documents_with_repeated_keys() {
+        let i = RawBson::Int32;
+        // {a:1, b:2, a:3} decodes to {a:3, b:2}.
+        let dup = raw_doc(vec![("a", i(1)), ("b", i(2)), ("a", i(3))]);
+        let last = raw_doc(vec![("a", i(3)), ("b", i(2))]);
+        let first = raw_doc(vec![("a", i(1)), ("b", i(2))]);
+        assert_raw_agrees(&dup, &last, true);
+        assert_raw_agrees(&dup, &first, false);
+        assert_raw_agrees(&dup, &dup, true);
+
+        // Nested one level down.
+        let nest = |d: &RawDocumentBuf| raw_doc(vec![("x", RawBson::Document(d.clone()))]);
+        assert_raw_agrees(&nest(&dup), &nest(&last), true);
+        assert_raw_agrees(&nest(&dup), &nest(&first), false);
+
+        // Inside an array element.
+        let in_array = |d: &RawDocumentBuf| {
+            let mut arr = RawArrayBuf::new();
+            arr.push(i(0));
+            arr.push(RawBson::Document(d.clone()));
+            raw_doc(vec![("xs", RawBson::Array(arr))])
+        };
+        assert_raw_agrees(&in_array(&dup), &in_array(&last), true);
+        assert_raw_agrees(&in_array(&dup), &in_array(&first), false);
+    }
+
+    #[test]
+    fn key_set_spots_repeats_inline_and_after_spilling() {
+        let keys: Vec<String> = (0..KEYSET_INLINE * 2).map(|i| format!("k{i}")).collect();
+        let mut set = KeySet::default();
+        for (n, k) in keys.iter().enumerate() {
+            assert!(set.insert(k), "{k} is new");
+            assert_eq!(set.len(), n + 1);
+            // Every key seen so far, inline or spilled, is a repeat.
+            assert!(!set.insert(&keys[0]));
+            assert!(!set.insert(k));
+            assert_eq!(set.len(), n + 1);
+        }
+    }
+
+    /// `compile` stores its dialect on every comparing node.
+    #[test]
+    fn compile_bakes_the_dialect_into_comparing_nodes() {
+        for dialect in [Dialect::Cosmos, Dialect::Mongo] {
+            let eq = compile(&parse_expr("c.a = 1"), Some("c"), CompileCtx::new(dialect));
+            assert!(
+                matches!(eq, Compiled::Binary { dialect: d, .. } if d == dialect),
+                "`=` lost the {dialect:?} dialect"
+            );
+            let contains = compile(
+                &parse_expr("ARRAY_CONTAINS(c.a, 1)"),
+                Some("c"),
+                CompileCtx::new(dialect),
+            );
+            assert!(
+                matches!(contains, Compiled::ArrayContains { dialect: d, .. } if d == dialect),
+                "ARRAY_CONTAINS lost the {dialect:?} dialect"
+            );
+        }
+    }
+
     fn parse_expr(src: &str) -> Expression {
         let q = slate_sql::parse(&format!("SELECT VALUE {src} FROM c")).unwrap();
         let SelectClause::Value(e) = q.select else {
@@ -1365,15 +1872,23 @@ mod tests {
 
         let params = Document::new();
         let binds = [("c", doc)];
-        let owned = owned_eval(&expr, &Env::new(&binds, &params)).unwrap();
+        let owned = owned_eval(
+            &expr,
+            &Env::new(&binds, &params, slate_ast::Dialect::Cosmos),
+        )
+        .unwrap();
 
         let raw_doc = RawDocumentBuf::try_from(doc.as_document().unwrap()).unwrap();
         let cref = RawBsonRef::Document(&raw_doc);
         let rbinds = [("c", cref)];
-        let raw = eval(&expr, &RowEnv::new(&rbinds, None))
-            .unwrap()
-            .into_value()
-            .unwrap();
+        let raw = eval(
+            &expr,
+            &RowEnv::new(&rbinds, None),
+            slate_ast::Dialect::Cosmos,
+        )
+        .unwrap()
+        .into_value()
+        .unwrap();
 
         assert_eq!(owned, raw, "raw/owned disagree on `{src}`");
 
@@ -1381,7 +1896,7 @@ mod tests {
         // single-binding fast path (`sole = Some("c")`, exercising `Row`/
         // `RowField`) and the generic name-lookup path (`sole = None`).
         for sole in [Some("c"), None] {
-            let prog = compile(&expr, sole, UdfCtx::default());
+            let prog = compile(&expr, sole, CompileCtx::new(slate_ast::Dialect::Cosmos));
             let compiled = eval_compiled(&prog, &RowEnv::new(&rbinds, None))
                 .unwrap()
                 .into_value()
@@ -1575,7 +2090,11 @@ mod tests {
         let raw_doc = RawDocumentBuf::try_from(doc.as_document().unwrap()).unwrap();
         let rbinds = [("c", RawBsonRef::Document(&raw_doc))];
         let run = |src: &str| {
-            let prog = compile(&parse_expr(src), Some("c"), UdfCtx::default());
+            let prog = compile(
+                &parse_expr(src),
+                Some("c"),
+                CompileCtx::new(slate_ast::Dialect::Cosmos),
+            );
             eval_compiled(&prog, &RowEnv::new(&rbinds, None))
                 .unwrap()
                 .into_value()
@@ -1611,7 +2130,13 @@ mod tests {
     /// path and its behaviour (an arity error stays an error).
     #[test]
     fn regexmatch_lowering() {
-        let compiled = |src: &str| compile(&parse_expr(src), Some("c"), UdfCtx::default());
+        let compiled = |src: &str| {
+            compile(
+                &parse_expr(src),
+                Some("c"),
+                CompileCtx::new(slate_ast::Dialect::Cosmos),
+            )
+        };
 
         assert!(matches!(
             compiled(r#"REGEXMATCH(c.name, "^a")"#),
@@ -1662,7 +2187,11 @@ mod tests {
                 name: "REGEXMATCH".into(),
                 args: vec![parse_expr("c.name"), pattern],
             };
-            let prog = compile(&call, Some("c"), UdfCtx::default());
+            let prog = compile(
+                &call,
+                Some("c"),
+                CompileCtx::new(slate_ast::Dialect::Cosmos),
+            );
             assert!(matches!(prog, Compiled::RegexMatch { regex: Ok(_), .. }));
             let got = eval_compiled(&prog, &RowEnv::new(&rbinds, None))
                 .unwrap()
@@ -1698,21 +2227,32 @@ mod tests {
 
         // No source → undefined.
         assert!(
-            eval(&expr, &RowEnv::new(&rbinds, None))
-                .unwrap()
-                .is_undefined()
+            eval(
+                &expr,
+                &RowEnv::new(&rbinds, None),
+                slate_ast::Dialect::Cosmos
+            )
+            .unwrap()
+            .is_undefined()
         );
 
         // Injected source → consecutive draws, via the interpreter…
         let env = RowEnv::new(&rbinds, None).with_rng(Some(&source));
         for want in seq {
-            let got = eval(&expr, &env).unwrap().into_value().unwrap();
+            let got = eval(&expr, &env, slate_ast::Dialect::Cosmos)
+                .unwrap()
+                .into_value()
+                .unwrap();
             assert_eq!(got, Value::Defined(bson::Bson::Double(want)));
         }
 
         // …and via the compiled path (rewind the source first).
         idx.set(0);
-        let prog = compile(&expr, Some("c"), UdfCtx::default());
+        let prog = compile(
+            &expr,
+            Some("c"),
+            CompileCtx::new(slate_ast::Dialect::Cosmos),
+        );
         let got = eval_compiled(&prog, &env).unwrap().into_value().unwrap();
         assert_eq!(got, Value::Defined(bson::Bson::Double(seq[0])));
     }

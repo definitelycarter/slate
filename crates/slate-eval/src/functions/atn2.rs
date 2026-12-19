@@ -18,7 +18,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{approx, call, def};
+    use super::super::{approx, call_cosmos as call, def};
 
     #[test]
     fn cosmos_examples() {

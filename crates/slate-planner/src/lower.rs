@@ -24,7 +24,9 @@ use slate_ast::{
     SubqueryKind,
 };
 
-use crate::plan::{AggregateExpr, CollectionRef, GroupKey, Node, Plan, RowBinding, VectorMetric};
+use crate::plan::{
+    AggregateExpr, CollectionRef, DistinctMode, GroupKey, Node, Plan, RowBinding, VectorMetric,
+};
 use crate::sargable::{CollectionMeta, plan_source, scan};
 use crate::validate::{contains_aggregate, is_aggregate_name};
 
@@ -451,7 +453,7 @@ pub(crate) fn lower_query(
                 if distinct {
                     node = Node::Distinct {
                         source: Box::new(node),
-                        flatten: false,
+                        mode: DistinctMode::Values,
                     };
                 }
                 return node;
@@ -481,7 +483,7 @@ pub(crate) fn lower_query(
     if distinct {
         node = Node::Distinct {
             source: Box::new(node),
-            flatten: false,
+            mode: DistinctMode::Values,
         };
     }
 

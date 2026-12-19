@@ -202,7 +202,7 @@ where
 {
     let plan = query_plan(cf, collection, sql, params.as_deref(), txn)?;
     let env = txn
-        .exec_env(params, limits)
+        .exec_env(slate_ast::Dialect::Cosmos, params, limits)
         .with_udf_bindings(txn.udf_bindings(cf, collection));
     Ok(Cursor::new(txn.engine_txn(), plan, env))
 }
@@ -294,7 +294,7 @@ impl<P: Serialize> QueryBuilder<'_, P> {
         S: Store,
     {
         let (plan, params) = self.lower(txn)?;
-        super::exec::analyze_plan(plan, params, txn)
+        super::exec::analyze_plan(plan, slate_ast::Dialect::Cosmos, params, txn)
     }
 }
 

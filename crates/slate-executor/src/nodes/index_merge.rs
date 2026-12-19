@@ -163,7 +163,9 @@ mod tests {
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
         });
-        Executor::new(&txn).execute_collect(plan).unwrap()
+        Executor::new(&txn, slate_ast::Dialect::Cosmos)
+            .execute_collect(plan)
+            .unwrap()
     }
 
     fn id(s: &str) -> RawBson {

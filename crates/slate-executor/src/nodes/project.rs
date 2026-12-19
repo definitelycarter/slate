@@ -32,7 +32,7 @@ pub(crate) fn execute<'a>(
 
     // Otherwise compile the projection once; the per-row closure evaluates the
     // resolved form (see `raweval::compile`).
-    let program = raweval::compile(&expr, sole_alias(&binding), env.udf_ctx());
+    let program = raweval::compile(&expr, sole_alias(&binding), env.compile_ctx());
     Box::new(source.map(move |item| project_row(item, &binding, &program, &env)))
 }
 
@@ -79,7 +79,7 @@ mod tests {
             sv(expr_src),
             RowBinding::Env,
             bind_c(docs),
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         ))
         .unwrap()
     }
@@ -130,7 +130,7 @@ mod tests {
             sv("c"),
             RowBinding::Alias("c".into()),
             values::execute(people()),
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         ))
         .unwrap();
         assert_eq!(out, people());
@@ -143,7 +143,7 @@ mod tests {
             sv("c.name"),
             RowBinding::Alias("c".into()),
             values::execute(people()),
-            crate::ExecEnv::new(),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos),
         ))
         .unwrap();
         assert_eq!(
@@ -184,7 +184,7 @@ mod tests {
             sv("udf.double(c.age)"),
             RowBinding::Env,
             bind_c(people()),
-            crate::ExecEnv::new()
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos)
                 .with_udf(Some(&bag))
                 .with_udf_bindings(bound("double", "double")),
         ))
@@ -202,7 +202,7 @@ mod tests {
             sv("udf.missing(c.age)"),
             RowBinding::Env,
             bind_c(people()),
-            crate::ExecEnv::new().with_udf(Some(&bag)),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos).with_udf(Some(&bag)),
         ))
         .unwrap_err();
         assert!(
@@ -220,7 +220,7 @@ mod tests {
             sv("udf.tax(c.age)"),
             RowBinding::Env,
             bind_c(people()),
-            crate::ExecEnv::new()
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos)
                 .with_udf(Some(&bag))
                 .with_udf_bindings(bound("tax", "compute_tax")),
         ))
@@ -247,7 +247,7 @@ mod tests {
             sv("udf.boom(c.age)"),
             RowBinding::Env,
             bind_c(people()),
-            crate::ExecEnv::new()
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos)
                 .with_udf(Some(&bag))
                 .with_udf_bindings(bound("boom", "boom")),
         ))
