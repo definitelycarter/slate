@@ -12,18 +12,28 @@ use bson::{Bson, Document};
 
 use crate::error::Result;
 use crate::value::Value;
-use slate_ast::{BinOp, Expression, Literal, UnaryOp};
+use slate_ast::{BinOp, Dialect, Expression, Literal, UnaryOp};
 
 /// The bindings visible to an expression: alias → bound document/value, plus
-/// query parameters (`@name`).
+/// query parameters (`@name`) and the [`Dialect`] whose rule `=` and the
+/// value-comparing functions use.
 pub struct Env<'a> {
     bindings: &'a [(&'a str, &'a Bson)],
     params: &'a Document,
+    dialect: Dialect,
 }
 
 impl<'a> Env<'a> {
-    pub fn new(bindings: &'a [(&'a str, &'a Bson)], params: &'a Document) -> Self {
-        Self { bindings, params }
+    pub fn new(
+        bindings: &'a [(&'a str, &'a Bson)],
+        params: &'a Document,
+        dialect: Dialect,
+    ) -> Self {
+        Self {
+            bindings,
+            params,
+            dialect,
+        }
     }
 
     fn lookup(&self, name: &str) -> Value {
@@ -89,7 +99,7 @@ pub fn eval(expr: &Expression, env: &Env) -> Result<Value> {
             _ => {
                 let l = eval(lhs, env)?;
                 let r = eval(rhs, env)?;
-                Ok(eval_binop(*op, l, r))
+                Ok(eval_binop(*op, l, r, env.dialect))
             }
         },
 
@@ -98,7 +108,7 @@ pub fn eval(expr: &Expression, env: &Env) -> Result<Value> {
             for a in args {
                 vals.push(eval(a, env)?);
             }
-            crate::functions::call(name, vals)
+            crate::functions::call(name, vals, env.dialect)
         }
 
         Expression::Object(fields) => {
@@ -137,7 +147,7 @@ pub fn eval(expr: &Expression, env: &Env) -> Result<Value> {
         } => {
             let segments: Vec<&str> = index_path.split('.').filter(|s| *s != "[]").collect();
             let resolved = path_get(eval(base, env)?, &segments);
-            Ok(array_membership(resolved, eval(value, env)?))
+            Ok(array_membership(resolved, eval(value, env)?, env.dialect))
         }
     }
 }
@@ -195,13 +205,13 @@ fn path_get(base: Value, segments: &[&str]) -> Value {
 /// Array membership (owned twin of `raweval`'s `array_contains_value`): true
 /// when the defined array contains an element equal to `needle` under
 /// [`values_equal`]. Non-array → undefined.
-fn array_membership(arr: Value, needle: Value) -> Value {
+fn array_membership(arr: Value, needle: Value, dialect: Dialect) -> Value {
     let Value::Defined(needle) = needle else {
         return Value::Undefined;
     };
     match arr {
         Value::Defined(Bson::Array(items)) => Value::Defined(Bson::Boolean(
-            items.iter().any(|e| values_equal(e, &needle)),
+            items.iter().any(|e| values_equal(e, &needle, dialect)),
         )),
         _ => Value::Undefined,
     }
@@ -249,15 +259,15 @@ fn eval_unary(op: UnaryOp, v: Value) -> Value {
 
 // ── Binary (comparison + arithmetic) ────────────────────────────
 
-fn eval_binop(op: BinOp, l: Value, r: Value) -> Value {
+fn eval_binop(op: BinOp, l: Value, r: Value, dialect: Dialect) -> Value {
     let (lb, rb) = match (l, r) {
         (Value::Defined(a), Value::Defined(b)) => (a, b),
         _ => return Value::Undefined,
     };
 
     match op {
-        BinOp::Eq => Value::Defined(Bson::Boolean(values_equal(&lb, &rb))),
-        BinOp::Neq => Value::Defined(Bson::Boolean(!values_equal(&lb, &rb))),
+        BinOp::Eq => Value::Defined(Bson::Boolean(values_equal(&lb, &rb, dialect))),
+        BinOp::Neq => Value::Defined(Bson::Boolean(!values_equal(&lb, &rb, dialect))),
         BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => match compare_values(&lb, &rb) {
             Some(o) => Value::Defined(Bson::Boolean(cmp_pred(op, o))),
             None => Value::Undefined,
@@ -289,53 +299,67 @@ pub fn compare_values(a: &Bson, b: &Bson) -> Option<Ordering> {
     compare_scalar(&scalar_of_bson(a)?, &scalar_of_bson(b)?)
 }
 
-/// Value equality for `=` / `!=`: two defined values are equal when they hold
-/// the same value.
+/// Value equality for `=` / `!=` under `dialect`: two defined values are equal
+/// when they hold the same value.
 ///
 /// - Scalars compare by the shared [`compare_scalar`] rule, so numbers coerce
 ///   (`1 = 1.0`), and `NaN` equals nothing, itself included.
 /// - Arrays are equal when they have the same length and equal elements in the
 ///   same order.
 /// - Documents are equal when they have the same keys with equal values; key
-///   order doesn't matter (JSON objects are unordered, as in Cosmos).
+///   order doesn't matter (JSON objects are unordered, as in Cosmos). This is
+///   the [`Dialect::Cosmos`] rule, which [`Dialect::Mongo`] also uses for now
+///   (see [`deep_equal`]).
 /// - Other BSON types (`ObjectId`, binary, timestamp, regex, …) are equal when
 ///   they are the same BSON value.
 ///
 /// Values of different types are never equal. This is equality only: `<`, `>`
 /// and the sort order are unchanged (arrays and documents still aren't
 /// order-comparable in `WHERE`).
-pub fn values_equal(a: &Bson, b: &Bson) -> bool {
-    deep_equal(a, b, false)
+pub fn values_equal(a: &Bson, b: &Bson, dialect: Dialect) -> bool {
+    deep_equal(a, b, false, dialect)
 }
 
-/// Value equality for `GROUP BY` keys: [`values_equal`], except that `NaN`
-/// equals `NaN` (all `NaN`s form one group, matching the sort order) and
-/// undefined equals undefined.
-pub fn group_values_equal(a: &Value, b: &Value) -> bool {
+/// Value equality for `GROUP BY` keys under `dialect`: [`values_equal`],
+/// except that `NaN` equals `NaN` (all `NaN`s form one group, matching the sort
+/// order) and undefined equals undefined.
+pub fn group_values_equal(a: &Value, b: &Value, dialect: Dialect) -> bool {
     match (a, b) {
         (Value::Undefined, Value::Undefined) => true,
-        (Value::Defined(x), Value::Defined(y)) => deep_equal(x, y, true),
+        (Value::Defined(x), Value::Defined(y)) => deep_equal(x, y, true, dialect),
         _ => false,
     }
 }
 
-/// The deep equality behind [`values_equal`] and [`group_values_equal`].
+/// The deep equality behind [`values_equal`] and [`group_values_equal`]: the
+/// single comparator entry point, parameterized by the query's [`Dialect`].
 /// `nan_equal` says whether `NaN` equals `NaN` (grouping) or nothing (`=`).
-fn deep_equal(a: &Bson, b: &Bson, nan_equal: bool) -> bool {
+pub fn deep_equal(a: &Bson, b: &Bson, nan_equal: bool, dialect: Dialect) -> bool {
+    match dialect {
+        Dialect::Cosmos => unordered_equal(a, b, nan_equal),
+        // PR 2: ordered comparison — Mongo compares document fields pairwise
+        // in stored order. Until then it shares the Cosmos rule.
+        Dialect::Mongo => unordered_equal(a, b, nan_equal),
+    }
+}
+
+/// The [`Dialect::Cosmos`] comparator: documents compare by key regardless of
+/// order, arrays in order, numbers by value.
+fn unordered_equal(a: &Bson, b: &Bson, nan_equal: bool) -> bool {
     match (a, b) {
         (Bson::Array(x), Bson::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| deep_equal(p, q, nan_equal))
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|(p, q)| unordered_equal(p, q, nan_equal))
         }
         (Bson::Document(x), Bson::Document(y)) => {
             x.len() == y.len()
                 && y.iter()
-                    .all(|(k, v)| x.get(k).is_some_and(|xv| deep_equal(xv, v, nan_equal)))
+                    .all(|(k, v)| x.get(k).is_some_and(|xv| unordered_equal(xv, v, nan_equal)))
         }
         _ => match (scalar_of_bson(a), scalar_of_bson(b)) {
-            (Some(Scalar::Num(x)), Some(Scalar::Num(y))) if nan_equal => {
-                order_f64(num_f64(&x), num_f64(&y)) == Ordering::Equal
-            }
-            (Some(x), Some(y)) => compare_scalar(&x, &y) == Some(Ordering::Equal),
+            (Some(x), Some(y)) => scalars_equal(&x, &y, nan_equal),
             // Neither is a scalar, array or document pair: an `ObjectId`,
             // binary, timestamp, … — equal when it's the same BSON value. A
             // mismatched pair (array vs document, `ObjectId` vs binary) is
@@ -344,6 +368,18 @@ fn deep_equal(a: &Bson, b: &Bson, nan_equal: bool) -> bool {
             // A scalar never equals a non-scalar.
             _ => false,
         },
+    }
+}
+
+/// Scalar equality, shared by the owned comparator and its raw twin
+/// ([`crate::raweval::raw_group_values_equal`]): the [`compare_scalar`] rule,
+/// except that with `nan_equal` two `NaN`s are equal.
+pub(crate) fn scalars_equal(x: &Scalar, y: &Scalar, nan_equal: bool) -> bool {
+    match (x, y) {
+        (Scalar::Num(x), Scalar::Num(y)) if nan_equal => {
+            order_f64(num_f64(x), num_f64(y)) == Ordering::Equal
+        }
+        _ => compare_scalar(x, y) == Some(Ordering::Equal),
     }
 }
 
@@ -398,10 +434,17 @@ pub(crate) mod group_tag {
 ///
 /// [`crate::raweval::hash_group_raw`] is the twin over raw BSON; a raw value
 /// and its decoded form hash the same.
-pub fn hash_group_value<H: Hasher>(v: &Value, state: &mut H) {
-    match v {
-        Value::Undefined => state.write_u8(group_tag::UNDEFINED),
-        Value::Defined(b) => hash_group_bson(b, state),
+///
+/// The hash follows `dialect`'s comparator, like [`group_values_equal`]; both
+/// dialects use the order-insensitive document hash for now (PR 2: ordered
+/// comparison).
+pub fn hash_group_value<H: Hasher>(v: &Value, dialect: Dialect, state: &mut H) {
+    match dialect {
+        // PR 2: ordered comparison — Mongo will hash document fields in order.
+        Dialect::Cosmos | Dialect::Mongo => match v {
+            Value::Undefined => state.write_u8(group_tag::UNDEFINED),
+            Value::Defined(b) => hash_group_bson(b, state),
+        },
     }
 }
 
@@ -481,16 +524,29 @@ pub(crate) fn hash_group_scalar<H: Hasher>(s: &Scalar, state: &mut H) {
 /// `Document` has unique keys, so two documents equal under
 /// [`group_values_equal`] have the same fields and the same sum.
 pub(crate) fn hash_group_document<H: Hasher>(doc: &Document, state: &mut H) {
-    state.write_u8(group_tag::DOCUMENT);
     let mut sum = 0_u64;
     for (key, value) in doc {
-        let mut field = std::hash::DefaultHasher::new();
-        key.hash(&mut field);
+        let mut field = field_hasher(key);
         hash_group_bson(value, &mut field);
         sum = sum.wrapping_add(field.finish());
     }
+    finish_group_document(sum, doc.len(), state);
+}
+
+/// The hasher one document field is hashed into, already fed its key. Each
+/// field is hashed on its own so the fields can be combined in any order (see
+/// [`hash_group_document`]); the raw twin streams the same steps.
+pub(crate) fn field_hasher(key: &str) -> std::hash::DefaultHasher {
+    let mut field = std::hash::DefaultHasher::new();
+    key.hash(&mut field);
+    field
+}
+
+/// Write a document's combined field hashes (`sum`) and field count.
+pub(crate) fn finish_group_document<H: Hasher>(sum: u64, len: usize, state: &mut H) {
+    state.write_u8(group_tag::DOCUMENT);
     state.write_u64(sum);
-    state.write_usize(doc.len());
+    state.write_usize(len);
 }
 
 pub(crate) fn hash_group_str<H: Hasher>(tag: u8, s: &str, state: &mut H) {
@@ -751,7 +807,7 @@ pub(crate) mod tests {
     fn eval_with(expr: &Expression, alias: &str, doc: &Bson) -> Value {
         let params = Document::new();
         let binds = [(alias, doc)];
-        let env = Env::new(&binds, &params);
+        let env = Env::new(&binds, &params, slate_ast::Dialect::Cosmos);
         eval(expr, &env).unwrap()
     }
 
@@ -1042,15 +1098,20 @@ pub(crate) mod tests {
                 bytes: vec![b],
             })
         };
-        assert!(values_equal(&oid(1), &oid(1)));
-        assert!(!values_equal(&oid(1), &oid(2)));
-        assert!(values_equal(&bin(1), &bin(1)));
-        assert!(!values_equal(&bin(1), &bin(2)));
-        assert!(!values_equal(&oid(1), &bin(1)));
-        assert!(!values_equal(&oid(1), &Bson::String("x".into())));
+        assert!(values_equal(&oid(1), &oid(1), slate_ast::Dialect::Cosmos));
+        assert!(!values_equal(&oid(1), &oid(2), slate_ast::Dialect::Cosmos));
+        assert!(values_equal(&bin(1), &bin(1), slate_ast::Dialect::Cosmos));
+        assert!(!values_equal(&bin(1), &bin(2), slate_ast::Dialect::Cosmos));
+        assert!(!values_equal(&oid(1), &bin(1), slate_ast::Dialect::Cosmos));
+        assert!(!values_equal(
+            &oid(1),
+            &Bson::String("x".into()),
+            slate_ast::Dialect::Cosmos
+        ));
         assert!(values_equal(
             &Bson::Array(vec![oid(1)]),
-            &Bson::Array(vec![oid(1)])
+            &Bson::Array(vec![oid(1)]),
+            slate_ast::Dialect::Cosmos
         ));
         // Still not order-comparable.
         assert_eq!(compare_values(&oid(1), &oid(1)), None);
@@ -1059,7 +1120,7 @@ pub(crate) mod tests {
     #[test]
     fn eq_keeps_nan_unequal_inside_arrays() {
         let nans = Bson::Array(vec![Bson::Double(f64::NAN)]);
-        assert!(!values_equal(&nans, &nans));
+        assert!(!values_equal(&nans, &nans, slate_ast::Dialect::Cosmos));
     }
 
     #[test]
@@ -1071,39 +1132,77 @@ pub(crate) mod tests {
         // Distinct arrays, documents and ObjectIds are different groups.
         assert!(!group_values_equal(
             &arr(vec![Bson::Int32(1)]),
-            &arr(vec![Bson::Int32(2)])
+            &arr(vec![Bson::Int32(2)]),
+            slate_ast::Dialect::Cosmos
         ));
         assert!(!group_values_equal(
             &Value::Defined(Bson::Document(doc! { "a": 1 })),
-            &Value::Defined(Bson::Document(doc! { "a": 2 }))
+            &Value::Defined(Bson::Document(doc! { "a": 2 })),
+            slate_ast::Dialect::Cosmos
         ));
         let oid = |b: u8| Value::Defined(Bson::ObjectId(bson::oid::ObjectId::from_bytes([b; 12])));
-        assert!(!group_values_equal(&oid(1), &oid(2)));
-        assert!(group_values_equal(&oid(3), &oid(3)));
+        assert!(!group_values_equal(
+            &oid(1),
+            &oid(2),
+            slate_ast::Dialect::Cosmos
+        ));
+        assert!(group_values_equal(
+            &oid(3),
+            &oid(3),
+            slate_ast::Dialect::Cosmos
+        ));
         // Equal values group, numbers coercing at any depth.
-        assert!(group_values_equal(&d(1_i32), &d(1.0)));
+        assert!(group_values_equal(
+            &d(1_i32),
+            &d(1.0),
+            slate_ast::Dialect::Cosmos
+        ));
         assert!(group_values_equal(
             &arr(vec![Bson::Int32(1)]),
-            &arr(vec![Bson::Double(1.0)])
+            &arr(vec![Bson::Double(1.0)]),
+            slate_ast::Dialect::Cosmos
         ));
         assert!(group_values_equal(
             &Value::Defined(Bson::Document(doc! { "a": 1, "b": 2 })),
-            &Value::Defined(Bson::Document(doc! { "b": 2_i64, "a": 1.0 }))
+            &Value::Defined(Bson::Document(doc! { "b": 2_i64, "a": 1.0 })),
+            slate_ast::Dialect::Cosmos
         ));
         // NaN groups with NaN (unlike `=`), at any depth; undefined with undefined.
-        assert!(group_values_equal(&d(f64::NAN), &d(-f64::NAN)));
+        assert!(group_values_equal(
+            &d(f64::NAN),
+            &d(-f64::NAN),
+            slate_ast::Dialect::Cosmos
+        ));
         assert!(group_values_equal(
             &arr(vec![Bson::Double(f64::NAN)]),
-            &arr(vec![Bson::Double(f64::NAN)])
+            &arr(vec![Bson::Double(f64::NAN)]),
+            slate_ast::Dialect::Cosmos
         ));
-        assert!(!group_values_equal(&d(f64::NAN), &d(0.0)));
-        assert!(group_values_equal(&Value::Undefined, &Value::Undefined));
-        assert!(!group_values_equal(&Value::Undefined, &d(Bson::Null)));
+        assert!(!group_values_equal(
+            &d(f64::NAN),
+            &d(0.0),
+            slate_ast::Dialect::Cosmos
+        ));
+        assert!(group_values_equal(
+            &Value::Undefined,
+            &Value::Undefined,
+            slate_ast::Dialect::Cosmos
+        ));
+        assert!(!group_values_equal(
+            &Value::Undefined,
+            &d(Bson::Null),
+            slate_ast::Dialect::Cosmos
+        ));
         // Different types never group.
-        assert!(!group_values_equal(&d(1), &d("1")));
+        assert!(!group_values_equal(
+            &d(1),
+            &d("1"),
+            slate_ast::Dialect::Cosmos
+        ));
         assert!(!group_values_equal(
             &arr(vec![]),
-            &Value::Defined(Bson::Document(doc! {}))
+            &Value::Defined(Bson::Document(doc! {})),
+            slate_ast::Dialect::Cosmos
         ));
     }
 
@@ -1231,7 +1330,7 @@ pub(crate) mod tests {
 
     fn group_hash(v: &Value) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
-        hash_group_value(v, &mut h);
+        hash_group_value(v, slate_ast::Dialect::Cosmos, &mut h);
         h.finish()
     }
 
@@ -1246,7 +1345,7 @@ pub(crate) mod tests {
         let mut equal_pairs = 0;
         for a in &vals {
             for b in &vals {
-                if group_values_equal(a, b) {
+                if group_values_equal(a, b, slate_ast::Dialect::Cosmos) {
                     equal_pairs += 1;
                     assert_eq!(group_hash(a), group_hash(b), "{a:?} == {b:?}");
                 }
@@ -1280,7 +1379,7 @@ pub(crate) mod tests {
             (Bson::Array(vec![dec("1")]), bson!([1])),
         ] {
             assert!(
-                group_values_equal(&d(a.clone()), &d(b.clone())),
+                group_values_equal(&d(a.clone()), &d(b.clone()), slate_ast::Dialect::Cosmos),
                 "{a:?} {b:?}"
             );
             assert_eq!(group_hash(&d(a)), group_hash(&d(b)));

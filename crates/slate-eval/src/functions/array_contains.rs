@@ -7,13 +7,14 @@
 //! non-array first argument yields `Undefined`.
 
 use bson::Bson;
+use slate_ast::Dialect;
 
 use crate::error::Result;
 use crate::value::Value;
 
 use super::arity_2_or_3;
 
-pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
+pub(super) fn eval(name: &str, args: Vec<Value>, dialect: Dialect) -> Result<Value> {
     arity_2_or_3(name, &args)?;
     let partial = match args.get(2) {
         None => false,
@@ -24,9 +25,9 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
         (Value::Defined(Bson::Array(arr)), Value::Defined(needle)) => {
             let found = arr.iter().any(|e| {
                 if partial {
-                    contains_subset(e, needle)
+                    contains_subset(e, needle, dialect)
                 } else {
-                    crate::eval::values_equal(e, needle)
+                    crate::eval::values_equal(e, needle, dialect)
                 }
             });
             Value::Defined(Bson::Boolean(found))
@@ -37,18 +38,18 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 
 /// Partial (subset) match: every field of `needle` is present in `elem` with a
 /// matching value, recursing into nested objects. Non-objects compare by value.
-fn contains_subset(elem: &Bson, needle: &Bson) -> bool {
+fn contains_subset(elem: &Bson, needle: &Bson, dialect: Dialect) -> bool {
     match (elem, needle) {
         (Bson::Document(e), Bson::Document(n)) => n
             .iter()
-            .all(|(k, v)| e.get(k).is_some_and(|ev| contains_subset(ev, v))),
-        _ => crate::eval::values_equal(elem, needle),
+            .all(|(k, v)| e.get(k).is_some_and(|ev| contains_subset(ev, v, dialect))),
+        _ => crate::eval::values_equal(elem, needle, dialect),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use crate::value::Value;
     use bson::{Bson, doc};
 

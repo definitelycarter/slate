@@ -107,7 +107,7 @@ fn push_json_string(out: &mut String, s: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
 
     #[test]
     fn cosmos_doc_example() {

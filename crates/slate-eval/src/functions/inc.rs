@@ -62,7 +62,7 @@ fn int64_sum(a: i64, b: i64) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use crate::value::Value;
     use bson::Bson;
 

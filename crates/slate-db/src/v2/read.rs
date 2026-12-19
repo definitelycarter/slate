@@ -174,7 +174,7 @@ where
 {
     let plan = find_plan(cf, collection, filter, options, txn)?;
     let env = txn
-        .exec_env(None, limits)
+        .exec_env(slate_ast::Dialect::Mongo, None, limits)
         .with_udf_bindings(txn.udf_bindings(cf, collection));
     Ok(Cursor::new(txn.engine_txn(), plan, env))
 }
@@ -246,7 +246,7 @@ impl<F: Serialize> FindBuilder<'_, F> {
     /// (`EXPLAIN ANALYZE`). Like [`explain`](Self::explain), the only way to get
     /// it for a `find`.
     pub fn analyze<S: Store>(&self, txn: &Transaction<'_, S>) -> Result<String, DbError> {
-        super::exec::analyze_plan(self.build_plan(txn)?, None, txn)
+        super::exec::analyze_plan(self.build_plan(txn)?, slate_ast::Dialect::Mongo, None, txn)
     }
 
     /// Reactive terminals are **filter-only**: a `find` reshaped with

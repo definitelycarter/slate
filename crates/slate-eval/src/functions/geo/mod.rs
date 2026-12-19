@@ -194,7 +194,7 @@ fn read_ring(b: &Bson) -> Result<Vec<Coord>, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use super::*;
     use crate::value::Value;
     use bson::doc;

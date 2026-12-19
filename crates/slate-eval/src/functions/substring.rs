@@ -38,7 +38,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
 
     #[test]
     fn huge_start_and_length_do_not_overflow() {

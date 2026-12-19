@@ -292,7 +292,7 @@ fn array_valued_field_unions_the_element_scan_or_scans() {
         explain(&db, rawdoc! { "s": re("^ab", "") }),
         "Project c\n  Filter REGEXMATCH(c.s, \"^ab\") OR ARRAY_ANY_REGEXMATCH(c.s, \"^ab\")\n    \
          KeyLookup default_cf.t\n      IndexMerge OR\n        \
-         IndexScan default_cf.t.s starts with \"ab\" forward\n        Distinct\n          \
+         IndexScan default_cf.t.s starts with \"ab\" forward\n        Distinct (ids)\n          \
          IndexScan default_cf.t.s.[] starts with \"ab\" forward"
     );
 
@@ -308,7 +308,7 @@ fn array_valued_field_unions_the_element_scan_or_scans() {
     assert_eq!(
         explain(&db, rawdoc! { "s.[]": re("^ab", "") }),
         "Project c\n  Filter ARRAY_ANY_REGEXMATCH(c.s, \"^ab\")\n    KeyLookup default_cf.t\n      \
-         Distinct\n        IndexScan default_cf.t.s.[] starts with \"ab\" forward"
+         Distinct (ids)\n        IndexScan default_cf.t.s.[] starts with \"ab\" forward"
     );
 }
 
@@ -525,7 +525,7 @@ fn array_valued_field_unions_the_element_range_or_scans() {
     assert_eq!(
         explain(&db, rawdoc! { "n": { "$gt": 10 } }),
         "Project c\n  Filter (c.n > 10) OR ARRAY_ANY_GT(c.n, 10)\n    KeyLookup default_cf.t\n      \
-         IndexMerge OR\n        IndexScan default_cf.t.n > 10 forward\n        Distinct\n          \
+         IndexMerge OR\n        IndexScan default_cf.t.n > 10 forward\n        Distinct (ids)\n          \
          IndexScan default_cf.t.n.[] > 10 forward"
     );
 
@@ -538,7 +538,7 @@ fn array_valued_field_unions_the_element_range_or_scans() {
     let db = seed(MemoryStore::new(), range_docs(), Setup::Elements, "n", true);
     assert_eq!(
         explain(&db, rawdoc! { "n.[]": { "$gt": 10 } }),
-        "Project c\n  Filter ARRAY_ANY_GT(c.n, 10)\n    KeyLookup default_cf.t\n      Distinct\n        \
+        "Project c\n  Filter ARRAY_ANY_GT(c.n, 10)\n    KeyLookup default_cf.t\n      Distinct (ids)\n        \
          IndexScan default_cf.t.n.[] > 10 forward"
     );
 }

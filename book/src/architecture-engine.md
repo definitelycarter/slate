@@ -50,6 +50,21 @@ Filters are passed as `impl Serialize` at the database API layer (typically a `b
 
 The meaning of the AST: an `owned` evaluator (`eval`, walks `bson::Bson`) and a zero-copy `raweval` (walks raw bytes, borrowing from the input). Every leaf rule — comparison, numeric coercion, three-valued logic, function dispatch — is a single shared definition reused by both, pinned by a differential test so they can't drift. `raweval::compile` resolves an expression once per node execution (once per outer row inside a correlated subquery) (function dispatch, path segments, single-alias field reads, the `f = v OR ARRAY_CONTAINS(f, v)` idiom, borrowed constants) and `eval_compiled` runs the resolved form per row.
 
+### The comparison dialect (`slate_ast::Dialect`)
+
+Each query runs under a `Dialect` that names the API it came through. That API decides how values compare. `Dialect::Cosmos` is SQL: documents compare in any key order, numbers by value, arrays element by element. `Dialect::Mongo` is `find`, the Mongo write filters and `distinct`. For now it compares exactly like Cosmos; ordered document equality for Mongo is planned (see [Roadmap — Query & Execution](roadmap.md#query--execution)).
+
+The dialect is part of how a query runs, not of its plan, so it lives on the per-query `ExecEnv`, next to the parameters, clock and UDF bags. A plan is the same whichever API asked for it. The db layer picks the dialect in `Transaction::exec_env(dialect, params, limits)`. The argument is required (`ExecEnv::new(dialect)` has no default), so each entry point names its own:
+
+- the SQL read and EXPLAIN ANALYZE paths pass Cosmos;
+- `find`, `distinct`, the filter writes and their EXPLAIN ANALYZE pass Mongo.
+
+Watch filters are compiled at registration, outside any query. Their `WatchFilter` carries the dialect of the API that registered them: `watch_sql` gives Cosmos and `watch_bson` gives Mongo.
+
+The executor hands the dialect to `slate-eval` in the `CompileCtx` (`env.compile_ctx()`). That context carries the dialect along with the UDF lookup. `raweval::compile(expr, sole, ctx)` stores it in the comparing nodes (`=`/`!=`, the fused Mongo equality, multikey equality, `ARRAY_CONTAINS`, function calls). The interpreted `raweval::eval` takes it as an argument, and the owned evaluator keeps it in its `Env`. The `Distinct` and `Aggregate` nodes read it from the env to compare rows, and the update node passes it to its assignments. `GROUP BY` and `DISTINCT` hash and compare raw values under it (`hash_group_raw`, `raw_group_values_equal`). Both walk the raw bytes without decoding the document. A document with a repeated key is decoded instead, and the decoded form keeps the key's last value.
+
+The id dedup after a multikey index scan doesn't use the dialect. Its `Distinct` runs in `DistinctMode::Ids`, which compares ids byte for byte. Ids `1` and `1.0` name two documents, and value equality would merge them.
+
 ### Planning + execution (`slate-planner`, `slate-executor`)
 
 **`slate-planner`** makes the *decisions*: it lowers `slate_ast::Query` to a `Plan`/`Node` IR, choosing a scan source via sargability (`c.<indexed-field> <cmp> <literal>` conjuncts push into an `IndexScan`; pk equality becomes a direct `KeyLookup`; everything else stays a residual `Filter`). It is fed the collection's index metadata (`CollectionMeta`) so it can choose an index. Before lowering a read it validates it: unqualified identifiers, the `GROUP BY` rule, unbound `udf.NAME` calls, and unknown function names. The builtin names come from `slate_eval::functions::is_builtin`, generated from the same arms as the evaluator's dispatch, so a name the planner accepts is one the evaluator handles.

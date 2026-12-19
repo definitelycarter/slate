@@ -257,6 +257,15 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes
   untouched. Known gap: an indexed query misses documents whose field holds a
   `Decimal128` ([#65](https://github.com/definitelycarter/slate/issues/65)).
+- **Mongo comparator** — *planned* ([#118](https://github.com/definitelycarter/slate/issues/118)). Each query
+  already runs under a comparison `Dialect` (Mongo or Cosmos), set per API on its
+  execution env and baked into every comparing operator; both use the Cosmos rule
+  today. Still to do: ordered document equality for the Mongo API (`{a:1,b:2}` ≠
+  `{b:2,a:1}`, as MongoDB compares them); first-occurrence-wins for duplicate keys
+  under the Cosmos comparator (decoding keeps the last today); and the set
+  functions using the shared comparator instead of their own `bson_eq`, so
+  `SETINTERSECT`/`SETUNION` treat `[1]` and `[1.0]` as equal (#118), as
+  `ARRAY_CONTAINS_ALL`/`_ANY` should too.
 - **Array-element update paths** — *planned* ([#53](https://github.com/definitelycarter/slate/issues/53)). `$set`/`$inc`/`$unset` on
   `"tags.0"` (set the element, pad past the end with nulls, `$unset` to null, as
   MongoDB does). Until then an update path into an array is a

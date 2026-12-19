@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use arc_swap::ArcSwap;
 use bson::{Bson, RawDocument};
-use slate_ast::{Expression, FromSource, SelectClause};
+use slate_ast::{Dialect, Expression, FromSource, SelectClause};
 use slate_executor::watch::{Compiled, CompiledWatch, WatchSink};
 use slate_executor::{CapturedEvent, ChangeEvent};
 
@@ -384,14 +384,9 @@ impl WatchRegistry {
         sql_filter: &str,
         capacity: usize,
     ) -> Result<WatchStream, DbError> {
-        let (alias, filter_expr) = parse_watch_filter(sql_filter)?;
+        let filter = parse_watch_filter(sql_filter)?;
         Ok(Self::stream_from(
-            registry,
-            cf,
-            collection,
-            alias,
-            filter_expr,
-            capacity,
+            registry, cf, collection, filter, capacity,
         ))
     }
 
@@ -403,14 +398,9 @@ impl WatchRegistry {
         filter: &RawDocument,
         capacity: usize,
     ) -> Result<WatchStream, DbError> {
-        let (alias, filter_expr) = bson_watch_filter(filter)?;
+        let filter = bson_watch_filter(filter)?;
         Ok(Self::stream_from(
-            registry,
-            cf,
-            collection,
-            alias,
-            filter_expr,
-            capacity,
+            registry, cf, collection, filter, capacity,
         ))
     }
 
@@ -423,8 +413,7 @@ impl WatchRegistry {
         registry: &Arc<WatchRegistry>,
         cf: &str,
         collection: &str,
-        alias: String,
-        filter_expr: Expression,
+        filter: WatchFilter,
         capacity: usize,
     ) -> WatchStream {
         let sub = Subscription::new(capacity.max(1));
@@ -435,8 +424,7 @@ impl WatchRegistry {
         let callback: WatchCallback = Arc::new(move |events: &[ChangeEvent]| {
             push_target.push(events.to_vec());
         });
-        let handle =
-            Self::register_compiled(registry, cf, collection, alias, filter_expr, callback);
+        let handle = Self::register_compiled(registry, cf, collection, filter, callback);
         WatchStream {
             _handle: handle,
             sub,
@@ -444,14 +432,24 @@ impl WatchRegistry {
     }
 }
 
-/// Parse and validate a watch's SQL `SELECT`, returning its `FROM` alias and the
-/// `WHERE` predicate (a literal `true` when there is no `WHERE`).
+/// A watch's filter as a front-end extracted it: the `FROM` alias it binds,
+/// the dialect it came through (which decides how its `=` compares), and the
+/// `WHERE` predicate (a literal `true` when there is none).
+pub(crate) struct WatchFilter {
+    pub(crate) alias: String,
+    pub(crate) dialect: Dialect,
+    pub(crate) expr: Expression,
+}
+
+/// Parse and validate a watch's SQL `SELECT`, returning its `FROM` alias, its
+/// dialect (the parsed query's, [`Dialect::Cosmos`]) and the `WHERE` predicate
+/// (a literal `true` when there is no `WHERE`).
 ///
 /// Only the per-row-meaningful clauses apply to a watch: the `WHERE` filter and
 /// an identity projection. Set operations (`ORDER BY` / `GROUP BY` / `HAVING` /
 /// aggregates / `LIMIT` / `OFFSET` / `DISTINCT`) and joins are *set* semantics,
 /// not per-document, so they are rejected at registration.
-pub(crate) fn parse_watch_filter(sql: &str) -> Result<(String, Expression), DbError> {
+pub(crate) fn parse_watch_filter(sql: &str) -> Result<WatchFilter, DbError> {
     let query = slate_sql::parse(sql)?;
 
     let reject = |what: &str| {
@@ -517,7 +515,12 @@ pub(crate) fn parse_watch_filter(sql: &str) -> Result<(String, Expression), DbEr
         .unwrap_or(Expression::Value(Bson::Boolean(true)));
     reject_udfs(&filter)?;
     reject_unknown_functions(&filter)?;
-    Ok((alias, filter))
+    Ok(WatchFilter {
+        alias,
+        // A SQL watch is the Cosmos API.
+        dialect: Dialect::Cosmos,
+        expr: filter,
+    })
 }
 
 /// Reject a watch filter that calls a `udf.*` function anywhere in its tree.
@@ -556,23 +559,28 @@ fn reject_unknown_functions(filter: &Expression) -> Result<(), DbError> {
 ///
 /// The BSON surface is **filter-only**: there is no projection, sort, or limit
 /// to reject (unlike the SQL front-end), so this is a thin wrapper over the
-/// same translator `find` uses.
-pub(crate) fn bson_watch_filter(filter: &RawDocument) -> Result<(String, Expression), DbError> {
+/// same translator `find` uses. A BSON watch is the Mongo API, so its dialect
+/// is [`Dialect::Mongo`], like the `find` it mirrors.
+pub(crate) fn bson_watch_filter(filter: &RawDocument) -> Result<WatchFilter, DbError> {
     let filter =
         slate_query::translate_filter(filter)?.unwrap_or(Expression::Value(Bson::Boolean(true)));
     // The BSON surface has no `udf.*` syntax today; checked anyway so a future
     // operator that lowers to a UDF call cannot register a dead watch.
     reject_udfs(&filter)?;
     reject_unknown_functions(&filter)?;
-    Ok((BSON_ALIAS.to_string(), filter))
+    Ok(WatchFilter {
+        alias: BSON_ALIAS.to_string(),
+        dialect: Dialect::Mongo,
+        expr: filter,
+    })
 }
 
 impl WatchRegistry {
     /// The registration core shared by all four front-ends: compile an
-    /// already-extracted `(alias, WHERE predicate)` and register it against
+    /// already-extracted [`WatchFilter`] under its dialect and register it against
     /// `(cf, collection)` with a delivery `callback`, returning a droppable
     /// handle. The BSON-vs-SQL front-ends differ only in how they produce
-    /// `(alias, filter_expr)`; the callback-vs-cursor delivery differs only in
+    /// the [`WatchFilter`]; the callback-vs-cursor delivery differs only in
     /// what the `callback` closure does (invoke a user fn vs push to a
     /// subscription buffer). The `registry` arc is the same one stored on the
     /// database, so the handle can unregister itself.
@@ -580,16 +588,20 @@ impl WatchRegistry {
         registry: &Arc<WatchRegistry>,
         cf: &str,
         collection: &str,
-        alias: String,
-        filter_expr: Expression,
+        filter: WatchFilter,
         callback: WatchCallback,
     ) -> WatchHandle {
-        let filter = slate_executor::watch::compile_filter(&filter_expr, &alias);
+        let WatchFilter {
+            alias,
+            dialect,
+            expr,
+        } = filter;
+        let compiled = slate_executor::watch::compile_filter(&expr, &alias, dialect);
         let handle_id = registry.register(
             cf.to_string(),
             collection.to_string(),
             alias,
-            filter,
+            compiled,
             callback,
         );
         WatchHandle {
@@ -608,14 +620,9 @@ impl WatchRegistry {
         sql_filter: &str,
         callback: WatchCallback,
     ) -> Result<WatchHandle, DbError> {
-        let (alias, filter_expr) = parse_watch_filter(sql_filter)?;
+        let filter = parse_watch_filter(sql_filter)?;
         Ok(Self::register_compiled(
-            registry,
-            cf,
-            collection,
-            alias,
-            filter_expr,
-            callback,
+            registry, cf, collection, filter, callback,
         ))
     }
 
@@ -629,14 +636,9 @@ impl WatchRegistry {
         filter: &RawDocument,
         callback: WatchCallback,
     ) -> Result<WatchHandle, DbError> {
-        let (alias, filter_expr) = bson_watch_filter(filter)?;
+        let filter = bson_watch_filter(filter)?;
         Ok(Self::register_compiled(
-            registry,
-            cf,
-            collection,
-            alias,
-            filter_expr,
-            callback,
+            registry, cf, collection, filter, callback,
         ))
     }
 }
@@ -884,11 +886,25 @@ mod tests {
 
     #[test]
     fn parse_accepts_where_and_match_all() {
-        let (alias, _) = parse_watch_filter("SELECT * FROM c WHERE c.x > 1").unwrap();
+        let alias = parse_watch_filter("SELECT * FROM c WHERE c.x > 1")
+            .unwrap()
+            .alias;
         assert_eq!(alias, "c");
         // No WHERE → match-all.
         assert!(parse_watch_filter("SELECT * FROM c").is_ok());
         // SELECT VALUE <alias> is the identity projection, also accepted.
         assert!(parse_watch_filter("SELECT VALUE c FROM c WHERE c.x > 1").is_ok());
+    }
+
+    /// A SQL watch is the Cosmos API and a BSON-filter watch the Mongo API, so
+    /// each compiles its filter under that dialect.
+    #[test]
+    fn watch_filters_carry_their_front_end_dialect() {
+        let sql = parse_watch_filter("SELECT * FROM c WHERE c.x = 1").unwrap();
+        assert_eq!(sql.dialect, Dialect::Cosmos);
+        let filter = bson::rawdoc! { "x": 1 };
+        let bson = bson_watch_filter(&filter).unwrap();
+        assert_eq!(bson.dialect, Dialect::Mongo);
+        assert_eq!(bson.alias, BSON_ALIAS);
     }
 }

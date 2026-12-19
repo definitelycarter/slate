@@ -27,8 +27,8 @@ use bson::{Bson, RawBson};
 use slate_ast::{BinOp, Expression, FromSource, Literal, Query};
 
 use crate::plan::{
-    CollectionRef, CompoundScanRange, CompoundScanTail, IndexIntersectPart, IndexScanRange,
-    LogicalOp, Node, ScanDirection,
+    CollectionRef, CompoundScanRange, CompoundScanTail, DistinctMode, IndexIntersectPart,
+    IndexScanRange, LogicalOp, Node, ScanDirection,
 };
 
 /// A flat vector index visible to the planner: the field it is on, the metric it
@@ -1043,17 +1043,17 @@ fn index_scan(container: &CollectionRef, field: &str, range: IndexScanRange) -> 
     }
 }
 
-/// Deduplicate an id stream by value identity before `KeyLookup`. A `.[]`
-/// element scan emits one id per matching element, so a doc with a repeated
-/// matching element (`tags: ["db","db"]`) yields its id more than once;
-/// `KeyLookup` does not dedup, so without this the duplicate ids become
-/// duplicate result rows — which the residual recheck can't remove (it filters
-/// values, not multiplicities). Reuses the streaming `Distinct` dedup (ids are
-/// bare scalars; `flatten: false` treats each as one whole value).
+/// Deduplicate an id stream before `KeyLookup`. A `.[]` element scan emits one
+/// id per matching element, so a doc with a repeated matching element (`tags:
+/// ["db","db"]`) yields its id more than once; `KeyLookup` does not dedup, so
+/// without this the duplicate ids become duplicate result rows — which the
+/// residual recheck can't remove (it filters values, not multiplicities).
+/// Reuses the streaming `Distinct` dedup in [`DistinctMode::Ids`], which
+/// compares ids byte for byte: ids `1` and `1.0` are two documents.
 fn dedup_ids(source: Node) -> Node {
     Node::Distinct {
         source: Box::new(source),
-        flatten: false,
+        mode: DistinctMode::Ids,
     }
 }
 

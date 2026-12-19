@@ -27,7 +27,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use bson::Bson;
 
     fn arr(items: &[&str]) -> crate::value::Value {

@@ -124,7 +124,7 @@ pub(super) fn regex(name: &str, args: Vec<Value>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use crate::value::Value;
     use bson::Bson;
 

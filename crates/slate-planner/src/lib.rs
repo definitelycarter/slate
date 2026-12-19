@@ -38,7 +38,7 @@ pub mod validate;
 
 pub use lower::lower;
 pub use plan::{
-    AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, GroupKey,
+    AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, DistinctMode, GroupKey,
     IndexIntersectPart, IndexScanRange, LogicalOp, Node, Plan, RowBinding, ScanDirection,
     UpsertMode, VectorDataType, VectorMetric, WriteHooks,
 };

@@ -22,8 +22,8 @@ use bson::{RawBson, rawdoc};
 use slate_ast::{Expression, OrderByItem};
 use slate_engine::{Catalog, DEFAULT_CF, Engine, EngineTransaction, KvEngine};
 use slate_planner::{
-    AggregateExpr, CollectionRef, GroupKey, IndexIntersectPart, IndexScanRange, LogicalOp,
-    RowBinding, ScanDirection,
+    AggregateExpr, CollectionRef, DistinctMode, GroupKey, IndexIntersectPart, IndexScanRange,
+    LogicalOp, RowBinding, ScanDirection,
 };
 use slate_store::MemoryStore;
 
@@ -172,12 +172,22 @@ pub fn filter<'a>(
     binding: RowBinding,
     source: ValueIter<'a>,
 ) -> ValueIter<'a> {
-    nodes::filter::execute(predicate, binding, source, ExecEnv::new())
+    nodes::filter::execute(
+        predicate,
+        binding,
+        source,
+        ExecEnv::new(slate_ast::Dialect::Cosmos),
+    )
 }
 
 /// `Project` — evaluate `expr` against each row environment.
 pub fn project<'a>(expr: Expression, binding: RowBinding, source: ValueIter<'a>) -> ValueIter<'a> {
-    nodes::project::execute(expr, binding, source, ExecEnv::new())
+    nodes::project::execute(
+        expr,
+        binding,
+        source,
+        ExecEnv::new(slate_ast::Dialect::Cosmos),
+    )
 }
 
 /// `Sort` — blocking buffer-and-sort by `keys`.
@@ -186,7 +196,12 @@ pub fn sort<'a>(
     binding: RowBinding,
     source: ValueIter<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
-    nodes::sort::execute(keys, binding, source, ExecEnv::new())
+    nodes::sort::execute(
+        keys,
+        binding,
+        source,
+        ExecEnv::new(slate_ast::Dialect::Cosmos),
+    )
 }
 
 /// `Limit` — skip `skip` rows, then take at most `take`.
@@ -197,12 +212,22 @@ pub fn limit<'a>(skip: usize, take: Option<usize>, source: ValueIter<'a>) -> Val
 /// `Distinct` — emit each distinct value once (one level of array flatten when set).
 /// Benches drive the uncapped path (`None`), the common case.
 pub fn distinct<'a>(source: ValueIter<'a>, flatten: bool) -> ValueIter<'a> {
-    nodes::distinct::execute(source, flatten, None)
+    let mode = if flatten {
+        DistinctMode::FlattenedValues
+    } else {
+        DistinctMode::Values
+    };
+    nodes::distinct::execute(source, mode, slate_ast::Dialect::Cosmos, None)
 }
 
 /// `Unwind` — emit one row per element of `array`, extending the environment.
 pub fn unwind<'a>(alias: String, array: Expression, source: ValueIter<'a>) -> ValueIter<'a> {
-    nodes::unwind::execute(alias, array, source, ExecEnv::new())
+    nodes::unwind::execute(
+        alias,
+        array,
+        source,
+        ExecEnv::new(slate_ast::Dialect::Cosmos),
+    )
 }
 
 /// `KeyLookup` — point-read the full document for each incoming ID (or doc pk).
@@ -242,5 +267,11 @@ pub fn aggregate<'a>(
     binding: RowBinding,
     source: ValueIter<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
-    nodes::aggregate::execute(group_keys, aggregates, binding, source, ExecEnv::new())
+    nodes::aggregate::execute(
+        group_keys,
+        aggregates,
+        binding,
+        source,
+        ExecEnv::new(slate_ast::Dialect::Cosmos),
+    )
 }

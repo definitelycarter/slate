@@ -187,7 +187,7 @@ mod tests {
     /// Run a bare id-yielding plan and return its sorted string doc-ids.
     fn run_ids(engine: &KvEngine<MemoryStore>, plan: Node) -> Vec<String> {
         let txn = engine.begin(true).unwrap();
-        let mut out: Vec<String> = Executor::new(&txn)
+        let mut out: Vec<String> = Executor::new(&txn, slate_ast::Dialect::Cosmos)
             .execute_collect(Plan::Query(plan))
             .unwrap()
             .into_iter()
@@ -370,7 +370,7 @@ mod tests {
             });
             assert!(
                 matches!(
-                    Executor::new(&txn).execute_collect(plan),
+                    Executor::new(&txn, slate_ast::Dialect::Cosmos).execute_collect(plan),
                     Err(ExecError::InvalidPlan(_))
                 ),
                 "IndexIntersect with <2 parts must be an InvalidPlan error"

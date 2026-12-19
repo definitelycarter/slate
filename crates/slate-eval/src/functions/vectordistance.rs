@@ -72,7 +72,7 @@ fn vector(v: &Value) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use crate::value::Value;
     use bson::{Bson, bson};
 
