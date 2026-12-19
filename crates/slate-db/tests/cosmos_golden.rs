@@ -53,14 +53,15 @@ fn strip_system(v: Value) -> Value {
 
 /// Collapse whole-valued floats to integers. slate's BSON typing makes math
 /// functions return `Double` (`SQRT(16)` → `4.0`); Cosmos's unified JSON numbers
-/// serialize whole numbers as `4`. Same value, different representation.
+/// serialize whole numbers as `4`. Same value, different representation. The
+/// range is half-open: `i64::MAX as f64` is 2^63, which doesn't fit an `i64`.
 fn numify(v: Value) -> Value {
     match v {
         Value::Number(n) => match n.as_f64() {
             Some(f)
                 if f.is_finite()
                     && f.fract() == 0.0
-                    && (i64::MIN as f64..=i64::MAX as f64).contains(&f) =>
+                    && (i64::MIN as f64..i64::MAX as f64).contains(&f) =>
             {
                 Value::Number(Number::from(f as i64))
             }

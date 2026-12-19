@@ -337,7 +337,7 @@ db.collection("photos")
     .execute(&txn)?;
 ```
 
-The index is a derived `doc_id → packed-vector` copy of the field (the document's array stays canonical, full-precision; the stored copy is `float32`, or a narrower quantized width), maintained on every write. A kNN query orders by `VECTORDISTANCE` and caps the result with `TOP k` (the CosmosDB form) or a bare `LIMIT k`:
+The index is a derived `doc_id → packed-vector` copy of the field (the document's array stays canonical, full-precision; the stored copy is `float32`, or a narrower quantized width), maintained on every write. Its components must be `Int32`, `Int64` or `Double`: writing a document whose indexed field holds any other element, a `Decimal128` included, fails with an invalid-document error. Without an index, `VECTORDISTANCE` reads a decimal element as its `f64` value, and the query vector `@q` may hold decimals with or without one. A kNN query orders by `VECTORDISTANCE` and caps the result with `TOP k` (the CosmosDB form) or a bare `LIMIT k`:
 
 ```text
 vector index on `embedding` (cosine):
