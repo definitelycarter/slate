@@ -79,7 +79,7 @@ It can take hours, so run it detached. It uses the map from the checkout it runs
 setsid nohup tools/bench/run.py > target/bench.md 2> target/bench.log &
 ```
 
-- **Measuring:** each PR's merge base with main is compared with the PR's latest commit, in alternating order for three rounds, plus one more run of the old build. Noise is the widest gap between runs of the old build. A slowdown is flagged only if it is over 10% and over the noise.
+- **Measuring:** each PR's merge base with main is compared with the PR's latest commit, in alternating order for three rounds, plus one more run of the old build. Noise is the widest gap between runs of the old build. A slowdown is flagged only if it is over 10% and over the noise. Each benchmark process is pinned to the last core (`taskset`) and, on Linux where `setarch` works, run with ASLR off (`setarch <arch> -R`, see §4); the report says which ("ASLR off" or "ASLR on"). Elsewhere it runs unchanged.
 - **Busy machine:** it exits with code 75 if another run holds the lock, or if cargo or rustc is running. If a build starts later, it discards the run that was disturbed and waits up to an hour.
 - **Results:** it saves each report in `target/bench-runner/reports/`, then comments on the PR and swaps `needs-bench` for `bench-done`. If the PR gained commits meanwhile, it keeps `needs-bench`.
 - **Benchmark failures:** it keeps `needs-bench`, comments once per commit, and exits with code 1.
@@ -153,17 +153,20 @@ Criterion is extremely precise **within a single process** — its per-run confi
 So before trusting any delta, measure your **noise floor**:
 
 ```bash
-# True A/A: build once, run twice, NO recompile between → any delta is pure noise
+# True A/A: build once, run twice, NO recompile between → any delta is pure noise.
+# On Linux, prefix both with `setarch -R` (ASLR off, see below) for a floor that
+# is about the code, not the address layout one process happened to draw.
 cargo bench -p <crate> --bench <name> -- --save-baseline aa1 <filter>
 cargo bench -p <crate> --bench <name> -- --baseline   aa1 <filter>   # deltas = the floor
 ```
 
 Only believe a code-change delta that **exceeds the A/A floor** for that bench. Criterion's default `noise_threshold` is **1%**, well below the real floor — which is why its "Performance has regressed" verdict over-fires. Read the change% and apply the §4 thresholds yourself; the label lies.
 
-### What makes a bench noisy (two sources, two fixes)
+### What makes a bench noisy (three sources)
 
 - **Layout / core-migration** — hits small, cheap, sub-50µs benches hardest (fixed per-process overhead and cache placement dominate a tiny measurement). Recompiling reshuffles code layout; the scheduler bounces the thread across cores. **Fix: pin one core** — on Linux, `taskset -c 3 cargo bench …` (no macOS equivalent). In testing this roughly halved the worst small-case A/A swing (`project_identity/100`: +8.2% → +3.7%).
 - **Allocation / memory state** — hits benches dominated by per-iteration heap churn (e.g. cloning a big input *inside* `b.iter`). Swings ±10% and **pinning does NOT help** (it's allocator/page/THP state, not the CPU). **Fix: take the allocation out of the timed region** with `iter_batched(|| input.clone(), |inp| …, BatchSize::SmallInput)` so you time only the work, not the `clone`. Beware **subtraction baselines** (`marginal = transform − passthrough`): if the baseline is pure allocation, its ±10% contaminates *every* marginal measured against it.
+- **Address-space layout (ASLR)** — every process gets random code, heap and stack addresses, so the same binary sometimes lands in a layout that is slower in **every** case at once. Hits millisecond scans as much as tiny cases, and neither pinning nor bench-code changes help: the timed work is already clean. Sign: one run slower across the whole harness. On the Pi 5, `slate-db/query`'s `query_sql/*` and `query_string_equals/full_scan/*` spread 3–16% over A/A runs with ASLR on (up to 1 run in 4 slow, pinned or not), and 0.3–1.3% over 12 runs with it off. **Fix on Linux: run with ASLR off.** `tools/bench/run.py` does this itself (§2); for a manual A/A or before/after, use `setarch -R cargo bench …`. It fixes one layout per build, so a code change can still move numbers by moving layout; only trust a delta well above the floor.
 
 ### Compare only same-build runs
 
