@@ -22,8 +22,8 @@ use bson::{RawBson, rawdoc};
 use slate_ast::{Expression, OrderByItem};
 use slate_engine::{Catalog, DEFAULT_CF, Engine, EngineTransaction, KvEngine};
 use slate_planner::{
-    AggregateExpr, CollectionRef, GroupKey, IndexIntersectPart, IndexScanRange, LogicalOp,
-    RowBinding, ScanDirection,
+    AggregateExpr, CollectionRef, DistinctMode, GroupKey, IndexIntersectPart, IndexScanRange,
+    LogicalOp, RowBinding, ScanDirection,
 };
 use slate_store::MemoryStore;
 
@@ -212,7 +212,12 @@ pub fn limit<'a>(skip: usize, take: Option<usize>, source: ValueIter<'a>) -> Val
 /// `Distinct` — emit each distinct value once (one level of array flatten when set).
 /// Benches drive the uncapped path (`None`), the common case.
 pub fn distinct<'a>(source: ValueIter<'a>, flatten: bool) -> ValueIter<'a> {
-    nodes::distinct::execute(source, flatten, None)
+    let mode = if flatten {
+        DistinctMode::FlattenedValues
+    } else {
+        DistinctMode::Values
+    };
+    nodes::distinct::execute(source, mode, slate_ast::Dialect::Cosmos, None)
 }
 
 /// `Unwind` — emit one row per element of `array`, extending the environment.
