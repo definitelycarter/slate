@@ -147,6 +147,8 @@ Comparison is **per-domain**: numbers compare to numbers, strings to strings, da
 
 **Arrays and objects compare by value with `=` and `!=`**, as in Cosmos. Two arrays are equal when they hold equal elements in the same order; two objects are equal when they have the same fields with equal values, in any order. Numbers inside them compare by value too: `c.v = [1]` matches `[1.0]`, and `{a: 1, b: 2}` equals `{b: 2, a: 1}`. Other BSON values, such as an `ObjectId`, are equal when they are the same value. `<`, `>`, `<=` and `>=` on arrays and objects are undefined. `GROUP BY` and `DISTINCT` use the same equality, so each distinct array, object or `ObjectId` forms its own group (or `DISTINCT` value), and `[1]` and `[1.0]` are one.
 
+**Binary, Timestamp, regex and the other MongoDB-only types** (JavaScript code, Symbol, MinKey, MaxKey, Undefined, DBPointer) are read like any other field: `IS_DEFINED` is true, a projection returns the stored value, and `find`'s `$exists: true` matches. `=` (and a `find` equality) matches the same BSON value; `<`, `>`, `<=` and `>=` are undefined. In `ORDER BY` they sort after documents, tied with each other and with `ObjectId`, so they keep their input order. Indexes don't key these types, so an equality on one runs as a filtered scan ([#116](https://github.com/definitelycarter/slate/issues/116)).
+
 #### NaN
 
 Sorting and filtering treat `NaN` differently, on purpose:
@@ -268,7 +270,7 @@ A unique index keeps its regular value-first `i` entry, so it serves index scans
 
 **Scalar values only (for now).** Uniqueness is defined for single scalar values: a non-multikey path resolves to at most one value per document, so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. A unique index on a multikey (`[]`) path is rejected — array fields fan out to multiple values per document, which implies cross-element uniqueness semantics we have not yet committed to. Compound unique indexes ship — see [Compound Indexes](#compound-indexes) below; multikey unique indexes are tracked in [#40](https://github.com/definitelycarter/slate/issues/40).
 
-**Arrays and sub-documents are not constrained.** A document holding an array or a sub-document in the field, or reaching the field through an array (`a.b` where `a` is an array), claims no slot; any number of them may coexist.
+**Arrays, sub-documents and non-scalar types are not constrained.** A document holding an array or a sub-document in the field, or reaching the field through an array (`a.b` where `a` is an array), claims no slot; any number of them may coexist. The same goes for a value of a type unique keys don't cover: Decimal128, Binary, Timestamp, regex, JavaScript code, Symbol, MinKey, MaxKey, Undefined and DBPointer. Such a value is present, so it doesn't share the null slot with a missing field ([#116](https://github.com/definitelycarter/slate/issues/116)).
 
 **Expired documents keep their slot.** A unique value owned by a document that has expired via TTL but not yet been purged still blocks new inserts of that value. This is conservative — a unique index never silently accepts a duplicate — and the slot is reclaimed when the dead document is purged.
 

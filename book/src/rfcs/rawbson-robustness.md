@@ -16,6 +16,16 @@
 > property test, per-type truncation tests, llvm-cov cleanups) and a
 > baseline-only `scan` bench (`rawfield_get/*`, the per-row hot path, plus a
 > `skip_bson_value/*` micro-bench).
+>
+> **Correction ([#116](https://github.com/definitelycarter/slate/issues/116)).**
+> The differential's generator never produced regex, JavaScript code (with or
+> without scope), Symbol, MinKey, MaxKey, Undefined or DBPointer, so it missed a
+> happy-path gap: the scanner could not step over those types at all, which hid
+> every later field in the document (and made an in-place update of such a field
+> append a duplicate key), and `value()` decoded neither them nor Binary and
+> Timestamp. The scanner and `value()` now cover every BSON element type, the
+> generator emits all of them, and `try_value` returns `Result<RawBsonRef, _>`:
+> with no unconvertible types left, its old `Ok(None)` case is gone.
 
 ## Problem
 
