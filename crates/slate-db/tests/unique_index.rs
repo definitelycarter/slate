@@ -115,6 +115,21 @@ fn cases() -> Vec<Case> {
                 doc! { "v": { "x": 1 }, "g": "k" },
                 false,
             ));
+            // Types unique keys don't cover claim no slot either, even when
+            // equal (#116: they now read as present, not as missing).
+            for v in unkeyable_values() {
+                cases.push(case(
+                    fields,
+                    sparse,
+                    doc! { "v": v.clone(), "g": "k" },
+                    doc! { "v": v, "g": "k" },
+                    false,
+                ));
+            }
+        }
+        // ...and so never share the null slot with a missing field.
+        for v in unkeyable_values() {
+            cases.push(case(single, sparse, doc! {}, doc! { "v": v }, false));
         }
         // Single field: two documents missing it clash unless sparse, and
         // missing clashes with null unless sparse.
@@ -167,6 +182,52 @@ fn cases() -> Vec<Case> {
         ));
     }
     cases
+}
+
+/// One value of each type a unique key doesn't cover. Before #116, Binary,
+/// Timestamp and Decimal128 already claimed no slot, while regex, JavaScript,
+/// Symbol, MinKey, MaxKey, Undefined and DBPointer stopped the field scan and so
+/// keyed as a missing field (the null slot).
+fn unkeyable_values() -> Vec<Bson> {
+    vec![
+        Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![1, 2, 3],
+        }),
+        Bson::Timestamp(bson::Timestamp {
+            time: 1,
+            increment: 2,
+        }),
+        Bson::Decimal128("1.5".parse().unwrap()),
+        Bson::RegularExpression(bson::Regex {
+            pattern: "^a".to_string().try_into().unwrap(),
+            options: "i".to_string().try_into().unwrap(),
+        }),
+        Bson::JavaScriptCode("f()".into()),
+        Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+            code: "f(x)".into(),
+            scope: doc! { "x": 1 },
+        }),
+        Bson::Symbol("s".into()),
+        Bson::MinKey,
+        Bson::MaxKey,
+        Bson::Undefined,
+        db_pointer(),
+    ]
+}
+
+/// A DBPointer. `bson::DbPointer` has no public constructor, so decode one from
+/// hand-built bytes: `{p: DBPointer("db.c", ObjectId(ab…ab))}`.
+fn db_pointer() -> Bson {
+    let mut element = vec![0x0C, b'p', 0];
+    element.extend_from_slice(&5_i32.to_le_bytes());
+    element.extend_from_slice(b"db.c\0");
+    element.extend_from_slice(&[0xAB; 12]);
+    let mut bytes = ((4 + element.len() + 1) as i32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&element);
+    bytes.push(0);
+    let doc: Document = bson::deserialize_from_slice(&bytes).unwrap();
+    doc.get("p").unwrap().clone()
 }
 
 impl Case {

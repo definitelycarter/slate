@@ -42,7 +42,7 @@ impl SplitMix64 {
 /// Generate one random scalar BSON value spanning every fixed/var-width type
 /// and the numeric extremes that exercise the length math.
 fn scalar(rng: &mut SplitMix64) -> Bson {
-    match rng.below(13) {
+    match rng.below(15) {
         0 => Bson::Double(f64::from_bits(rng.next())),
         1 => Bson::String(random_string(rng)),
         2 => Bson::Boolean(rng.next() & 1 == 0),
@@ -69,10 +69,59 @@ fn scalar(rng: &mut SplitMix64) -> Bson {
             4 => Bson::Double(f64::INFINITY),
             _ => Bson::Double(f64::NEG_INFINITY),
         },
+        // The rarer element types `value()` decodes since #116.
+        13 => rare_scalar(rng),
         // Empty string — `len == 1` (the nul); the boundary the `value()`
         // underflow guard cares about.
         _ => Bson::String(String::new()),
     }
+}
+
+/// One of the rarer element types: Binary with a non-generic subtype
+/// (including the deprecated old binary, which nests a second length), regex,
+/// JavaScript code (with and without scope), Symbol, MinKey, MaxKey, Undefined
+/// and DBPointer.
+fn rare_scalar(rng: &mut SplitMix64) -> Bson {
+    use bson::spec::BinarySubtype;
+    match rng.below(10) {
+        0 => Bson::Binary(bson::Binary {
+            subtype: BinarySubtype::BinaryOld,
+            bytes: random_bytes(rng),
+        }),
+        1 => Bson::Binary(bson::Binary {
+            subtype: BinarySubtype::from(rng.next() as u8),
+            bytes: random_bytes(rng),
+        }),
+        2 => Bson::RegularExpression(bson::Regex {
+            pattern: random_string(rng).try_into().expect("no nul"),
+            options: random_string(rng).try_into().expect("no nul"),
+        }),
+        3 => Bson::JavaScriptCode(random_string(rng)),
+        4 => Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+            code: random_string(rng),
+            scope: random_document(rng, 1),
+        }),
+        5 => Bson::Symbol(random_string(rng)),
+        6 => Bson::MinKey,
+        7 => Bson::MaxKey,
+        8 => Bson::Undefined,
+        _ => db_pointer(&random_string(rng), rand_bytes12(rng)),
+    }
+}
+
+/// A DBPointer. `bson::DbPointer` has no public constructor, so decode one
+/// from hand-built bytes: `{p: DBPointer(namespace, id)}`.
+fn db_pointer(namespace: &str, id: [u8; 12]) -> Bson {
+    let mut element = vec![0x0C, b'p', 0];
+    element.extend_from_slice(&((namespace.len() + 1) as i32).to_le_bytes());
+    element.extend_from_slice(namespace.as_bytes());
+    element.push(0);
+    element.extend_from_slice(&id);
+    let mut bytes = ((4 + element.len() + 1) as i32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&element);
+    bytes.push(0);
+    let doc: Document = bson::deserialize_from_slice(&bytes).expect("valid DBPointer");
+    doc.get("p").expect("present").clone()
 }
 
 /// A random value, possibly a nested document or array, bounded by `depth`.
@@ -152,29 +201,6 @@ fn raw_eq(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> bool {
     }
 }
 
-/// Does `RawField::value()` claim to convert this element type? The scanner
-/// deliberately declines to convert a few valid types (e.g. Timestamp): it
-/// locates and skips them correctly but `value()` returns `None`. The
-/// differential must hold the scanner to *that* contract, not punish it for the
-/// types it documents as out of scope.
-fn value_converts(t: bson::spec::ElementType) -> bool {
-    use bson::spec::ElementType::*;
-    matches!(
-        t,
-        Double
-            | String
-            | EmbeddedDocument
-            | Array
-            | ObjectId
-            | Boolean
-            | DateTime
-            | Null
-            | Int32
-            | Int64
-            | Decimal128
-    )
-}
-
 /// The oracle's value for the *first* occurrence of `name` (matching the
 /// scanner, which stops at the first match — relevant for duplicate keys).
 fn doc_get_first<'a>(doc: &'a RawDocument, name: &str) -> RawBsonRef<'a> {
@@ -212,19 +238,10 @@ fn differential_top_level_fields_match_oracle() {
                 "type mismatch for field '{name}' in {doc:?}"
             );
 
-            if !value_converts(expected.element_type()) {
-                // Documented out-of-scope type: located & skipped, value() None.
-                assert!(
-                    field.value().is_none(),
-                    "field '{name}' is non-converting type but value() returned Some in {doc:?}"
-                );
-                continue;
-            }
-
             let oracle_first = doc_get_first(oracle, name);
             let got = field
                 .value()
-                .unwrap_or_else(|| panic!("value() None for convertible '{name}' in {doc:?}"));
+                .unwrap_or_else(|| panic!("value() None for '{name}' in {doc:?}"));
             assert!(
                 raw_eq(got, oracle_first),
                 "field '{name}': scanner {got:?} != oracle {oracle_first:?} in {doc:?}"

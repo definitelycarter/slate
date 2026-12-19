@@ -7,8 +7,11 @@
 //! documents — the storage engine, mutation, and expression evaluation — can
 //! share one scanner without pulling in the engine.
 
-use bson::raw::{RawArray, RawBsonRef, RawDocument};
-use bson::spec::ElementType;
+use bson::raw::{
+    CStr, RawArray, RawBinaryRef, RawBsonRef, RawDocument, RawJavaScriptCodeWithScopeRef,
+    RawRegexRef,
+};
+use bson::spec::{BinarySubtype, ElementType};
 
 mod merge;
 pub use merge::{RawMergeError, raw_merge};
@@ -80,6 +83,15 @@ fn read_len(bytes: &[u8], pos: usize) -> Option<usize> {
     usize::try_from(raw).ok()
 }
 
+/// Skip one nul-terminated C string at `pos`, returning the position after its
+/// nul, or `None` if `bytes` ends before one.
+#[inline]
+fn skip_cstr(bytes: &[u8], pos: usize) -> Option<usize> {
+    let len = bytes.get(pos..)?.iter().position(|&b| b == 0x00)?;
+    // `pos + len < bytes.len()`, so neither addition overflows.
+    Some(pos + len + 1)
+}
+
 /// Given a BSON type byte and the position where value bytes begin, return the
 /// position immediately after the value. Returns `None` if bytes are truncated,
 /// a length field is malformed, or the type is unrecognised.
@@ -115,12 +127,34 @@ pub fn skip_bson_value(type_byte: u8, bytes: &[u8], pos: usize) -> Option<usize>
             // Binary: i32(len) + subtype + data.
             let len = read_len(bytes, pos)?;
             // 4-byte header + 1 subtype byte + `len` data bytes.
-            skip_fixed(bytes, pos + 4, 1 + len)
+            skip_fixed(bytes, pos + 4, len.checked_add(1)?)
         }
         0x07 => skip_fixed(bytes, pos, 12), // ObjectId
         0x08 => skip_fixed(bytes, pos, 1),  // Boolean
         0x09 => skip_fixed(bytes, pos, 8),  // DateTime (i64)
-        0x0A => Some(pos),                  // Null (0 bytes — pos is in-bounds by construction)
+        // Null, Undefined, MaxKey, MinKey: no value bytes (pos is in-bounds by
+        // construction).
+        0x0A | 0x06 | 0x7F | 0xFF => Some(pos),
+        // Regex: two C strings (pattern, options).
+        0x0B => skip_cstr(bytes, skip_cstr(bytes, pos)?),
+        0x0C => {
+            // DBPointer: string (namespace) + 12-byte ObjectId.
+            let len = read_len(bytes, pos)?;
+            skip_fixed(bytes, pos + 4, len.checked_add(12)?)
+        }
+        0x0D | 0x0E => {
+            // JavaScript code / Symbol: laid out like a String.
+            let len = read_len(bytes, pos)?;
+            skip_fixed(bytes, pos + 4, len)
+        }
+        0x0F => {
+            // JavaScript code with scope: the i32 length covers itself.
+            let len = read_len(bytes, pos)?;
+            if len < 4 {
+                return None;
+            }
+            skip_fixed(bytes, pos, len)
+        }
         0x10 => skip_fixed(bytes, pos, 4),  // Int32
         0x11 => skip_fixed(bytes, pos, 8),  // Timestamp
         0x12 => skip_fixed(bytes, pos, 8),  // Int64
@@ -167,12 +201,43 @@ pub fn try_skip_bson_value(type_byte: u8, bytes: &[u8], pos: usize) -> Result<us
         }
         0x05 => {
             let l = len(bytes, pos)?;
-            fixed(bytes, pos + 4, 1 + l)
+            fixed(
+                bytes,
+                pos + 4,
+                l.checked_add(1).ok_or(RawBsonError::BadLength)?,
+            )
         }
-        0x07 => fixed(bytes, pos, 12), // ObjectId
-        0x08 => fixed(bytes, pos, 1),  // Boolean
-        0x09 => fixed(bytes, pos, 8),  // DateTime
-        0x0A => Ok(pos),               // Null
+        0x07 => fixed(bytes, pos, 12),        // ObjectId
+        0x08 => fixed(bytes, pos, 1),         // Boolean
+        0x09 => fixed(bytes, pos, 8),         // DateTime
+        0x0A | 0x06 | 0x7F | 0xFF => Ok(pos), // Null, Undefined, MaxKey, MinKey
+        0x0B => {
+            // Regex: two C strings; a missing nul means the buffer ended early.
+            let after_pattern = skip_cstr(bytes, pos).ok_or(RawBsonError::Truncated)?;
+            skip_cstr(bytes, after_pattern).ok_or(RawBsonError::Truncated)
+        }
+        0x0C => {
+            // DBPointer: string + 12-byte ObjectId.
+            let l = len(bytes, pos)?;
+            fixed(
+                bytes,
+                pos + 4,
+                l.checked_add(12).ok_or(RawBsonError::BadLength)?,
+            )
+        }
+        0x0D | 0x0E => {
+            // JavaScript code / Symbol: laid out like a String.
+            let l = len(bytes, pos)?;
+            fixed(bytes, pos + 4, l)
+        }
+        0x0F => {
+            // JavaScript code with scope: the i32 length covers itself.
+            let l = len(bytes, pos)?;
+            if l < 4 {
+                return Err(RawBsonError::BadLength);
+            }
+            fixed(bytes, pos, l)
+        }
         0x10 => fixed(bytes, pos, 4),  // Int32
         0x11 => fixed(bytes, pos, 8),  // Timestamp
         0x12 => fixed(bytes, pos, 8),  // Int64
@@ -189,6 +254,9 @@ pub fn try_skip_bson_value(type_byte: u8, bytes: &[u8], pos: usize) -> Result<us
 /// metadata. Value parsing is deferred until `.value()` is called.
 pub struct RawField<'a> {
     bytes: &'a [u8],
+    /// Where the document holding this field starts in `bytes`. Only DBPointer
+    /// decoding needs it (see [`RawField::value`]).
+    doc_start: usize,
     element_type: ElementType,
     element_start: usize,
     value_start: usize,
@@ -239,19 +307,12 @@ impl<'a> RawField<'a> {
         Ok(resolve_path_checked(bytes, 0, path)?.map(|loc| loc.bind(bytes)))
     }
 
-    /// Parse the value bytes, distinguishing corruption from an unconvertible
-    /// type.
+    /// Parse the value bytes, reporting malformed ones as an error.
     ///
-    /// `Ok(Some(value))` — parsed. `Ok(None)` — a valid type this scanner does
-    /// not convert (e.g. Timestamp). `Err(_)` — the value bytes are truncated.
-    pub fn try_value(&self) -> Result<Option<RawBsonRef<'a>>, RawBsonError> {
-        // A converting type that fails `value()` means the value bytes are
-        // truncated; a non-converting type yields `Ok(None)`.
-        match self.value() {
-            Some(v) => Ok(Some(v)),
-            None if value_is_converting(self.element_type) => Err(RawBsonError::Truncated),
-            None => Ok(None),
-        }
+    /// [`value`](Self::value) decodes every BSON element type, so its `None`
+    /// always means the value bytes are truncated or malformed.
+    pub fn try_value(&self) -> Result<RawBsonRef<'a>, RawBsonError> {
+        self.value().ok_or(RawBsonError::Truncated)
     }
 
     // ── Accessors ───────────────────────────────────────────────
@@ -277,26 +338,47 @@ impl<'a> RawField<'a> {
         self.bytes.get(self.value_start..end)?.try_into().ok()
     }
 
+    /// A length-prefixed BSON string (`i32 len` + UTF-8 + nul) at `at`, and the
+    /// position just past it; `None` if truncated, mis-sized or not UTF-8.
+    fn len_str_at(&self, at: usize) -> Option<(&'a str, usize)> {
+        let len = i32::from_le_bytes(*self.bytes.get(at..)?.first_chunk::<4>()?);
+        // `first_chunk` succeeded, so `at + 4 <= bytes.len()`: no overflow.
+        let header_end = at + 4;
+        // A well-formed string length counts the trailing nul, so the minimum
+        // is 1 (empty string). `len == 0` only occurs on corruption; computing
+        // `len - 1` would underflow `usize`.
+        let str_len = usize::try_from(len).ok()?.checked_sub(1)?;
+        let body_end = header_end.checked_add(str_len)?;
+        // The length promises a trailing nul; without it the value is cut short.
+        if *self.bytes.get(body_end)? != 0x00 {
+            return None;
+        }
+        let s = std::str::from_utf8(self.bytes.get(header_end..body_end)?).ok()?;
+        Some((s, body_end + 1))
+    }
+
+    /// A nul-terminated UTF-8 C string at `at`, and the position just past its
+    /// nul; `None` if the buffer ends first or the bytes are not UTF-8.
+    fn cstr_at(&self, at: usize) -> Option<(&'a CStr, usize)> {
+        let end = skip_cstr(self.bytes, at)?;
+        // `end - 1` is the nul `skip_cstr` found, so the slice has none inside.
+        let s = std::str::from_utf8(self.bytes.get(at..end - 1)?).ok()?;
+        Some((<&CStr>::try_from(s).ok()?, end))
+    }
+
     /// Parse the value bytes into a `RawBsonRef`.
     ///
-    /// Returns `None` for a value `value()` does not convert (e.g. Timestamp),
-    /// *and* for truncated/malformed value bytes — both collapse under door 2.
-    /// Use [`try_value`](Self::try_value) to distinguish corruption from an
-    /// unconvertible type at the public boundary.
+    /// Every BSON element type is decoded. `None` means the value bytes are
+    /// truncated or malformed (door 2); use [`try_value`](Self::try_value) at
+    /// the public boundary to get an error instead.
     pub fn value(&self) -> Option<RawBsonRef<'a>> {
         match self.element_type {
             ElementType::Double => Some(RawBsonRef::Double(f64::from_le_bytes(self.fixed()?))),
-            ElementType::String => {
-                let len = i32::from_le_bytes(self.fixed::<4>()?);
-                // A well-formed string length counts the trailing nul, so the
-                // minimum is 1 (empty string). `len == 0` only occurs on
-                // corruption; computing `len - 1` would underflow `usize`.
-                let str_len = usize::try_from(len).ok()?.checked_sub(1)?;
-                let body_start = self.value_start.checked_add(4)?;
-                let body_end = body_start.checked_add(str_len)?;
-                let s = std::str::from_utf8(self.bytes.get(body_start..body_end)?).ok()?;
-                Some(RawBsonRef::String(s))
-            }
+            ElementType::String => Some(RawBsonRef::String(self.len_str_at(self.value_start)?.0)),
+            ElementType::JavaScriptCode => Some(RawBsonRef::JavaScriptCode(
+                self.len_str_at(self.value_start)?.0,
+            )),
+            ElementType::Symbol => Some(RawBsonRef::Symbol(self.len_str_at(self.value_start)?.0)),
             ElementType::EmbeddedDocument => {
                 let doc =
                     RawDocument::from_bytes(self.bytes.get(self.value_start..self.element_end)?)
@@ -329,6 +411,82 @@ impl<'a> RawField<'a> {
             ElementType::Decimal128 => Some(RawBsonRef::Decimal128(bson::Decimal128::from_bytes(
                 self.fixed()?,
             ))),
+            ElementType::Undefined => Some(RawBsonRef::Undefined),
+            ElementType::MinKey => Some(RawBsonRef::MinKey),
+            ElementType::MaxKey => Some(RawBsonRef::MaxKey),
+            ElementType::Timestamp => {
+                // Little-endian increment, then little-endian seconds.
+                let [i0, i1, i2, i3, t0, t1, t2, t3] = self.fixed::<8>()?;
+                Some(RawBsonRef::Timestamp(bson::Timestamp {
+                    increment: u32::from_le_bytes([i0, i1, i2, i3]),
+                    time: u32::from_le_bytes([t0, t1, t2, t3]),
+                }))
+            }
+            ElementType::Binary => self.binary().map(RawBsonRef::Binary),
+            ElementType::RegularExpression => {
+                let (pattern, after_pattern) = self.cstr_at(self.value_start)?;
+                let (options, _) = self.cstr_at(after_pattern)?;
+                Some(RawBsonRef::RegularExpression(RawRegexRef {
+                    pattern,
+                    options,
+                }))
+            }
+            ElementType::JavaScriptCodeWithScope => {
+                // i32 total length (covering itself) + code string + scope doc.
+                let total = usize::try_from(i32::from_le_bytes(self.fixed::<4>()?)).ok()?;
+                let end = self.value_start.checked_add(total)?;
+                let (code, scope_start) = self.len_str_at(self.value_start.checked_add(4)?)?;
+                let scope = RawDocument::from_bytes(self.bytes.get(scope_start..end)?).ok()?;
+                Some(RawBsonRef::JavaScriptCodeWithScope(
+                    RawJavaScriptCodeWithScopeRef { code, scope },
+                ))
+            }
+            ElementType::DbPointer => self.db_pointer(),
+        }
+    }
+
+    /// Decode a Binary value: `i32 len` + subtype byte + `len` data bytes.
+    ///
+    /// The deprecated "old binary" subtype (0x02) nests a second `i32` length
+    /// inside the data; like the `bson` crate, it must equal `len - 4` and the
+    /// returned bytes exclude it.
+    fn binary(&self) -> Option<RawBinaryRef<'a>> {
+        let len = usize::try_from(i32::from_le_bytes(self.fixed::<4>()?)).ok()?;
+        let subtype_at = self.value_start.checked_add(4)?;
+        let subtype = BinarySubtype::from(*self.bytes.get(subtype_at)?);
+        let data_start = subtype_at.checked_add(1)?;
+        let data = self.bytes.get(data_start..data_start.checked_add(len)?)?;
+        let bytes = if matches!(subtype, BinarySubtype::BinaryOld) {
+            let (inner_len, rest) = data.split_first_chunk::<4>()?;
+            let inner_len = usize::try_from(i32::from_le_bytes(*inner_len)).ok()?;
+            if inner_len != rest.len() {
+                return None;
+            }
+            rest
+        } else {
+            data
+        };
+        Some(RawBinaryRef { subtype, bytes })
+    }
+
+    /// Decode a DBPointer value.
+    ///
+    /// `RawDbPointerRef` has no public constructor, so this asks the `bson`
+    /// crate to decode the element from the document that holds it. The extra
+    /// scan only runs for DBPointer, a deprecated type.
+    fn db_pointer(&self) -> Option<RawBsonRef<'a>> {
+        let doc_end = self
+            .doc_start
+            .checked_add(read_len(self.bytes, self.doc_start)?)?;
+        let doc = RawDocument::from_bytes(self.bytes.get(self.doc_start..doc_end)?).ok()?;
+        // The key sits between the type byte and the nul before the value.
+        let key_start = self.element_start.checked_add(1)?;
+        let key_end = self.value_start.checked_sub(1)?;
+        let key = std::str::from_utf8(self.bytes.get(key_start..key_end)?).ok()?;
+        // `get` returns the first field with this key — the same one the
+        // scanner found, as both stop at the first match.
+        match doc.get(key).ok()?? {
+            pointer @ RawBsonRef::DbPointer(_) => Some(pointer),
             _ => None,
         }
     }
@@ -409,6 +567,7 @@ impl RawFieldLoc {
 
 /// Lightweight field location without a byte reference.
 struct FieldLoc {
+    doc_start: usize,
     element_type: ElementType,
     element_start: usize,
     value_start: usize,
@@ -419,6 +578,7 @@ impl FieldLoc {
     fn bind(self, bytes: &[u8]) -> RawField<'_> {
         RawField {
             bytes,
+            doc_start: self.doc_start,
             element_type: self.element_type,
             element_start: self.element_start,
             value_start: self.value_start,
@@ -461,6 +621,7 @@ fn scan_field(bytes: &[u8], base: usize, field_name: &str) -> Option<FieldLoc> {
 
         if name == target {
             return Some(FieldLoc {
+                doc_start: base,
                 element_type,
                 element_start,
                 value_start,
@@ -540,6 +701,7 @@ fn scan_field_checked(
 
         if name == target {
             return Ok(Some(FieldLoc {
+                doc_start: base,
                 element_type,
                 element_start,
                 value_start,
@@ -570,25 +732,6 @@ fn resolve_path_checked(
         return Ok(None);
     }
     resolve_path_checked(bytes, loc.value_start, rest)
-}
-
-/// Does [`RawField::value`] convert this element type to a `RawBsonRef`?
-/// (Used by [`RawField::try_value`] to tell "truncated" from "unconvertible".)
-fn value_is_converting(t: ElementType) -> bool {
-    matches!(
-        t,
-        ElementType::Double
-            | ElementType::String
-            | ElementType::EmbeddedDocument
-            | ElementType::Array
-            | ElementType::ObjectId
-            | ElementType::Boolean
-            | ElementType::DateTime
-            | ElementType::Null
-            | ElementType::Int32
-            | ElementType::Int64
-            | ElementType::Decimal128
-    )
 }
 
 // ── Multikey path traversal ─────────────────────────────────────
@@ -912,8 +1055,10 @@ mod tests {
 
     #[test]
     fn skip_unknown_type_returns_none() {
-        assert!(skip_bson_value(0xFF, &[0; 32], 0).is_none());
-        assert!(skip_bson_value(0x06, &[0; 32], 0).is_none()); // Undefined (deprecated)
+        // 0x14 and 0x80 are not BSON element types (0x06, 0x7F and 0xFF are:
+        // Undefined, MaxKey and MinKey).
+        assert!(skip_bson_value(0x14, &[0; 32], 0).is_none());
+        assert!(skip_bson_value(0x80, &[0; 32], 0).is_none());
     }
 
     #[test]
@@ -1019,8 +1164,8 @@ mod tests {
     #[test]
     fn try_skip_unknown_type_is_unknown() {
         assert_eq!(
-            try_skip_bson_value(0xFF, &[0; 8], 0),
-            Err(RawBsonError::UnknownType(0xFF))
+            try_skip_bson_value(0x14, &[0; 8], 0),
+            Err(RawBsonError::UnknownType(0x14))
         );
     }
 
@@ -1075,6 +1220,7 @@ mod tests {
     fn field_over(etype: ElementType, bytes: &[u8], element_end: usize) -> RawField<'_> {
         RawField {
             bytes,
+            doc_start: 0,
             element_type: etype,
             element_start: 0,
             value_start: 0,
@@ -1130,18 +1276,242 @@ mod tests {
     }
 
     #[test]
-    fn try_value_non_converting_type_is_ok_none() {
-        // Timestamp is valid but value() doesn't convert it → Ok(None), not Err.
-        let doc = rawdoc! { "ts": bson::Timestamp { time: 1, increment: 2 } };
-        let field = RawField::get(doc_bytes(&doc), "ts").unwrap();
-        assert_eq!(field.try_value(), Ok(None));
+    fn try_value_valid_is_ok() {
+        let doc = rawdoc! { "n": 5_i32 };
+        let field = RawField::get(doc_bytes(&doc), "n").unwrap();
+        assert_eq!(field.try_value(), Ok(RawBsonRef::Int32(5)));
+    }
+
+    // ── Rare element types (#116) ─────────────────────────────
+
+    /// A length-prefixed BSON string payload.
+    fn lenstr(s: &str) -> Vec<u8> {
+        let mut v = ((s.len() + 1) as i32).to_le_bytes().to_vec();
+        v.extend_from_slice(s.as_bytes());
+        v.push(0);
+        v
+    }
+
+    /// Assemble a document from `(type byte, key, value bytes)` elements.
+    fn raw_doc(elements: &[(u8, &str, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (t, key, value) in elements {
+            body.push(*t);
+            body.extend_from_slice(key.as_bytes());
+            body.push(0);
+            body.extend_from_slice(value);
+        }
+        let mut doc = ((4 + body.len() + 1) as i32).to_le_bytes().to_vec();
+        doc.extend_from_slice(&body);
+        doc.push(0);
+        doc
+    }
+
+    /// Value bytes of every element type `value()` used to skip (#116), plus
+    /// a deprecated old-subtype Binary. Keys name the type.
+    fn rare_elements() -> Vec<(u8, &'static str, Vec<u8>)> {
+        let mut binary = 3_i32.to_le_bytes().to_vec();
+        binary.push(0x00); // generic subtype
+        binary.extend_from_slice(&[1, 2, 3]);
+        // Old binary: outer len 6 = inner i32 (2) + 2 data bytes.
+        let mut binary_old = 6_i32.to_le_bytes().to_vec();
+        binary_old.push(0x02);
+        binary_old.extend_from_slice(&2_i32.to_le_bytes());
+        binary_old.extend_from_slice(&[7, 8]);
+        let mut timestamp = 2_u32.to_le_bytes().to_vec(); // increment
+        timestamp.extend_from_slice(&1_u32.to_le_bytes()); // time
+        let mut pointer = lenstr("db.c");
+        pointer.extend_from_slice(&[0xAB; 12]);
+        let scope = raw_doc(&[(0x10, "x", 1_i32.to_le_bytes().to_vec())]);
+        let code = lenstr("f(x)");
+        let mut code_w_s = ((4 + code.len() + scope.len()) as i32)
+            .to_le_bytes()
+            .to_vec();
+        code_w_s.extend_from_slice(&code);
+        code_w_s.extend_from_slice(&scope);
+        vec![
+            (0x05, "bin", binary),
+            (0x05, "bin_old", binary_old),
+            (0x06, "undef", vec![]),
+            (0x0B, "re", b"^a\0i\0".to_vec()),
+            (0x0C, "ptr", pointer),
+            (0x0D, "js", lenstr("f()")),
+            (0x0E, "sym", lenstr("s")),
+            (0x0F, "js_scope", code_w_s),
+            (0x11, "ts", timestamp),
+            (0x7F, "max", vec![]),
+            (0xFF, "min", vec![]),
+        ]
     }
 
     #[test]
-    fn try_value_valid_is_ok_some() {
-        let doc = rawdoc! { "n": 5_i32 };
-        let field = RawField::get(doc_bytes(&doc), "n").unwrap();
-        assert_eq!(field.try_value(), Ok(Some(RawBsonRef::Int32(5))));
+    fn value_decodes_every_rare_type() {
+        let bytes = raw_doc(&rare_elements());
+        let oracle = RawDocument::from_bytes(&bytes).unwrap();
+        for (_, key, _) in rare_elements() {
+            let field = RawField::get(&bytes, key).unwrap();
+            let expected = oracle.get(key).unwrap().unwrap();
+            assert_eq!(field.value(), Some(expected), "{key}");
+            assert_eq!(field.try_value(), Ok(expected), "{key}");
+        }
+        // Spot-check the decoded contents, not just parity with `bson`.
+        let get = |k| RawField::get(&bytes, k).unwrap().value().unwrap();
+        assert_eq!(
+            get("ts"),
+            RawBsonRef::Timestamp(bson::Timestamp {
+                time: 1,
+                increment: 2
+            })
+        );
+        let RawBsonRef::Binary(b) = get("bin_old") else {
+            panic!()
+        };
+        assert_eq!(
+            (b.subtype, b.bytes),
+            (BinarySubtype::BinaryOld, &[7, 8][..])
+        );
+        let RawBsonRef::RegularExpression(re) = get("re") else {
+            panic!()
+        };
+        assert_eq!((re.pattern.as_str(), re.options.as_str()), ("^a", "i"));
+        let RawBsonRef::JavaScriptCodeWithScope(cws) = get("js_scope") else {
+            panic!()
+        };
+        assert_eq!(cws.code, "f(x)");
+        assert_eq!(cws.scope.get_i32("x").unwrap(), 1);
+        let RawBsonRef::DbPointer(_) = get("ptr") else {
+            panic!()
+        };
+        assert_eq!(get("sym"), RawBsonRef::Symbol("s"));
+        assert_eq!(get("js"), RawBsonRef::JavaScriptCode("f()"));
+    }
+
+    #[test]
+    fn value_decodes_rare_types_in_sub_document() {
+        // DBPointer decoding re-reads the *containing* document, so check it
+        // (and the rest) one level down.
+        let inner = raw_doc(&rare_elements());
+        let bytes = raw_doc(&[
+            (0x10, "n", 1_i32.to_le_bytes().to_vec()),
+            (0x03, "sub", inner),
+        ]);
+        let oracle = RawDocument::from_bytes(&bytes).unwrap();
+        let sub = oracle.get_document("sub").unwrap();
+        for (_, key, _) in rare_elements() {
+            let path = format!("sub.{key}");
+            let field = RawField::get_path(&bytes, &path).unwrap();
+            assert_eq!(
+                field.value(),
+                Some(sub.get(key).unwrap().unwrap()),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_steps_over_every_rare_type() {
+        // Before #116 the scanner stopped at regex, DBPointer, JavaScript,
+        // Symbol, MinKey, MaxKey and Undefined, hiding every later field.
+        let mut elements = rare_elements();
+        elements.push((0x10, "after", 7_i32.to_le_bytes().to_vec()));
+        let bytes = raw_doc(&elements);
+        let after = RawField::get(&bytes, "after").unwrap();
+        assert_eq!(after.value(), Some(RawBsonRef::Int32(7)));
+        let after = RawField::try_get(&bytes, "after").unwrap().unwrap();
+        assert_eq!(after.try_value(), Ok(RawBsonRef::Int32(7)));
+        assert_eq!(
+            RawField::get_value(&bytes, "after"),
+            Some(RawBsonRef::Int32(7))
+        );
+    }
+
+    #[test]
+    fn value_truncated_rare_type_is_none() {
+        // Cut the buffer at every offset inside each value: `value()` must be
+        // `None` and `try_value()` `Truncated`, never a panic or a misread.
+        let bytes = raw_doc(&rare_elements());
+        for (etype, key, value) in rare_elements() {
+            let full = RawField::get(&bytes, key).unwrap();
+            for cut in 0..value.len() {
+                let short = &bytes[..full.value_start + cut];
+                let field = RawField {
+                    bytes: short,
+                    doc_start: 0,
+                    element_type: ElementType::from(etype).unwrap(),
+                    element_start: full.element_start,
+                    value_start: full.value_start,
+                    element_end: full.element_end,
+                };
+                assert_eq!(field.value(), None, "{key} cut at {cut}");
+                assert_eq!(
+                    field.try_value(),
+                    Err(RawBsonError::Truncated),
+                    "{key} cut at {cut}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skip_truncated_rare_type_is_none() {
+        for (etype, key, value) in rare_elements() {
+            for cut in 0..value.len() {
+                let short = &value[..cut];
+                assert_eq!(skip_bson_value(etype, short, 0), None, "{key} cut at {cut}");
+                assert_eq!(
+                    try_skip_bson_value(etype, short, 0),
+                    Err(RawBsonError::Truncated),
+                    "{key} cut at {cut}"
+                );
+            }
+            assert_eq!(
+                skip_bson_value(etype, &value, 0),
+                Some(value.len()),
+                "{key}"
+            );
+            assert_eq!(
+                try_skip_bson_value(etype, &value, 0),
+                Ok(value.len()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn value_malformed_rare_type_is_none() {
+        // Old binary whose inner length disagrees with the outer one.
+        let mut bad_old = 6_i32.to_le_bytes().to_vec();
+        bad_old.push(0x02);
+        bad_old.extend_from_slice(&5_i32.to_le_bytes());
+        bad_old.extend_from_slice(&[7, 8]);
+        // Old binary too short to hold its inner length.
+        let mut short_old = 2_i32.to_le_bytes().to_vec();
+        short_old.push(0x02);
+        short_old.extend_from_slice(&[7, 8]);
+        // Code-with-scope whose total length ends inside the scope document.
+        let scope = raw_doc(&[]);
+        let code = lenstr("f");
+        let mut bad_scope = ((4 + code.len() + scope.len() - 1) as i32)
+            .to_le_bytes()
+            .to_vec();
+        bad_scope.extend_from_slice(&code);
+        bad_scope.extend_from_slice(&scope);
+        // Regex pattern that is not UTF-8.
+        let bad_re = b"\xFF\0\0".to_vec();
+        // JavaScript code / Symbol with a zero length (the nul is counted).
+        let zero_len = 0_i32.to_le_bytes().to_vec();
+        for (etype, value) in [
+            (ElementType::Binary, bad_old),
+            (ElementType::Binary, short_old),
+            (ElementType::JavaScriptCodeWithScope, bad_scope),
+            (ElementType::RegularExpression, bad_re),
+            (ElementType::JavaScriptCode, zero_len.clone()),
+            (ElementType::Symbol, zero_len),
+        ] {
+            let field = field_over(etype, &value, value.len());
+            assert_eq!(field.value(), None, "{etype:?}");
+            assert_eq!(field.try_value(), Err(RawBsonError::Truncated), "{etype:?}");
+        }
     }
 
     // ── try_get boundary: corruption vs. absence ──────────────
@@ -1361,6 +1731,19 @@ mod tests {
         "missing",
         "n.missing",
         "n.deep.y.z",
+        // Rare types (#116), top level and nested under `r`.
+        "bin_old",
+        "undef",
+        "re",
+        "ptr",
+        "js",
+        "sym",
+        "js_scope",
+        "max",
+        "min",
+        "r.ptr",
+        "r.js_scope",
+        "r.re",
     ];
 
     const MULTIKEY_PATHS: &[&str] = &["tags.[]", "tags.[].c", "n.deep.arr.[].k", "n.x", "s"];
@@ -1383,7 +1766,8 @@ mod tests {
         }
         for pos in 0..=bytes.len() + 1 {
             for tb in [
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x09, 0x0A, 0x10, 0x11,
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+                0x0F, 0x10, 0x11, 0x7F, 0xFF,
             ] {
                 let _ = skip_bson_value(tb, bytes, pos);
                 let _ = try_skip_bson_value(tb, bytes, pos);
@@ -1401,10 +1785,23 @@ mod tests {
         }
     }
 
+    /// The documents the corruption tests mangle: [`rich_doc`], and every rare
+    /// element type at the top level and again in a sub-document `r`.
+    fn corpus() -> Vec<Vec<u8>> {
+        let rare = rare_elements();
+        let mut with_nested = rare.clone();
+        with_nested.push((0x03, "r", raw_doc(&rare)));
+        vec![rich_doc().as_bytes().to_vec(), raw_doc(&with_nested)]
+    }
+
     #[test]
     fn no_panic_on_any_truncation() {
-        let doc = rich_doc();
-        let bytes = doc.as_bytes();
+        for bytes in corpus() {
+            truncate_each(&bytes);
+        }
+    }
+
+    fn truncate_each(bytes: &[u8]) {
         for cut in 0..bytes.len() {
             // Plain truncation: the outer header now overstates the length.
             exercise(&bytes[..cut]);
@@ -1422,8 +1819,12 @@ mod tests {
 
     #[test]
     fn no_panic_on_any_single_byte_corruption() {
-        let doc = rich_doc();
-        let bytes = doc.as_bytes();
+        for bytes in corpus() {
+            corrupt_each_byte(&bytes);
+        }
+    }
+
+    fn corrupt_each_byte(bytes: &[u8]) {
         for at in 0..bytes.len() {
             for val in [0x00, 0x01, 0x03, 0x04, 0x05, 0x7F, 0x80, 0xFE, 0xFF] {
                 let mut corrupt = bytes.to_vec();
@@ -1438,8 +1839,12 @@ mod tests {
         // Overwrite each 4-byte window with lengths chosen to hit sign,
         // overflow and off-by-one edges, so every length header in the
         // document (outer, nested docs, arrays, strings, binary) is covered.
-        let doc = rich_doc();
-        let bytes = doc.as_bytes();
+        for bytes in corpus() {
+            corrupt_each_length(&bytes);
+        }
+    }
+
+    fn corrupt_each_length(bytes: &[u8]) {
         let lens = [
             i32::MIN,
             -1,
@@ -1479,13 +1884,27 @@ mod tests {
     // ── value() edge cases ────────────────────────────────────
 
     #[test]
-    fn value_unknown_type_returns_none() {
-        // Build a field with a fake unknown type by overriding element_type
-        // We use Timestamp which our value() doesn't handle → returns None
-        let doc = rawdoc! { "ts": bson::Timestamp { time: 1, increment: 1 } };
+    fn value_timestamp() {
+        // Timestamp read as `None` before #116.
+        let doc = rawdoc! { "ts": bson::Timestamp { time: 1, increment: 2 } };
         let field = RawField::get(doc_bytes(&doc), "ts").unwrap();
-        // Timestamp is a known ElementType that our value() doesn't convert
-        assert!(field.value().is_none());
+        assert_eq!(
+            field.value(),
+            Some(RawBsonRef::Timestamp(bson::Timestamp {
+                time: 1,
+                increment: 2
+            }))
+        );
+    }
+
+    #[test]
+    fn value_string_missing_nul_is_none() {
+        // The length counts a trailing nul; a value whose last byte isn't one
+        // is malformed, not a shorter string.
+        let mut buf = 3_i32.to_le_bytes().to_vec();
+        buf.extend_from_slice(b"hiX");
+        let field = field_over(ElementType::String, &buf, buf.len());
+        assert_eq!(field.value(), None);
     }
 
     #[test]
