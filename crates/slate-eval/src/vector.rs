@@ -13,6 +13,45 @@
 //! is closer → `ORDER BY … DESC`), while **`euclidean` is a distance** (lower is
 //! closer → `ORDER BY … ASC`). [`VectorMetric::higher_is_closer`] reports which.
 
+use bson::Bson;
+use bson::raw::RawBsonRef;
+
+use crate::eval::decimal_to_f64;
+
+/// Read a vector element as `f64`: `Int32`, `Int64`, `Double`, or a
+/// `Decimal128` by its f64 value (as every other number-reading function does).
+/// `None` for anything else, which makes the whole vector unusable.
+///
+/// The scalar `VECTORDISTANCE` and the flat-index top-k both read vectors
+/// through here (or [`raw_element_f64`]), so a query vector reads the same on a
+/// full scan and on an index seek.
+pub fn element_f64(b: &Bson) -> Option<f64> {
+    match b {
+        Bson::Int32(i) => Some(f64::from(*i)),
+        Bson::Int64(i) => Some(*i as f64),
+        Bson::Double(f) => Some(*f),
+        Bson::Decimal128(d) => decimal_to_f64(d),
+        _ => None,
+    }
+}
+
+/// [`element_f64`] for a raw BSON element.
+pub fn raw_element_f64(b: RawBsonRef<'_>) -> Option<f64> {
+    match b {
+        RawBsonRef::Int32(i) => Some(f64::from(i)),
+        RawBsonRef::Int64(i) => Some(i as f64),
+        RawBsonRef::Double(f) => Some(f),
+        RawBsonRef::Decimal128(d) => decimal_to_f64(&d),
+        _ => None,
+    }
+}
+
+/// A BSON array read as a vector: every element through [`element_f64`], or
+/// `None` if any element isn't a number.
+pub fn vector_f64(arr: &[Bson]) -> Option<Vec<f64>> {
+    arr.iter().map(element_f64).collect()
+}
+
 /// The distance/similarity function `VECTORDISTANCE` (and a flat vector index)
 /// can be built for — Cosmos's three metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,5 +193,45 @@ mod tests {
         assert!(VectorMetric::Cosine.higher_is_closer());
         assert!(VectorMetric::DotProduct.higher_is_closer());
         assert!(!VectorMetric::Euclidean.higher_is_closer());
+    }
+
+    #[test]
+    fn elements_read_every_number_type_including_decimal() {
+        use bson::Bson;
+        use bson::raw::RawBsonRef;
+        let dec = |s: &str| s.parse::<bson::Decimal128>().unwrap();
+        assert_eq!(element_f64(&Bson::Int32(-3)), Some(-3.0));
+        assert_eq!(
+            element_f64(&Bson::Int64(1 << 40)),
+            Some((1_i64 << 40) as f64)
+        );
+        assert_eq!(element_f64(&Bson::Double(0.5)), Some(0.5));
+        assert_eq!(element_f64(&Bson::Decimal128(dec("-2.25"))), Some(-2.25));
+        assert_eq!(
+            element_f64(&Bson::Decimal128(dec("-Infinity"))),
+            Some(f64::NEG_INFINITY)
+        );
+        assert!(element_f64(&Bson::Decimal128(dec("NaN"))).is_some_and(f64::is_nan));
+        assert_eq!(element_f64(&Bson::String("1".into())), None);
+        assert_eq!(element_f64(&Bson::Null), None);
+
+        assert_eq!(raw_element_f64(RawBsonRef::Int32(-3)), Some(-3.0));
+        assert_eq!(raw_element_f64(RawBsonRef::Int64(7)), Some(7.0));
+        assert_eq!(raw_element_f64(RawBsonRef::Double(0.5)), Some(0.5));
+        assert_eq!(
+            raw_element_f64(RawBsonRef::Decimal128(dec("1E+2"))),
+            Some(100.0)
+        );
+        assert_eq!(raw_element_f64(RawBsonRef::String("1")), None);
+
+        assert_eq!(
+            vector_f64(&[
+                Bson::Int32(1),
+                Bson::Decimal128(dec("2")),
+                Bson::Double(3.0)
+            ]),
+            Some(vec![1.0, 2.0, 3.0])
+        );
+        assert_eq!(vector_f64(&[Bson::Int32(1), Bson::Boolean(true)]), None);
     }
 }

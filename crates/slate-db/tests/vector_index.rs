@@ -247,3 +247,119 @@ fn create_vector_index_spec_carries_explicit_dtype() {
         vec!["a"]
     );
 }
+
+fn dec(s: &str) -> bson::Bson {
+    bson::Bson::Decimal128(s.parse().unwrap())
+}
+
+/// Run `sql` against `collection` with `@q` bound to `q`, collecting `_id`s.
+fn knn_ids_with(
+    db: &slate_db::Database<slate_store::MemoryStore>,
+    collection: &str,
+    sql: &str,
+    q: bson::Bson,
+) -> Vec<String> {
+    let txn = db.begin(true).unwrap();
+    let ids = db
+        .collection(collection)
+        .query(sql)
+        .params(doc! { "q": q })
+        .iter::<String>(&txn)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    txn.rollback().unwrap();
+    ids
+}
+
+#[test]
+fn decimal_query_vector_reads_the_same_with_and_without_the_index() {
+    // Regression for #119: `VECTORDISTANCE` reads a `Decimal128` element as its
+    // f64 value. The index seek must read the query vector the same way, or a
+    // decimal `@q` would rank rows on a full scan and match nothing through the
+    // index.
+    let (db, _dir) = temp_db();
+    let txn = db.begin(false).unwrap();
+    for name in [PHOTOS, "plain"] {
+        db.collections().create(name).execute(&txn).unwrap();
+        db.collection(name)
+            .insert_many(vec![
+                doc! { "_id": "x", "embedding": [1.0, 0.0, 0.0] },
+                doc! { "_id": "y", "embedding": [0.0, 1.0, 0.0] },
+                doc! { "_id": "z", "embedding": [0.6, 0.0, 0.8] },
+            ])
+            .execute(&txn)
+            .unwrap();
+    }
+    db.collection(PHOTOS)
+        .indexes()
+        .create(
+            "embedding",
+            VectorIndexOptions::float32(3, VectorMetric::Cosine),
+        )
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+
+    let sql = "SELECT VALUE c._id FROM c \
+               ORDER BY VECTORDISTANCE(c.embedding, @q) DESC LIMIT 2";
+    let txn = db.begin(true).unwrap();
+    let plan = db
+        .collection(PHOTOS)
+        .query(sql)
+        .params(doc! { "q": [dec("0.8"), dec("0"), dec("0.6")] })
+        .explain(&txn)
+        .unwrap();
+    txn.rollback().unwrap();
+    assert!(plan.contains("VectorTopK"), "{plan}");
+
+    let decimal_q = || bson::Bson::Array(vec![dec("0.8"), dec("0"), dec("0.6")]);
+    let double_q = bson::bson!([0.8, 0.0, 0.6]);
+    let want = vec!["z".to_string(), "x".to_string()];
+    assert_eq!(knn_ids_with(&db, PHOTOS, sql, double_q), want);
+    assert_eq!(knn_ids_with(&db, PHOTOS, sql, decimal_q()), want);
+    assert_eq!(knn_ids_with(&db, "plain", sql, decimal_q()), want);
+}
+
+#[test]
+fn decimal_stored_vector_is_read_on_a_full_scan_but_rejected_by_an_index() {
+    // Without a vector index, a stored decimal embedding is read by its f64
+    // value, like a double one. A vector index still rejects it on write (the
+    // index stores f32 components read from Int32/Int64/Double only); that is
+    // unchanged by #119, and keeps the index and a full scan from disagreeing.
+    let (db, _dir) = temp_db();
+    create_photos(&db);
+    let txn = db.begin(false).unwrap();
+    db.collection(PHOTOS)
+        .insert_many(vec![
+            doc! { "_id": "d", "embedding": [dec("1"), dec("0"), dec("0")] },
+            doc! { "_id": "y", "embedding": [0.0, 1.0, 0.0] },
+        ])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    assert_eq!(
+        knn_ids(
+            &db,
+            "SELECT VALUE c._id FROM c \
+             ORDER BY VECTORDISTANCE(c.embedding, [0.9, 0.1, 0.0]) DESC LIMIT 1",
+        ),
+        vec!["d"]
+    );
+
+    let txn = db.begin(false).unwrap();
+    let err = db
+        .collection(PHOTOS)
+        .indexes()
+        .create(
+            "embedding",
+            VectorIndexOptions::float32(3, VectorMetric::Cosine),
+        )
+        .execute(&txn)
+        .unwrap_err();
+    assert!(
+        matches!(err, DbError::InvalidDocument(_)),
+        "expected InvalidDocument, got {err:?}"
+    );
+    txn.rollback().unwrap();
+}
