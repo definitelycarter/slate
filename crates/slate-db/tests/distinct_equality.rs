@@ -286,10 +286,25 @@ fn distinct_compares_rare_bson_types_by_value() {
         let db = open(docs.clone(), "v", indexed);
         let distinct = sql(&db, "SELECT DISTINCT VALUE c.v FROM c");
         assert_eq!(distinct.len(), want, "indexed={indexed}: {distinct:?}");
-        for v in [bin(0, 1), bin(0, 2), bin(4, 1), ts(1, 2), ts(2, 1), re("a"), re("b")] {
-            assert!(distinct.contains(&v), "indexed={indexed}: {v:?} in {distinct:?}");
+        for v in [
+            bin(0, 1),
+            bin(0, 2),
+            bin(4, 1),
+            ts(1, 2),
+            ts(2, 1),
+            re("a"),
+            re("b"),
+        ] {
+            assert!(
+                distinct.contains(&v),
+                "indexed={indexed}: {v:?} in {distinct:?}"
+            );
         }
-        assert_eq!(find_distinct(&db, "v").len(), want, "find indexed={indexed}");
+        assert_eq!(
+            find_distinct(&db, "v").len(),
+            want,
+            "find indexed={indexed}"
+        );
         let groups = sql(&db, "SELECT VALUE c.v FROM c GROUP BY c.v");
         assert_eq!(shown(distinct), shown(groups), "indexed={indexed}");
     }
