@@ -232,19 +232,11 @@ fn disagreement(
     None
 }
 
-/// Issue #18 (fixed by PR #60, not yet merged): with a compound index whose
-/// leading field is `g`, a filter on `g` makes SQL read the compound index and
-/// drop documents whose `v` is missing, null, an array or a sub-document (and
-/// NaN, which has no index key either), while `find` keeps them. These cases are skipped by `find_and_sql_sort_alike`
-/// and checked by the ignored `known_issue_18_compound_g_v` test; drop this
-/// filter once #60 merges.
-fn known_18(setup: &[&str], filter_name: &str) -> bool {
-    setup == ["g", "v"] && filter_name.starts_with("g=")
-}
-
-/// Run every case; return `(cases run, failures)`. `include` picks the cases by
-/// `(setup, filter name)`.
-fn run_cases(include: impl Fn(&[&str], &str) -> bool) -> (usize, Vec<String>) {
+/// Run every case on every setup; return `(cases run, failures)`.
+///
+/// This includes the compound `[g, v]` index with a filter on `g`, where SQL
+/// used to drop documents whose `v` had no index key (issue #18).
+fn run_cases() -> (usize, Vec<String>) {
     let dbs: Vec<_> = SETUPS.iter().map(|s| open(s)).collect();
     let mut cases = 0;
     let mut failures = Vec::new();
@@ -256,9 +248,6 @@ fn run_cases(include: impl Fn(&[&str], &str) -> bool) -> (usize, Vec<String>) {
                 let base_find = run_find(&dbs[0], &mfilter, sort, limit);
                 let base_sql = run_sql(&dbs[0], &sql);
                 for (setup, db) in SETUPS.iter().zip(&dbs) {
-                    if !include(setup, fname) {
-                        continue;
-                    }
                     cases += 1;
                     let found = run_find(db, &mfilter, sort, limit);
                     let queried = run_sql(db, &sql);
@@ -280,21 +269,9 @@ fn run_cases(include: impl Fn(&[&str], &str) -> bool) -> (usize, Vec<String>) {
 
 #[test]
 fn find_and_sql_sort_alike() {
-    let (cases, failures) = run_cases(|setup, fname| !known_18(setup, fname));
-    assert!(cases > 400, "only {cases} cases ran");
-    assert!(
-        failures.is_empty(),
-        "{} disagreements across {cases} cases:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
-}
-
-#[test]
-#[ignore = "issue #18: SQL over compound index [g, v] drops docs whose v is missing/null/NaN/array/sub-doc; fixed by PR #60"]
-fn known_issue_18_compound_g_v() {
-    let (cases, failures) = run_cases(known_18);
-    assert!(cases > 0);
+    let (cases, failures) = run_cases();
+    let all = filters().len() * SORTS.len() * LIMITS.len() * SETUPS.len();
+    assert_eq!(cases, all, "only {cases} of {all} cases ran");
     assert!(
         failures.is_empty(),
         "{} disagreements across {cases} cases:\n{}",
@@ -304,22 +281,18 @@ fn known_issue_18_compound_g_v() {
 }
 
 /// Hand-written orderings, on every setup and through both APIs.
-///
-/// NaN (`d08`) is left out of the checked sequence: it compares equal to every
-/// number, so it has no single correct position (it lands wherever the sort's
-/// tie-break puts it). Both APIs still have to agree on it, which
-/// `find_and_sql_sort_alike` checks.
 #[test]
 fn fixed_orderings() {
     let expected: [(SortKeys, Option<usize>, Vec<&str>); 4] = [
-        // missing < null < false < true < numbers (3, 3L and 3.0 tie, broken by
-        // _id) < strings < arrays (which tie) < documents (which tie).
+        // missing < null < false < true < numbers (NaN lowest; 3, 3L and 3.0
+        // tie, broken by _id) < strings < arrays (which tie) < documents
+        // (which tie).
         (
             &[("v", Asc), ("_id", Asc)],
             None,
             vec![
-                "d01", "d02", "d12", "d11", "d06", "d07", "d03", "d04", "d05", "d18", "d10", "d19",
-                "d09", "d13", "d14", "d15", "d16", "d17",
+                "d01", "d02", "d12", "d11", "d08", "d06", "d07", "d03", "d04", "d05", "d18", "d10",
+                "d19", "d09", "d13", "d14", "d15", "d16", "d17",
             ],
         ),
         (
@@ -340,14 +313,11 @@ fn fixed_orderings() {
             vec!["d04", "d07", "d03", "d10"],
         ),
     ];
-    let without_nan = |docs: Vec<Document>| -> Vec<String> {
-        ids(&docs).into_iter().filter(|id| id != "d08").collect()
-    };
     for setup in SETUPS {
         let db = open(setup);
         for (sort, limit, want) in &expected {
-            let found = without_nan(run_find(&db, &doc! {}, sort, *limit));
-            let queried = without_nan(run_sql(&db, &sql_text(None, sort, *limit)));
+            let found = ids(&run_find(&db, &doc! {}, sort, *limit));
+            let queried = ids(&run_sql(&db, &sql_text(None, sort, *limit)));
             assert_eq!(found, *want, "[{setup:?}] find, sort {sort:?}");
             assert_eq!(queried, *want, "[{setup:?}] SQL, sort {sort:?}");
         }
