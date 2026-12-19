@@ -244,7 +244,9 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **[Unique Indexes](./rfcs/unique-indexes.md)** — *done.* Scalar
   uniqueness via a dual `i`/`u` key format, single-field or compound; numbers
   compare as `f64`; missing counts as null unless the index is `sparse`
-  (MongoDB semantics); scalar-only.
+  (MongoDB semantics); scalar-only. Components are length-prefixed in the
+  `u` key, so strings holding a type byte can't collide (index-encoding v5,
+  [#115](https://github.com/definitelycarter/slate/issues/115)).
 - **[User-Defined Logic](./rfcs/user-defined-logic.md)** — *partially implemented.*
   Triggers, validators, and UDFs are all native now (see Native Functions);
   computed fields, custom key extractors, partial-index filters, and transform

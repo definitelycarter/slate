@@ -59,7 +59,13 @@ use super::transaction::KvTransaction;
 ///   per component for a compound index. The v3 → v4 step rebuilds every
 ///   unique index's entries from the records and refuses, leaving the store
 ///   unchanged, if existing data clashes under the new rules.
-pub(crate) const INDEX_ENCODING_VERSION: u8 = 4;
+/// - `5` — every unique-key component carries a `u32` length after its type
+///   byte (`[type][len][value]`), so a component's bytes can't run into the
+///   next one's: v4's `("a", "b\x02c")` and `("a\x02b", "c")` were one
+///   compound key (#115). Slots are the same values as in v4, so the v4 → v5
+///   step rebuilds every unique index's entries from the records and can't
+///   meet a clash v4 would have let in.
+pub(crate) const INDEX_ENCODING_VERSION: u8 = 5;
 
 /// Current catalog format version. Bumped whenever the catalog layout
 /// (`CollectionMeta`, the index-config value) changes in a way an older binary

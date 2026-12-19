@@ -1,8 +1,9 @@
 //! Which documents a unique index lets coexist (issue #20): numbers compare as
 //! query equality does, a missing field and `null` share one null slot, and a
 //! `sparse` index skips a document missing the field (every field, for a
-//! compound index) but not an explicit `null` — MongoDB's rules. Each pair runs
-//! through every write path: insert, update, replace, upsert and the backfill of
+//! compound index) but not an explicit `null` — MongoDB's rules. A string
+//! holding a type byte doesn't make two different compound values collide
+//! (#115). Each pair runs through every write path: insert, update, replace, upsert and the backfill of
 //! a new index over existing documents, on the memory store; insert, update and
 //! backfill also run on redb.
 
@@ -180,8 +181,86 @@ fn cases() -> Vec<Case> {
             doc! { "v": Bson::Null },
             !sparse,
         ));
+        cases.extend(type_byte_cases(sparse));
     }
     cases
+}
+
+/// Strings holding a type byte (#115). Before index-encoding v5 each pair of
+/// different combinations below had the same compound key, because a string's
+/// bytes ran straight into the next component's type byte; they must coexist,
+/// while a real duplicate still clashes.
+fn type_byte_cases(sparse: bool) -> Vec<Case> {
+    let single: &'static [&'static str] = &["v"];
+    let compound: &'static [&'static str] = &["v", "g"];
+    // A negative double whose 8-byte key is `?AAAAAA\n` (`\n` is the Null
+    // type byte): ASCII, so a string can hold the same bytes.
+    let number = f64::from_bits(!u64::from_be_bytes(*b"?AAAAAA\n"));
+    vec![
+        // String then string, from the issue: both were `[2]a[2]b[2]c`.
+        case(
+            compound,
+            sparse,
+            doc! { "v": "a", "g": "b\u{2}c" },
+            doc! { "v": "a\u{2}b", "g": "c" },
+            false,
+        ),
+        // String then number: both were `[2]a[1]?AAAAAA[10]`, the second
+        // ending in a null `g`.
+        case(
+            compound,
+            sparse,
+            doc! { "v": "a", "g": number },
+            doc! { "v": "a\u{1}?AAAAAA", "g": Bson::Null },
+            false,
+        ),
+        // String then a missing (null) component: both were `[2]a[2]b[10]`.
+        case(
+            compound,
+            sparse,
+            doc! { "v": "a", "g": "b\n" },
+            doc! { "v": "a\u{2}b" },
+            false,
+        ),
+        // Number first, string last: never ambiguous, and still distinct.
+        case(
+            compound,
+            sparse,
+            doc! { "v": 5, "g": "x\u{1}" },
+            doc! { "v": 5, "g": "x" },
+            false,
+        ),
+        // Equal combinations holding type bytes still clash.
+        case(
+            compound,
+            sparse,
+            doc! { "v": "a\u{2}b", "g": "c" },
+            doc! { "v": "a\u{2}b", "g": "c" },
+            true,
+        ),
+        case(
+            compound,
+            sparse,
+            doc! { "v": "a\u{1}?AAAAAA", "g": number },
+            doc! { "v": "a\u{1}?AAAAAA", "g": number },
+            true,
+        ),
+        // Single field: the value is the whole key.
+        case(
+            single,
+            sparse,
+            doc! { "v": "a\u{2}" },
+            doc! { "v": "a" },
+            false,
+        ),
+        case(
+            single,
+            sparse,
+            doc! { "v": "a\u{2}" },
+            doc! { "v": "a\u{2}" },
+            true,
+        ),
+    ]
 }
 
 /// One value of each type a unique key doesn't cover. Before #116, Binary,
