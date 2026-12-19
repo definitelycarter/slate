@@ -83,7 +83,7 @@ pub fn execute_with_params(query: &Query, docs: &[Bson], params: &Document) -> R
         let mut next: Vec<Row> = Vec::new();
         for row in &rows {
             let binds = bindings(row);
-            let env = Env::new(&binds, params);
+            let env = Env::new(&binds, params, query.dialect);
             if let Value::Defined(Bson::Array(items)) = eval::eval(&join.array, &env)? {
                 for item in items {
                     let mut new_row = dup_row(row);
@@ -103,7 +103,7 @@ pub fn execute_with_params(query: &Query, docs: &[Bson], params: &Document) -> R
     let mut projected: Vec<(Vec<Value>, Bson)> = Vec::new();
     for row in &rows {
         let binds = bindings(row);
-        let env = Env::new(&binds, params);
+        let env = Env::new(&binds, params, query.dialect);
 
         if let Some(pred) = &query.filter {
             // Keep the row only when the predicate is *exactly* true; undefined

@@ -110,9 +110,30 @@ where
     F: Serialize,
     S: Store + 'db,
 {
+    let plan = distinct_plan(cf, collection, field, filter, sort, skip, take, txn)?;
+    let env = txn
+        .exec_env(None, limits)
+        .with_udf_bindings(txn.udf_bindings(cf, collection));
+    Ok(Cursor::new(txn.engine_txn(), plan, env))
+}
+
+/// Lower a `distinct` request to its plan (see [`distinct_cursor`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn distinct_plan<F: Serialize, S: Store>(
+    cf: &str,
+    collection: &str,
+    field: &str,
+    filter: &F,
+    sort: Option<slate_ast::SortDirection>,
+    skip: Option<usize>,
+    take: Option<usize>,
+    txn: &Transaction<'_, S>,
+) -> Result<slate_planner::Plan, DbError> {
     let filter_raw = bson::serialize_to_raw_document_buf(filter)?;
     let predicate = slate_query::translate_filter(&filter_raw)?;
     let stmt = slate_planner::Statement::Distinct {
+        // `distinct` is a Mongo API request.
+        dialect: slate_planner::Dialect::Mongo,
         alias: slate_query::ALIAS.to_string(),
         field: field.to_string(),
         predicate,
@@ -130,11 +151,7 @@ where
         triggers: Vec::new(),
         udfs: txn.udf_bindings_map(cf, collection),
     };
-    let plan = slate_planner::plan(stmt, &ctx)?;
-    let env = txn
-        .exec_env(None, limits)
-        .with_udf_bindings(txn.udf_bindings(cf, collection));
-    Ok(Cursor::new(txn.engine_txn(), plan, env))
+    Ok(slate_planner::plan(stmt, &ctx)?)
 }
 
 impl<F: Serialize> DistinctBuilder<'_, F> {

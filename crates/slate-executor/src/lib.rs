@@ -206,6 +206,7 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
             Plan::Update {
                 collection,
                 assignments,
+                dialect,
                 hooks,
                 source,
             } => {
@@ -219,6 +220,7 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                     handle,
                     gate,
                     assignments,
+                    dialect,
                     source,
                     self.env.watch.clone(),
                 )
@@ -367,6 +369,7 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 dtype,
                 k,
                 source,
+                dialect,
             } => {
                 // The optional pre-filter sub-plan yields the candidate doc-ids
                 // (rule 1); `None` scans the whole field.
@@ -380,6 +383,7 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                     dtype,
                     k,
                     source,
+                    dialect,
                     self.env.clone(),
                 )?
             }
@@ -415,36 +419,40 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 alias,
                 array,
                 source,
+                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::unwind::execute(alias, array, source, self.env.clone())
+                nodes::unwind::execute(alias, array, source, dialect, self.env.clone())
             }
 
             Node::Project {
                 expr,
                 binding,
                 source,
+                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::project::execute(expr, binding, source, self.env.clone())
+                nodes::project::execute(expr, binding, source, dialect, self.env.clone())
             }
 
             Node::Filter {
                 predicate,
                 binding,
                 source,
+                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::filter::execute(predicate, binding, source, self.env.clone())
+                nodes::filter::execute(predicate, binding, source, dialect, self.env.clone())
             }
 
             Node::Sort {
                 keys,
                 binding,
                 source,
+                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::sort::execute(keys, binding, source, self.env.clone())?
+                nodes::sort::execute(keys, binding, source, dialect, self.env.clone())?
             }
 
             Node::Limit { skip, take, source } => {
@@ -452,9 +460,13 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 nodes::limit::execute(skip, take, source)
             }
 
-            Node::Distinct { source, flatten } => {
+            Node::Distinct {
+                source,
+                flatten,
+                dialect,
+            } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::distinct::execute(source, flatten, self.env.materialization_cap)
+                nodes::distinct::execute(source, flatten, dialect, self.env.materialization_cap)
             }
 
             Node::Aggregate {
@@ -462,6 +474,7 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                 aggregates,
                 binding,
                 source,
+                dialect,
             } => {
                 let source = self.execute_node(*source, current)?;
                 nodes::aggregate::execute(
@@ -469,6 +482,7 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                     aggregates,
                     binding,
                     source,
+                    dialect,
                     self.env.clone(),
                 )?
             }
@@ -1259,7 +1273,9 @@ mod write_path {
                 source: Box::new(Node::Scan {
                     collection: people_ref(),
                 }),
+                dialect: slate_ast::Dialect::Cosmos,
             }),
+            dialect: slate_ast::Dialect::Cosmos,
         }
     }
 
@@ -1353,6 +1369,7 @@ mod write_path {
                 }],
                 hooks: WriteHooks::default(),
                 source: matched_docs("c.age > 40"),
+                dialect: slate_ast::Dialect::Cosmos,
             },
         );
         // `Int + Int` normalizes to Int64, so read either width.
@@ -1537,7 +1554,7 @@ mod exec_env {
         // captures the matching new document as an `Insert`.
         let engine = seeded_people();
         let txn = engine.begin(false).unwrap();
-        let filter = compile_filter(&pred("c.age > 40"), "c");
+        let filter = compile_filter(&pred("c.age > 40"), "c", slate_ast::Dialect::Cosmos);
         let sink = Rc::new(WatchSink::new(vec![(
             DEFAULT_CF.into(),
             "people".into(),

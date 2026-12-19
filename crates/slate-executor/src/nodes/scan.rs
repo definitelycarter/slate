@@ -73,7 +73,9 @@ mod tests {
                         collection: people_ref(),
                     }),
                 }),
+                dialect: slate_ast::Dialect::Cosmos,
             }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         let out = Executor::new(&txn).execute_collect(plan).unwrap();
         assert_eq!(

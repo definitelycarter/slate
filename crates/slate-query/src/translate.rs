@@ -12,7 +12,7 @@
 
 use bson::raw::{RawBsonRef, RawDocument};
 use slate_ast::{
-    Assignment, BinOp, Expression, FromClause, FromSource, Literal, OrderByItem, Query,
+    Assignment, BinOp, Dialect, Expression, FromClause, FromSource, Literal, OrderByItem, Query,
     SelectClause, SortDirection, UnaryOp, UpdateOp,
 };
 
@@ -43,6 +43,9 @@ pub fn find_to_query(filter: &RawDocument, options: &FindOptions) -> Result<Quer
         .collect();
 
     Ok(Query {
+        // A find request (and the writes, which select with one) is the Mongo
+        // API.
+        dialect: Dialect::Mongo,
         select: projection(options.columns.as_deref()),
         // `find` has no DISTINCT; Mongo `distinct` takes the dedicated path.
         distinct: false,
@@ -1102,6 +1105,15 @@ mod tests {
         };
         let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["_id", "name"]);
+    }
+
+    /// A find is the Mongo API, so the query it becomes carries the Mongo
+    /// dialect.
+    #[test]
+    fn find_queries_are_mongo() {
+        let raw = RawDocumentBuf::try_from(&doc! { "a": 1 }).unwrap();
+        let q = find_to_query(&raw, &FindOptions::default()).unwrap();
+        assert_eq!(q.dialect, slate_ast::Dialect::Mongo);
     }
 
     #[test]

@@ -7,13 +7,16 @@
 //! nothing), matching Cosmos.
 
 use bson::Bson;
+use slate_ast::Dialect;
 
 use crate::error::Result;
 use crate::value::Value;
 
 use super::{arity_err, contains_eq};
 
-pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
+/// `_dialect` is the query's comparator. Elements still compare with
+/// `contains_eq` under every dialect; moving to the shared comparator is #118.
+pub(super) fn eval(name: &str, args: Vec<Value>, _dialect: Dialect) -> Result<Value> {
     if args.len() < 2 {
         return Err(arity_err(name, "at least 2"));
     }
@@ -40,7 +43,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use crate::value::Value;
     use bson::Bson;
 

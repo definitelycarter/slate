@@ -31,6 +31,8 @@
 
 mod collection;
 mod collections;
+#[cfg(test)]
+mod dialect_tests;
 mod distinct;
 mod exec;
 mod index;

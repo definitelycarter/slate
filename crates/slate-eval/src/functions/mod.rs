@@ -31,6 +31,7 @@
 use std::cmp::Ordering;
 
 use bson::Bson;
+use slate_ast::Dialect;
 
 use crate::error::{EvalError, Result};
 use crate::eval::decimal_to_f64;
@@ -139,14 +140,17 @@ mod vectordistance;
 /// Declares the builtin dispatch once and generates both [`call`] (the
 /// name→function `match`) and [`DISPATCHED`] (its arm names) from the same arms,
 /// so the name list [`is_builtin`] checks can't drift from what `call` handles.
-/// `$name`/`$args` name `call`'s parameters, so the arms can use them.
+/// `$name`/`$args`/`$dialect` name `call`'s parameters, so the arms can use them.
 macro_rules! builtins {
-    ($name:ident, $args:ident; $($fname:literal => $body:expr,)*) => {
+    ($name:ident, $args:ident, $dialect:ident; $($fname:literal => $body:expr,)*) => {
         /// Every name [`call`] dispatches, upper-case.
         const DISPATCHED: &[&str] = &[$($fname),*];
 
         /// Call a scalar function by name with already-evaluated arguments.
-        pub fn call($name: &str, $args: Vec<Value>) -> Result<Value> {
+        /// `dialect` is the query's comparator, which the functions that
+        /// compare values (`ARRAY_CONTAINS*`, `SETINTERSECT`, `SETUNION`)
+        /// receive; the rest ignore it.
+        pub fn call($name: &str, $args: Vec<Value>, $dialect: Dialect) -> Result<Value> {
             match $name.to_ascii_uppercase().as_str() {
                 $($fname => $body,)*
                 other => Err(EvalError {
@@ -157,7 +161,7 @@ macro_rules! builtins {
     };
 }
 
-builtins! { name, args;
+builtins! { name, args, dialect;
     "IS_DEFINED" => is_defined::eval(name, args),
     "IS_NULL" => is_null::eval(name, args),
     "IS_STRING" => is_string::eval(name, args),
@@ -217,9 +221,9 @@ builtins! { name, args;
     "TICKSTODATETIME" => datetime::from_ticks(name, args),
     "TIMESTAMPTODATETIME" => datetime::from_timestamp(name, args),
     "ARRAY_LENGTH" => array_length::eval(name, args),
-    "ARRAY_CONTAINS" => array_contains::eval(name, args),
-    "ARRAY_CONTAINS_ALL" => array_contains_all::eval(name, args),
-    "ARRAY_CONTAINS_ANY" => array_contains_any::eval(name, args),
+    "ARRAY_CONTAINS" => array_contains::eval(name, args, dialect),
+    "ARRAY_CONTAINS_ALL" => array_contains_all::eval(name, args, dialect),
+    "ARRAY_CONTAINS_ANY" => array_contains_any::eval(name, args, dialect),
     "ARRAY_CONCAT" => array_concat::eval(name, args),
     "ARRAY_SLICE" => array_slice::eval(name, args),
     // Mutation ops (used by UPDATE assignments; pure functions).
@@ -228,8 +232,8 @@ builtins! { name, args;
     "LPUSH" => lpush::eval(name, args),
     "POP" => pop::eval(name, args),
     "CHOOSE" => choose::eval(name, args),
-    "SETINTERSECT" => setintersect::eval(name, args),
-    "SETUNION" => setunion::eval(name, args),
+    "SETINTERSECT" => setintersect::eval(name, args, dialect),
+    "SETUNION" => setunion::eval(name, args, dialect),
     "OBJECTTOARRAY" => objecttoarray::eval(name, args),
     "CONTAINS" => contains::eval(name, args),
     "IIF" => iif::eval(name, args),
@@ -433,6 +437,9 @@ fn into_array(v: Value) -> Option<Vec<Bson>> {
 /// value (the same rule `=` and `ARRAY_CONTAINS` use), and the structural types
 /// the scalar comparator can't order (arrays, documents) fall back to BSON
 /// equality.
+///
+/// This is not yet the shared comparator ([`crate::eval::values_equal`]): the
+/// callers receive the query's dialect but don't use it yet (#118).
 fn bson_eq(a: &Bson, b: &Bson) -> bool {
     match crate::eval::compare_values(a, b) {
         Some(ord) => ord == Ordering::Equal,
@@ -474,6 +481,13 @@ fn arity_2_or_3(name: &str, args: &[Value]) -> Result<()> {
     }
 }
 
+/// Test helper: [`call`] under [`Dialect::Cosmos`], for the per-function
+/// test modules (which import it as `call`).
+#[cfg(test)]
+fn call_cosmos(name: &str, args: Vec<Value>) -> Result<Value> {
+    call(name, args, Dialect::Cosmos)
+}
+
 /// Test helper shared by the per-function test modules.
 #[cfg(test)]
 fn def(b: impl Into<Bson>) -> Value {
@@ -496,7 +510,7 @@ fn approx(got: Value, expected: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DISPATCHED, call, def, is_builtin};
+    use super::{DISPATCHED, call_cosmos as call, def, is_builtin};
     use crate::value::Value;
 
     // Cross-function conventions (see the module docs).

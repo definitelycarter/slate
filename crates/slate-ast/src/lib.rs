@@ -202,9 +202,50 @@ pub enum SortDirection {
     Desc,
 }
 
+/// The query API a statement came through, which decides how it compares
+/// values.
+///
+/// Slate serves two query APIs whose value equality differs, so the comparator
+/// is a property of the query, not of the engine: each front-end stamps the
+/// [`Query`] (or [`Statement::Distinct`]) it builds, the planner copies the
+/// dialect into every plan node that compares or hashes values, and the
+/// evaluator bakes it into the compiled comparisons (`=`, `!=`, the Mongo
+/// implicit equality, multikey equality, `ARRAY_CONTAINS` and the set
+/// functions) and the `GROUP BY`/`DISTINCT` hashers.
+///
+/// Both dialects compare numbers by value (`1`, `1L`, `1.0` and a decimal `1`
+/// are equal), arrays element by element in order, and every other BSON type
+/// by exact value. They differ on embedded documents:
+///
+/// - [`Dialect::Mongo`]: key order is significant. `{a: 1, b: 2}` and
+///   `{b: 2, a: 1}` are different values, as in MongoDB, which compares
+///   documents field by field in stored (BSON) order.
+/// - [`Dialect::Cosmos`]: key order is ignored. JSON objects are unordered in
+///   Cosmos DB, so the two documents above are one value (for `=`, `GROUP BY`
+///   and `DISTINCT`).
+///
+/// Ordering comparisons (`<`, `ORDER BY`) don't depend on the dialect.
+///
+/// For now both dialects use the Cosmos rule; giving [`Dialect::Mongo`] its
+/// ordered document equality is planned work (see the roadmap). Only the
+/// plumbing is in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dialect {
+    /// The Mongo-style API (`find`, `distinct`, updates and deletes by filter,
+    /// BSON-filter watches).
+    Mongo,
+    /// The Cosmos DB SQL API (SQL text, SQL watches).
+    Cosmos,
+}
+
 /// A complete query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
+    /// The API the query came through, which decides how it compares values.
+    /// Set by the front-end: `slate-sql` stamps [`Dialect::Cosmos`],
+    /// `slate-query` (the Mongo translation) [`Dialect::Mongo`]. A subquery
+    /// carries its own, which is always the enclosing query's.
+    pub dialect: Dialect,
     pub select: SelectClause,
     /// `SELECT DISTINCT …` — deduplicate the projected result rows by value
     /// (an array value counts as one whole value, matching Cosmos).
@@ -398,6 +439,9 @@ pub enum Statement {
     /// flattening array values one level (Mongo `distinct` semantics, which —
     /// unlike SQL `SELECT DISTINCT` — treats each array element as a value).
     Distinct {
+        /// The API the request came through (always [`Dialect::Mongo`] today;
+        /// SQL `SELECT DISTINCT` is a [`Query`] with `distinct: true`).
+        dialect: Dialect,
         alias: String,
         field: String,
         predicate: Option<Expression>,
@@ -506,6 +550,7 @@ mod tests {
     #[test]
     fn parameter_names_covers_all_clauses() {
         let q = Query {
+            dialect: Dialect::Cosmos,
             select: SelectClause::Value(param("sel")),
             distinct: false,
             from: Some(FromClause {

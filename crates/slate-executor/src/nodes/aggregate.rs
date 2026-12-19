@@ -8,6 +8,7 @@
 //! `Project` reads the `$keyN`/`$aggN` slots.
 
 use bson::{Document, RawBson, RawDocumentBuf};
+use slate_ast::Dialect;
 use slate_eval::agg::{Accumulator, AggFunc};
 use slate_eval::eval::group_values_equal;
 use slate_eval::raweval::{self, Compiled};
@@ -25,6 +26,7 @@ pub(crate) fn execute<'a>(
     aggregates: Vec<AggregateExpr>,
     binding: RowBinding,
     source: ValueIter<'a>,
+    dialect: Dialect,
     env: ExecEnv<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
     // Resolve each aggregate's function name once (the planner only routes real
@@ -44,11 +46,11 @@ pub(crate) fn execute<'a>(
     let sole = sole_alias(&binding);
     let key_programs: Vec<Compiled> = group_keys
         .iter()
-        .map(|gk| raweval::compile(&gk.expr, sole, env.udf_ctx()))
+        .map(|gk| raweval::compile(&gk.expr, sole, env.udf_ctx(), dialect))
         .collect();
     let arg_programs: Vec<Compiled> = aggregates
         .iter()
-        .map(|agg| raweval::compile(&agg.arg, sole, env.udf_ctx()))
+        .map(|agg| raweval::compile(&agg.arg, sole, env.udf_ctx(), dialect))
         .collect();
 
     // Each group is its key tuple plus one accumulator per aggregate.
@@ -75,7 +77,7 @@ pub(crate) fn execute<'a>(
             Ok((keys, args))
         })?;
 
-        let idx = match groups.iter().position(|(k, _)| keys_eq(k, &keys)) {
+        let idx = match groups.iter().position(|(k, _)| keys_eq(k, &keys, dialect)) {
             Some(i) => i,
             None => {
                 groups.push((keys, funcs.iter().map(|f| f.accumulator()).collect()));
@@ -116,10 +118,13 @@ pub(crate) fn execute<'a>(
     Ok(Box::new(out.into_iter().map(|v| Ok(Some(v)))))
 }
 
-/// Two group-key tuples are equal when each pair holds the same value (see
-/// [`group_values_equal`]): numbers coerce (`1` groups with `1.0`), `NaN` groups
-/// with `NaN`, undefined with undefined, and arrays, documents and `ObjectId`s
-/// group by value rather than by type.
-fn keys_eq(a: &[Value], b: &[Value]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| group_values_equal(x, y))
+/// Two group-key tuples are equal when each pair holds the same value under
+/// the query's `dialect` (see [`group_values_equal`]): numbers coerce (`1`
+/// groups with `1.0`), `NaN` groups with `NaN`, undefined with undefined, and
+/// arrays, documents and `ObjectId`s group by value rather than by type.
+fn keys_eq(a: &[Value], b: &[Value], dialect: Dialect) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| group_values_equal(x, y, dialect))
 }

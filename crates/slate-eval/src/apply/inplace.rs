@@ -30,7 +30,7 @@
 use bson::raw::{RawBsonRef, RawDocument, RawDocumentBuf};
 use bson::spec::ElementType;
 use bson::{Bson, Document};
-use slate_ast::{Assignment, Expression, UpdateOp};
+use slate_ast::{Assignment, Dialect, Expression, UpdateOp};
 use slate_rawbson::{RawField, RawFieldLoc, skip_bson_value};
 
 use super::{ApplyResult, checks_stored_type, mismatch};
@@ -54,6 +54,7 @@ pub(crate) fn try_apply(
     alias: &str,
     assignments: &[Assignment],
     params: &Document,
+    dialect: Dialect,
 ) -> ApplyResult<Outcome> {
     // The fast path evaluates the RHS through `raweval` with no params binding.
     // If the caller supplied query parameters, defer to the rebuild (which
@@ -87,7 +88,7 @@ pub(crate) fn try_apply(
         match recognize_array_op(&a.value, alias, field) {
             // Tier 2: append/drop at the array tail.
             Some(ArrayOp::Push(value_expr)) => {
-                if !apply_push(&mut bytes, &env, a, value_expr)? {
+                if !apply_push(&mut bytes, &env, a, value_expr, dialect)? {
                     return Ok(Outcome::Fallback);
                 }
             }
@@ -98,7 +99,7 @@ pub(crate) fn try_apply(
             }
             // Tier 1: a scalar (or undefined) result edits/removes the slot.
             None => {
-                let val = raweval::eval(&a.value, &env)?;
+                let val = raweval::eval(&a.value, &env, dialect)?;
                 if val.is_undefined() {
                     // `$rename` from a missing field leaves the target alone.
                     if a.op == UpdateOp::RenameTarget {
@@ -328,9 +329,10 @@ fn apply_push(
     env: &RowEnv,
     a: &Assignment,
     value_expr: &Expression,
+    dialect: Dialect,
 ) -> ApplyResult<bool> {
     let field = &a.path[0];
-    let elem = raweval::eval(value_expr, env)?;
+    let elem = raweval::eval(value_expr, env, dialect)?;
     if elem.is_undefined() {
         return Ok(true);
     }
@@ -737,7 +739,13 @@ mod tests {
         let old = RawDocument::from_bytes(&bytes).unwrap();
         let pop = array_op("pop", vec![]);
         assert!(is_fallback(old, std::slice::from_ref(&pop)));
-        let got = crate::apply_assignments(old, "c", &[pop], &Document::new());
+        let got = crate::apply_assignments(
+            old,
+            "c",
+            &[pop],
+            &Document::new(),
+            slate_ast::Dialect::Cosmos,
+        );
         // The rebuild then rejects the malformed bytes instead of returning a
         // document with `x` dropped, or reporting it unchanged.
         assert!(matches!(got, Err(ApplyError::Eval(_))), "{got:?}");
@@ -747,7 +755,13 @@ mod tests {
     fn pop_on_empty_array_is_unchanged() {
         let raw = rawdoc! { "tags": [], "x": 1_i32 };
         assert_eq!(done(&raw, &[array_op("pop", vec![])]), None);
-        let got = crate::apply_assignments(&raw, "c", &[array_op("pop", vec![])], &Document::new());
+        let got = crate::apply_assignments(
+            &raw,
+            "c",
+            &[array_op("pop", vec![])],
+            &Document::new(),
+            slate_ast::Dialect::Cosmos,
+        );
         assert!(matches!(got, Ok(None)), "{got:?}");
     }
 
@@ -757,7 +771,13 @@ mod tests {
         let old = RawDocument::from_bytes(&bytes).unwrap();
         let push = array_op("rpush", vec![Expression::Value(Bson::String("c".into()))]);
         assert!(is_fallback(old, std::slice::from_ref(&push)));
-        let got = crate::apply_assignments(old, "c", &[push], &Document::new());
+        let got = crate::apply_assignments(
+            old,
+            "c",
+            &[push],
+            &Document::new(),
+            slate_ast::Dialect::Cosmos,
+        );
         // The rebuild then rejects the malformed bytes instead of returning a
         // document with `x` overwritten.
         assert!(matches!(got, Err(ApplyError::Eval(_))), "{got:?}");
@@ -790,7 +810,15 @@ mod tests {
     }
 
     fn done(old: &RawDocument, assignments: &[Assignment]) -> Option<Document> {
-        match try_apply(old, "c", assignments, &Document::new()).unwrap() {
+        match try_apply(
+            old,
+            "c",
+            assignments,
+            &Document::new(),
+            slate_ast::Dialect::Cosmos,
+        )
+        .unwrap()
+        {
             Outcome::Done(opt) => opt.map(|raw| to_doc(raw.as_bytes())),
             Outcome::Fallback => panic!("expected Done, got Fallback"),
         }
@@ -798,7 +826,14 @@ mod tests {
 
     fn is_fallback(old: &RawDocument, assignments: &[Assignment]) -> bool {
         matches!(
-            try_apply(old, "c", assignments, &Document::new()).unwrap(),
+            try_apply(
+                old,
+                "c",
+                assignments,
+                &Document::new(),
+                slate_ast::Dialect::Cosmos
+            )
+            .unwrap(),
             Outcome::Fallback
         )
     }
@@ -874,9 +909,14 @@ mod tests {
     #[test]
     fn set_after_rare_types_overwrites_instead_of_appending() {
         let raw = doc_with_rare_types_before("a");
-        let Outcome::Done(Some(out)) =
-            try_apply(&raw, "c", &[set("a", Bson::Int32(9))], &Document::new()).unwrap()
-        else {
+        let Outcome::Done(Some(out)) = try_apply(
+            &raw,
+            "c",
+            &[set("a", Bson::Int32(9))],
+            &Document::new(),
+            slate_ast::Dialect::Cosmos,
+        )
+        .unwrap() else {
             panic!("expected an in-place edit");
         };
         // Count raw keys: decoding to `Document` would hide a duplicate.

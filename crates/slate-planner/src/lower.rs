@@ -93,6 +93,7 @@ pub(crate) fn lower_query(
     outer: &[&str],
 ) -> Node {
     let Query {
+        dialect,
         select,
         distinct,
         from,
@@ -158,7 +159,7 @@ pub(crate) fn lower_query(
                 }
             }
             FromSource::ImplicitContainer { alias } => {
-                let (source, residual) = plan_source(filter, &alias, &container, meta);
+                let (source, residual) = plan_source(filter, &alias, &container, meta, dialect);
                 BaseSource {
                     alias,
                     node: source,
@@ -180,6 +181,7 @@ pub(crate) fn lower_query(
                         alias: base,
                         source: Box::new(scan(&container)),
                     }),
+                    dialect,
                 };
                 BaseSource {
                     alias,
@@ -215,6 +217,7 @@ pub(crate) fn lower_query(
                     alias: alias.clone(),
                     array,
                     source: Box::new(src),
+                    dialect,
                 };
                 BaseSource {
                     alias,
@@ -348,6 +351,7 @@ pub(crate) fn lower_query(
                 alias: join.alias.clone(),
                 array,
                 source: Box::new(node),
+                dialect,
             };
             jscope.push(join.alias);
         }
@@ -379,6 +383,7 @@ pub(crate) fn lower_query(
             predicate,
             binding: binding.clone(),
             source: Box::new(node),
+            dialect,
         };
     }
 
@@ -392,6 +397,7 @@ pub(crate) fn lower_query(
             aggregates,
             binding,
             source: Box::new(node),
+            dialect,
         };
         // HAVING — a post-aggregation `Filter` over the group rows, before ORDER
         // BY (so a group dropped by HAVING never reaches the sort or projection).
@@ -400,6 +406,7 @@ pub(crate) fn lower_query(
                 predicate,
                 binding: RowBinding::Env,
                 source: Box::new(node),
+                dialect,
             };
         }
         if !order_by.is_empty() {
@@ -407,12 +414,14 @@ pub(crate) fn lower_query(
                 keys: order_by,
                 binding: RowBinding::Env,
                 source: Box::new(node),
+                dialect,
             };
         }
         node = Node::Project {
             expr: project_expr,
             binding: RowBinding::Env,
             source: Box::new(node),
+            dialect,
         };
     } else {
         // kNN seek: `ORDER BY VECTORDISTANCE(c.<field>, <q>[, <m>]) LIMIT k` over
@@ -435,6 +444,7 @@ pub(crate) fn lower_query(
                     dtype: knn.dtype,
                     k: knn.k,
                     source,
+                    dialect,
                 };
                 // The top-k emits exactly the k nearest doc-ids in nearest-first
                 // order, so the LIMIT is already honoured — fetch + project, with
@@ -447,11 +457,13 @@ pub(crate) fn lower_query(
                     expr: project_expr,
                     binding,
                     source: Box::new(node),
+                    dialect,
                 };
                 if distinct {
                     node = Node::Distinct {
                         source: Box::new(node),
                         flatten: false,
+                        dialect,
                     };
                 }
                 return node;
@@ -463,6 +475,7 @@ pub(crate) fn lower_query(
                         keys: order_by,
                         binding: binding.clone(),
                         source: Box::new(node),
+                        dialect,
                     };
                 }
 
@@ -471,6 +484,7 @@ pub(crate) fn lower_query(
                     expr: project_expr,
                     binding,
                     source: Box::new(node),
+                    dialect,
                 };
             }
         }
@@ -482,6 +496,7 @@ pub(crate) fn lower_query(
         node = Node::Distinct {
             source: Box::new(node),
             flatten: false,
+            dialect,
         };
     }
 
@@ -1348,6 +1363,7 @@ mod tests {
             predicate,
             binding,
             source,
+            ..
         } = *source
         else {
             panic!("expected a HAVING Filter under Project");

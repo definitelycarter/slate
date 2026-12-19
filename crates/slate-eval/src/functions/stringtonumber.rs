@@ -27,7 +27,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
 
     #[test]
     #[allow(clippy::approx_constant)] // 3.14 is a Cosmos doc example, not π

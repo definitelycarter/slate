@@ -126,6 +126,7 @@ mod tests {
                     source: Box::new(index_eq(41)),
                 }),
             }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         let out = Executor::new(&txn).execute_collect(plan).unwrap();
         assert_eq!(out, vec![RawBson::String("alan".into())]);

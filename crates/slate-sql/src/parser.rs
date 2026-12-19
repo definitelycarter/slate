@@ -184,6 +184,8 @@ impl Parser {
         };
 
         Ok(Query {
+            // SQL text is the Cosmos DB API, subqueries included.
+            dialect: Dialect::Cosmos,
             select,
             distinct,
             from,
@@ -834,6 +836,18 @@ mod tests {
     fn parse(src: &str) -> Query {
         let mut p = Parser::new(tokenize(src).unwrap());
         p.parse_query().unwrap()
+    }
+
+    /// SQL is the Cosmos API, so every query it parses, subqueries included,
+    /// carries the Cosmos dialect.
+    #[test]
+    fn sql_queries_and_subqueries_are_cosmos() {
+        let q = parse("SELECT c.a FROM c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags)");
+        assert_eq!(q.dialect, Dialect::Cosmos);
+        let Some(Expression::Subquery { query, .. }) = q.filter else {
+            panic!("expected an EXISTS subquery filter, got {:?}", q.filter)
+        };
+        assert_eq!(query.dialect, Dialect::Cosmos);
     }
 
     fn parse_err(src: &str) -> SqlError {

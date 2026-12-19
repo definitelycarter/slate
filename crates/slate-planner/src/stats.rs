@@ -150,7 +150,9 @@ mod tests {
                 predicate: Expression::Identifier("c".into()),
                 binding: RowBinding::Alias("c".into()),
                 source: Box::new(Node::Scan { collection: cref() }),
+                dialect: slate_ast::Dialect::Cosmos,
             }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         assert_eq!(plan.node_count(), 3);
     }

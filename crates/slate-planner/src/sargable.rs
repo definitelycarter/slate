@@ -24,7 +24,7 @@
 //! `Filter` keeps the result precise) — see [`Residual`].
 
 use bson::{Bson, RawBson};
-use slate_ast::{BinOp, Expression, FromSource, Literal, Query};
+use slate_ast::{BinOp, Dialect, Expression, FromSource, Literal, Query};
 
 use crate::plan::{
     CollectionRef, CompoundScanRange, CompoundScanTail, IndexIntersectPart, IndexScanRange,
@@ -131,11 +131,15 @@ pub(crate) enum Residual {
 ///   family, `OR` sub-groups) — all intersected via `IndexMerge(And)` when more
 ///   than one applies. Consumed conjuncts leave the residual; the rest stay a
 ///   `Filter`.
+///
+/// `dialect` is the query's comparator, carried by the id-dedup `Distinct` a
+/// multikey scan needs.
 pub(crate) fn plan_source(
     filter: Option<Expression>,
     alias: &str,
     container: &CollectionRef,
     meta: &CollectionMeta,
+    dialect: Dialect,
 ) -> (Node, Option<Expression>) {
     let Some(expr) = filter else {
         return (scan(container), None);
@@ -150,7 +154,7 @@ pub(crate) fn plan_source(
     {
         return match sargable(&expr, alias, meta) {
             Some((access, _)) => (
-                key_lookup(container, lower_access(&access, container)),
+                key_lookup(container, lower_access(&access, container, dialect)),
                 Some(expr),
             ),
             None => (scan(container), Some(expr)),
@@ -223,7 +227,7 @@ pub(crate) fn plan_source(
     }
 
     let residual = residual_excluding(conjuncts, &consumed);
-    match merge_accesses(container, LogicalOp::And, &accesses) {
+    match merge_accesses(container, LogicalOp::And, &accesses, dialect) {
         Some(ids) => (key_lookup(container, ids), residual),
         None => (scan(container), residual),
     }
@@ -473,7 +477,7 @@ fn is_path(expr: &Expression, alias: &str, path: &str) -> bool {
 }
 
 /// Lower an [`IndexAccess`] into the id-yielding plan node `KeyLookup` consumes.
-fn lower_access(access: &IndexAccess, container: &CollectionRef) -> Node {
+fn lower_access(access: &IndexAccess, container: &CollectionRef, dialect: Dialect) -> Node {
     match access {
         IndexAccess::Scan { field, range } => index_scan(container, field, range.clone()),
         IndexAccess::Compound { field, range } => Node::CompoundIndexScan {
@@ -486,15 +490,14 @@ fn lower_access(access: &IndexAccess, container: &CollectionRef) -> Node {
             // the query reads only this index's components and the pk.
             covering: None,
         },
-        IndexAccess::Multikey { field, value } => dedup_ids(index_scan(
-            container,
-            field,
-            IndexScanRange::Eq(value.clone()),
-        )),
+        IndexAccess::Multikey { field, value } => dedup_ids(
+            index_scan(container, field, IndexScanRange::Eq(value.clone())),
+            dialect,
+        ),
         IndexAccess::Merge { op, parts } => {
             // A `Merge` is always built with at least one part; the fallback is
             // unreachable but keeps this panic-free.
-            merge_accesses(container, *op, parts).unwrap_or_else(|| scan(container))
+            merge_accesses(container, *op, parts, dialect).unwrap_or_else(|| scan(container))
         }
     }
 }
@@ -788,6 +791,7 @@ fn merge_accesses(
     container: &CollectionRef,
     logical: LogicalOp,
     accesses: &[IndexAccess],
+    dialect: Dialect,
 ) -> Option<Node> {
     if logical == LogicalOp::And
         && accesses.len() >= 2
@@ -800,7 +804,7 @@ fn merge_accesses(
     }
     let sources: Vec<Node> = accesses
         .iter()
-        .map(|a| lower_access(a, container))
+        .map(|a| lower_access(a, container, dialect))
         .collect();
     merge_sources(container, logical, sources)
 }
@@ -876,10 +880,11 @@ fn index_scan(container: &CollectionRef, field: &str, range: IndexScanRange) -> 
 /// duplicate result rows — which the residual recheck can't remove (it filters
 /// values, not multiplicities). Reuses the streaming `Distinct` dedup (ids are
 /// bare scalars; `flatten: false` treats each as one whole value).
-fn dedup_ids(source: Node) -> Node {
+fn dedup_ids(source: Node, dialect: Dialect) -> Node {
     Node::Distinct {
         source: Box::new(source),
         flatten: false,
+        dialect,
     }
 }
 
@@ -1234,6 +1239,7 @@ mod tests {
             "c",
             &container,
             &meta_compound(compound),
+            Dialect::Cosmos,
         );
         residual
     }

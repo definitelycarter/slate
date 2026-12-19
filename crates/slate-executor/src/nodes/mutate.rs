@@ -14,7 +14,7 @@
 use std::rc::Rc;
 
 use bson::{Document, RawBson};
-use slate_ast::Assignment;
+use slate_ast::{Assignment, Dialect};
 use slate_engine::{Catalog, CollectionHandle, EngineTransaction};
 
 use super::hooks::WriteGate;
@@ -32,6 +32,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     handle: CollectionHandle<T::Cf>,
     gate: WriteGate<'a>,
     assignments: Vec<Assignment>,
+    dialect: Dialect,
     source: ValueIter<'a>,
     watch: Option<Rc<WatchSink>>,
 ) -> Result<ValueIter<'a>, ExecError> {
@@ -43,7 +44,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
             _ => return Ok(None),
         };
 
-        match slate_eval::apply_assignments(&old, UPDATE_ALIAS, &assignments, &params)? {
+        match slate_eval::apply_assignments(&old, UPDATE_ALIAS, &assignments, &params, dialect)? {
             Some(mutated) => {
                 gate.before_write(txn, "updating", &old, &mutated)?;
                 txn.put(&handle, &mutated)?;

@@ -2,9 +2,10 @@
 //!
 //! A lazy transform: emit the first occurrence of each distinct value, drop
 //! later duplicates. Two values are the same when `GROUP BY` would put them in
-//! one group ([`group_values_equal`]): numbers by value (`1`, `1.0` and a
-//! decimal `1` are one value), `NaN` with `NaN`, arrays element by element and
-//! documents field by field in any key order. Because v2 has expression
+//! one group under the query's dialect ([`raw_group_values_equal`], the raw
+//! form of `group_values_equal`): numbers by value (`1`, `1.0` and a decimal
+//! `1` are one value), `NaN` with `NaN`, arrays element by element and
+//! documents field by field in any key order (both dialects, for now). Because v2 has expression
 //! `Project`, this needs no field argument — `Project(c.city) → Distinct`
 //! yields distinct cities; over documents it dedups whole documents.
 //!
@@ -17,19 +18,20 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use bson::RawBson;
 use bson::raw::RawBsonRef;
-use bson::{Bson, RawBson};
 
-use slate_eval::eval::group_values_equal;
-use slate_eval::raweval::hash_group_raw;
-use slate_eval::{EvalError, Value};
+use slate_ast::Dialect;
+use slate_eval::EvalError;
+use slate_eval::raweval::{hash_group_raw, raw_group_values_equal};
 
 use crate::budget;
 use crate::{ExecError, ValueIter};
 
 /// Wrap `source`, emitting each distinct value once. When `flatten` is set an
 /// array row is flattened one level (Mongo `distinct` multikey); otherwise the
-/// whole array is one value (SQL `SELECT DISTINCT`, matching Cosmos).
+/// whole array is one value (SQL `SELECT DISTINCT`, matching Cosmos). `dialect`
+/// decides which values are the same.
 ///
 /// `cap` is the materialization cap (Resource Limits RFC, B): the distinct set
 /// (`seen`) is the buffer that grows, so the stream aborts with `LimitExceeded`
@@ -37,9 +39,10 @@ use crate::{ExecError, ValueIter};
 pub(crate) fn execute<'a>(
     source: ValueIter<'a>,
     flatten: bool,
+    dialect: Dialect,
     cap: Option<usize>,
 ) -> ValueIter<'a> {
-    let mut seen = Seen::default();
+    let mut seen = Seen::new(dialect);
     Box::new(source.flat_map(move |item| {
         let mut emitted: Vec<Result<Option<RawBson>, ExecError>> = match item {
             Ok(Some(value)) => emit_distinct(value, flatten, &mut seen),
@@ -89,22 +92,31 @@ fn emit_distinct(
 }
 
 /// The distinct values seen so far, bucketed by a hash that agrees with
-/// [`group_values_equal`] ([`hash_group_raw`]). The values themselves are kept,
-/// not just their hashes, so a hash collision can never merge two different
-/// values: a hash match is confirmed by comparing the values.
-#[derive(Default)]
+/// [`raw_group_values_equal`] ([`hash_group_raw`]). The values themselves are
+/// kept, not just their hashes, so a hash collision can never merge two
+/// different values: a hash match is confirmed by comparing the values.
 struct Seen {
     buckets: HashMap<u64, Bucket, BuildHasherDefault<PassThrough>>,
     /// Distinct values kept, across all buckets (the materialization count).
     len: usize,
+    /// The comparator (and matching hash) values are deduplicated under.
+    dialect: Dialect,
 }
 
 impl Seen {
+    fn new(dialect: Dialect) -> Self {
+        Self {
+            buckets: HashMap::default(),
+            len: 0,
+            dialect,
+        }
+    }
+
     /// Record `value`; `true` if it's new (and now kept), `false` if an equal
     /// value was seen before.
     fn insert(&mut self, value: RawBsonRef<'_>) -> Result<bool, ExecError> {
         let mut hasher = ValueHasher::default();
-        hash_group_raw(value, &mut hasher)?;
+        hash_group_raw(value, self.dialect, &mut hasher)?;
         // Copying the value to keep it (`RawBson::from` below) happens once per
         // *distinct* value: the caller emits its own copy, and the set must
         // outlive the row. That is the least keeping values (rather than bare
@@ -118,11 +130,11 @@ impl Seen {
             }
             Entry::Occupied(mut slot) => {
                 let bucket = slot.get_mut();
-                if same_value(bucket.first.as_raw_bson_ref(), value)? {
+                if same_value(bucket.first.as_raw_bson_ref(), value, self.dialect)? {
                     return Ok(false);
                 }
                 for kept in &bucket.rest {
-                    if same_value(kept.as_raw_bson_ref(), value)? {
+                    if same_value(kept.as_raw_bson_ref(), value, self.dialect)? {
                         return Ok(false);
                     }
                 }
@@ -147,7 +159,7 @@ struct Bucket {
 /// (hashbrown reads both the low and the top bits) depends on the input. It is
 /// much cheaper than SipHash on the short inputs DISTINCT hashes per row.
 /// Collisions only cost a comparison, since every hash match is confirmed with
-/// [`group_values_equal`]. Like the `DefaultHasher::new()` it replaces, it is
+/// [`raw_group_values_equal`]. Like the `DefaultHasher::new()` it replaces, it is
 /// unkeyed, so crafted input can force collisions (slower, never wrong).
 #[derive(Default)]
 struct ValueHasher(u64);
@@ -225,25 +237,18 @@ impl Hasher for PassThrough {
     }
 }
 
-/// [`group_values_equal`] over two raw values whose hashes matched. Identical
-/// bytes of the same type are always equal (decoding them gives the same value),
-/// so the common case — an exact repeat — compares without decoding. Otherwise
-/// (`1` vs `1.0`, reordered keys, a hash collision) both are decoded and
-/// compared by the `GROUP BY` rule.
-fn same_value(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool, ExecError> {
+/// The `GROUP BY` equality under `dialect` over two raw values whose hashes
+/// matched. Identical bytes of the same type are always equal (decoding them
+/// gives the same value), so the common case — an exact repeat — compares
+/// without walking either value. Otherwise (`1` vs `1.0`, reordered keys, a hash
+/// collision) [`raw_group_values_equal`] compares them in place: it counts a
+/// document's fields and looks each one up by name, decoding only a document
+/// with a repeated key.
+fn same_value(a: RawBsonRef<'_>, b: RawBsonRef<'_>, dialect: Dialect) -> Result<bool, ExecError> {
     if a == b {
         return Ok(true);
     }
-    Ok(group_values_equal(&decode(a)?, &decode(b)?))
-}
-
-fn decode(r: RawBsonRef<'_>) -> Result<Value, ExecError> {
-    let b = Bson::try_from(r).map_err(|e| {
-        ExecError::Eval(EvalError {
-            message: format!("could not read value: {e}"),
-        })
-    })?;
-    Ok(Value::Defined(b))
+    Ok(raw_group_values_equal(a, b, dialect)?)
 }
 
 #[cfg(test)]
@@ -266,6 +271,7 @@ mod tests {
                 RawBson::Int32(2),
             ]),
             true,
+            slate_ast::Dialect::Cosmos,
             None,
         ))
         .unwrap();
@@ -281,6 +287,7 @@ mod tests {
         let out = collect(execute(
             values::execute(vec![doc.clone(), doc.clone()]),
             true,
+            slate_ast::Dialect::Cosmos,
             None,
         ))
         .unwrap();
@@ -299,9 +306,10 @@ mod tests {
             sv("c.team"),
             RowBinding::Env,
             bind_c(docs),
+            slate_ast::Dialect::Cosmos,
             crate::ExecEnv::new(),
         );
-        let out = collect(execute(projected, true, None)).unwrap();
+        let out = collect(execute(projected, true, slate_ast::Dialect::Cosmos, None)).unwrap();
         assert_eq!(
             out,
             vec![RawBson::String("a".into()), RawBson::String("b".into())]
@@ -312,7 +320,13 @@ mod tests {
     fn flatten_true_unwraps_arrays_one_level() {
         // Mongo `distinct("tags")`: [a,b] and [b,c] → a, b, c.
         let rows = vec![bson::rawbson!(["a", "b"]), bson::rawbson!(["b", "c"])];
-        let out = collect(execute(values::execute(rows), true, None)).unwrap();
+        let out = collect(execute(
+            values::execute(rows),
+            true,
+            slate_ast::Dialect::Cosmos,
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             out,
             vec![
@@ -330,7 +344,13 @@ mod tests {
         let ab = bson::rawbson!(["a", "b"]);
         let bc = bson::rawbson!(["b", "c"]);
         let rows = vec![ab.clone(), ab.clone(), bc.clone()];
-        let out = collect(execute(values::execute(rows), false, None)).unwrap();
+        let out = collect(execute(
+            values::execute(rows),
+            false,
+            slate_ast::Dialect::Cosmos,
+            None,
+        ))
+        .unwrap();
         assert_eq!(out, vec![ab, bc]);
     }
 
@@ -339,7 +359,13 @@ mod tests {
     }
 
     fn distinct(rows: Vec<RawBson>, flatten: bool) -> Vec<RawBson> {
-        collect(execute(values::execute(rows), flatten, None)).unwrap()
+        collect(execute(
+            values::execute(rows),
+            flatten,
+            slate_ast::Dialect::Cosmos,
+            None,
+        ))
+        .unwrap()
     }
 
     /// #117: every Decimal128 used to hash alike, so distinct decimals merged.
@@ -422,11 +448,16 @@ mod tests {
     fn hash_collision_does_not_merge_different_values() {
         let a = RawBson::String("a".into());
         let b = RawBson::String("b".into());
-        let mut seen = Seen::default();
+        let mut seen = Seen::new(slate_ast::Dialect::Cosmos);
         assert!(seen.insert(b.as_raw_bson_ref()).unwrap());
         // Move `b` into `a`'s bucket, as if the two hashes collided.
         let mut h = super::ValueHasher::default();
-        slate_eval::raweval::hash_group_raw(a.as_raw_bson_ref(), &mut h).unwrap();
+        slate_eval::raweval::hash_group_raw(
+            a.as_raw_bson_ref(),
+            slate_ast::Dialect::Cosmos,
+            &mut h,
+        )
+        .unwrap();
         let kept: Vec<super::Bucket> = seen.buckets.drain().map(|(_, v)| v).collect();
         assert_eq!(kept.len(), 1);
         for bucket in kept {
@@ -441,8 +472,24 @@ mod tests {
     #[test]
     fn cap_counts_distinct_values() {
         let rows = vec![RawBson::Int32(1), RawBson::Double(1.0), RawBson::Int32(2)];
-        assert!(collect(execute(values::execute(rows.clone()), false, Some(2))).is_ok());
-        assert!(collect(execute(values::execute(rows), false, Some(1))).is_err());
+        assert!(
+            collect(execute(
+                values::execute(rows.clone()),
+                false,
+                slate_ast::Dialect::Cosmos,
+                Some(2)
+            ))
+            .is_ok()
+        );
+        assert!(
+            collect(execute(
+                values::execute(rows),
+                false,
+                slate_ast::Dialect::Cosmos,
+                Some(1)
+            ))
+            .is_err()
+        );
     }
 
     /// The value hasher separates byte strings that differ only in length or

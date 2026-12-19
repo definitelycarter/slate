@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use slate_ast::{Assignment, Expression, OrderByItem, SortDirection, Statement};
+use slate_ast::{Assignment, Dialect, Expression, OrderByItem, SortDirection, Statement};
 
 use crate::lower::lower_query;
 use crate::plan::{CollectionRef, Node, Plan, RowBinding, WriteHooks};
@@ -99,6 +99,7 @@ pub fn plan(stmt: Statement, ctx: &PlanContext) -> Result<Plan, PlanError> {
             let plan = Plan::Update {
                 collection: ctx.container.clone(),
                 assignments,
+                dialect: query.dialect,
                 hooks: write_hooks(ctx),
                 source: write_source(query, ctx),
             };
@@ -126,6 +127,7 @@ pub fn plan(stmt: Statement, ctx: &PlanContext) -> Result<Plan, PlanError> {
         }
 
         Statement::Distinct {
+            dialect,
             alias,
             field,
             predicate,
@@ -133,7 +135,7 @@ pub fn plan(stmt: Statement, ctx: &PlanContext) -> Result<Plan, PlanError> {
             skip,
             take,
         } => Ok(Plan::Query(build_distinct(
-            ctx, &alias, &field, predicate, sort, skip, take,
+            ctx, dialect, &alias, &field, predicate, sort, skip, take,
         ))),
     }
 }
@@ -199,8 +201,13 @@ fn wrap_after(ctx: &PlanContext, action: &str, plan: Plan) -> Plan {
 /// Distinct(flatten) → [Sort] → [Limit]`. The projected path uses array-
 /// distributing [`Expression::PathGet`] and `Distinct` flattens one level, so an
 /// array field's elements are the distinct values (Mongo semantics, not SQL's).
+/// Every node carries the request's `dialect`.
+// The arguments are the `Statement::Distinct` fields plus the context;
+// bundling them would only re-wrap the statement.
+#[allow(clippy::too_many_arguments)]
 fn build_distinct(
     ctx: &PlanContext,
+    dialect: Dialect,
     alias: &str,
     field: &str,
     predicate: Option<Expression>,
@@ -217,6 +224,7 @@ fn build_distinct(
             predicate,
             binding: binding.clone(),
             source: Box::new(node),
+            dialect,
         };
     }
     node = Node::Project {
@@ -226,10 +234,12 @@ fn build_distinct(
         },
         binding: binding.clone(),
         source: Box::new(node),
+        dialect,
     };
     node = Node::Distinct {
         source: Box::new(node),
         flatten: true,
+        dialect,
     };
     if let Some(direction) = sort {
         // The distinct values are the bare rows (bound to `alias`), so ordering
@@ -241,6 +251,7 @@ fn build_distinct(
             }],
             binding,
             source: Box::new(node),
+            dialect,
         };
     }
     if skip.is_some() || take.is_some() {
@@ -399,12 +410,22 @@ mod tests {
             sort: None,
             skip: None,
             take: None,
+            dialect: Dialect::Mongo,
         };
-        let Plan::Query(Node::Distinct { source, flatten }) = plan(stmt, &ctx()).unwrap() else {
+        let Plan::Query(Node::Distinct {
+            source,
+            flatten,
+            dialect,
+        }) = plan(stmt, &ctx()).unwrap()
+        else {
             panic!("expected a Distinct pipeline");
         };
         assert!(flatten, "Mongo distinct flattens arrays one level");
-        assert!(matches!(*source, Node::Project { .. }));
+        assert_eq!(dialect, Dialect::Mongo);
+        let Node::Project { dialect, .. } = *source else {
+            panic!("expected a Project under the Distinct");
+        };
+        assert_eq!(dialect, Dialect::Mongo, "every node carries the dialect");
     }
 
     #[test]

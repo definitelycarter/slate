@@ -2,13 +2,16 @@
 //! no duplicates. Element order follows the second array. Matches Cosmos.
 
 use bson::Bson;
+use slate_ast::Dialect;
 
 use crate::error::Result;
 use crate::value::Value;
 
 use super::{arity, contains_eq, into_array};
 
-pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
+/// `_dialect` is the query's comparator. Elements still compare with
+/// `contains_eq` under every dialect; moving to the shared comparator is #118.
+pub(super) fn eval(name: &str, args: Vec<Value>, _dialect: Dialect) -> Result<Value> {
     arity(name, &args, 2)?;
     let mut it = args.into_iter();
     let (Some(arr1), Some(arr2)) = (
@@ -28,7 +31,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call, def};
+    use super::super::{call_cosmos as call, def};
     use bson::Bson;
 
     fn nums(v: &[i32]) -> Bson {

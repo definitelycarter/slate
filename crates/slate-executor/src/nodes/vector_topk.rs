@@ -47,7 +47,7 @@ use std::collections::{BinaryHeap, HashSet};
 
 use bson::raw::{RawBsonRef, RawDocument};
 use bson::{Bson, RawBson};
-use slate_ast::Expression;
+use slate_ast::{Dialect, Expression};
 use slate_engine::{Catalog, EngineTransaction};
 use slate_eval::VectorMetric;
 use slate_eval::raweval;
@@ -141,6 +141,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     dtype: VectorDataType,
     k: usize,
     source: Option<ValueIter<'a>>,
+    dialect: Dialect,
     env: ExecEnv<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
     let handle = txn.collection(&collection.cf, &collection.collection)?;
@@ -153,7 +154,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
 
     // Evaluate the query vector ONCE — it is row-independent (a literal array or
     // an `@parameter`), so it binds against no row, only the query parameters.
-    let query = eval_query_vector(&query_vector, &env)?;
+    let query = eval_query_vector(&query_vector, dialect, &env)?;
     let Some(query) = query else {
         // An undefined / non-vector query (e.g. a missing `@q`) can match nothing
         // — the scalar `VECTORDISTANCE` would be undefined for every row, so the
@@ -333,9 +334,13 @@ fn vector_to_f32(query: &[f64]) -> Vec<f32> {
 /// matching the scalar `VECTORDISTANCE`'s argument reading: a defined array whose
 /// every element is a number, widened to `f64`. `Ok(None)` for an undefined or
 /// non-vector result (the kNN then matches nothing).
-fn eval_query_vector(expr: &Expression, env: &ExecEnv) -> Result<Option<Vec<f64>>, ExecError> {
+fn eval_query_vector(
+    expr: &Expression,
+    dialect: Dialect,
+    env: &ExecEnv,
+) -> Result<Option<Vec<f64>>, ExecError> {
     // No row bindings — the query vector references only literals / `@params`.
-    let program = raweval::compile(expr, None, env.udf_ctx());
+    let program = raweval::compile(expr, None, env.udf_ctx(), dialect);
     let binds: [(&str, bson::raw::RawBsonRef<'_>); 0] = [];
     let renv = row_env(&binds, env);
     let value = raweval::eval_compiled(&program, &renv)?.into_value()?;

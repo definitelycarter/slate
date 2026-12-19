@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use bson::RawDocumentBuf;
 use bson::raw::{CString, RawBsonRef, RawDocument};
-use slate_ast::Expression;
+use slate_ast::{Dialect, Expression};
 use slate_eval::EvalError;
 use slate_eval::raweval::{self, RowEnv};
 
@@ -46,14 +46,16 @@ pub use slate_eval::raweval::Compiled;
 ///
 /// Compiling with the alias as the *sole* binding collapses `<alias>.field`
 /// member reads to direct row-field reads — the same fast form the `Filter`
-/// node uses.
-pub fn compile_filter(expr: &Expression, alias: &str) -> Arc<Compiled> {
+/// node uses. `dialect` is the API the watch was registered through (a SQL
+/// watch is [`Dialect::Cosmos`], a BSON-filter watch [`Dialect::Mongo`]).
+pub fn compile_filter(expr: &Expression, alias: &str, dialect: Dialect) -> Arc<Compiled> {
     // Watch filters compile without a UDF bag — `udf.*` in a watch predicate is
     // out of scope for now (no bag is threaded through the registry path).
     Arc::new(raweval::compile(
         expr,
         Some(alias),
         raweval::UdfCtx::default(),
+        dialect,
     ))
 }
 
@@ -277,7 +279,7 @@ mod tests {
             }),
             rhs: Box::new(Expression::Value(Bson::Int32(80))),
         };
-        compile_filter(&expr, "c")
+        compile_filter(&expr, "c", slate_ast::Dialect::Cosmos)
     }
 
     fn sink() -> WatchSink {

@@ -8,7 +8,7 @@
 
 use bson::raw::{BindRawBsonRef, CStr, CString, RawBsonRef, RawDocumentBuf};
 use bson::{Bson, RawBson};
-use slate_ast::Expression;
+use slate_ast::{Dialect, Expression};
 use slate_eval::EvalError;
 use slate_eval::raweval::{self, Compiled, RawValue};
 
@@ -20,6 +20,7 @@ pub(crate) fn execute<'a>(
     alias: String,
     array: Expression,
     source: ValueIter<'a>,
+    dialect: Dialect,
     env: ExecEnv<'a>,
 ) -> ValueIter<'a> {
     // The unwind alias is stable for the whole stream, so validate it into a
@@ -38,7 +39,7 @@ pub(crate) fn execute<'a>(
     // Compile the array expression once. The node reads environment rows (each
     // row's top-level fields are the bindings, see `row_env`), so there is no
     // sole alias: identifiers resolve by name, as in the interpreter.
-    let program = raweval::compile(&array, None, env.udf_ctx());
+    let program = raweval::compile(&array, None, env.udf_ctx(), dialect);
     Box::new(source.flat_map(move |item| {
         let rows: Box<dyn Iterator<Item = Result<Option<RawBson>, ExecError>>> = match item {
             Ok(Some(row)) => match expand(&row, &alias_key, &program, &env) {
@@ -154,11 +155,18 @@ mod tests {
     /// `SELECT VALUE { "who": c.name, "tag": t } FROM c JOIN t IN c.tags`
     fn join_project(docs: Vec<RawBson>) -> Vec<RawBson> {
         let bound = bind::execute("c".into(), values::execute(docs));
-        let unwound = execute("t".into(), sv("c.tags"), bound, crate::ExecEnv::new());
+        let unwound = execute(
+            "t".into(),
+            sv("c.tags"),
+            bound,
+            slate_ast::Dialect::Cosmos,
+            crate::ExecEnv::new(),
+        );
         let projected = project::execute(
             sv(r#"{ "who": c.name, "tag": t }"#),
             RowBinding::Env,
             unwound,
+            slate_ast::Dialect::Cosmos,
             crate::ExecEnv::new(),
         );
         collect(projected).unwrap()

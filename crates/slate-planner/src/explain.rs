@@ -13,7 +13,9 @@
 //! cost estimates or row counts, just the shape the planner settled on.
 
 use bson::Bson;
-use slate_ast::{BinOp, Expression, Literal, OrderByItem, SortDirection, SubqueryKind, UnaryOp};
+use slate_ast::{
+    BinOp, Dialect, Expression, Literal, OrderByItem, SortDirection, SubqueryKind, UnaryOp,
+};
 
 use crate::plan::{
     AggregateExpr, CollectionRef, CompoundScanRange, CompoundScanTail, GroupKey, IndexScanRange,
@@ -101,6 +103,17 @@ impl<'a> RenderCtx<'a> {
     }
 }
 
+/// How a [`Dialect`] prints on the operators whose comparison it decides
+/// (`Distinct`, `Aggregate`). The other expression nodes carry it too but don't
+/// print it: one plan has one dialect, and these two are where it changes what
+/// counts as "the same value".
+fn dialect_name(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Mongo => "mongo",
+        Dialect::Cosmos => "cosmos",
+    }
+}
+
 /// Push one operator line at `depth` (two spaces of indent per level).
 fn line(lines: &mut Vec<String>, depth: usize, text: String) {
     lines.push(format!("{}{}", "  ".repeat(depth), text));
@@ -137,6 +150,7 @@ fn render_plan(plan: &Plan, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
             assignments,
             hooks,
             source,
+            ..
         } => {
             let sets = assignments
                 .iter()
@@ -352,6 +366,7 @@ fn render_node(node: &Node, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
             alias,
             array,
             source,
+            ..
         } => {
             let suffix = ctx.annotate(index, child_examined());
             line(
@@ -393,16 +408,25 @@ fn render_node(node: &Node, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
             );
             render_node(source, depth + 1, lines, ctx);
         }
-        Node::Distinct { source, flatten } => {
+        Node::Distinct {
+            source,
+            flatten,
+            dialect,
+        } => {
             let tag = if *flatten { " (flatten)" } else { "" };
             let suffix = ctx.annotate(index, child_examined());
-            line(lines, depth, format!("Distinct{tag}{suffix}"));
+            line(
+                lines,
+                depth,
+                format!("Distinct{tag} dialect={}{suffix}", dialect_name(*dialect)),
+            );
             render_node(source, depth + 1, lines, ctx);
         }
         Node::Aggregate {
             group_keys,
             aggregates,
             source,
+            dialect,
             ..
         } => {
             let suffix = ctx.annotate(index, child_examined());
@@ -410,9 +434,10 @@ fn render_node(node: &Node, depth: usize, lines: &mut Vec<String>, ctx: &mut Ren
                 lines,
                 depth,
                 format!(
-                    "Aggregate group=[{}] aggregates=[{}]{suffix}",
+                    "Aggregate group=[{}] aggregates=[{}] dialect={}{suffix}",
                     group_list(group_keys),
                     agg_list(aggregates),
+                    dialect_name(*dialect),
                 ),
             );
             render_node(source, depth + 1, lines, ctx);
@@ -718,7 +743,9 @@ mod tests {
                     alias: "c".to_string(),
                     source: Box::new(Node::Scan { collection: cref() }),
                 }),
+                dialect: slate_ast::Dialect::Cosmos,
             }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         assert_eq!(
             plan.explain(),
@@ -744,6 +771,7 @@ Project c.name
                 alias: "c".to_string(),
                 source: Box::new(Node::Scan { collection: cref() }),
             }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         assert_eq!(
             plan.explain(),
@@ -813,6 +841,7 @@ KeyLookup default.users
                 ],
                 binding: RowBinding::Alias("c".to_string()),
                 source: Box::new(Node::Scan { collection: cref() }),
+                dialect: slate_ast::Dialect::Cosmos,
             }),
         });
         assert_eq!(
@@ -838,11 +867,12 @@ Limit skip=5 take=all
             }],
             binding: RowBinding::Env,
             source: Box::new(Node::Scan { collection: cref() }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         assert_eq!(
             plan.explain(),
             "\
-Aggregate group=[c.city AS $key0] aggregates=[COUNT(1) AS $agg0]
+Aggregate group=[c.city AS $key0] aggregates=[COUNT(1) AS $agg0] dialect=cosmos
   Scan default.users"
         );
     }
@@ -867,6 +897,7 @@ Aggregate group=[c.city AS $key0] aggregates=[COUNT(1) AS $agg0]
             predicate: pred,
             binding: RowBinding::Alias("c".to_string()),
             source: Box::new(Node::Scan { collection: cref() }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         assert_eq!(
             plan.explain(),
@@ -885,6 +916,7 @@ Filter (c.a = 1) AND (c.b = 2)
             },
             binding: RowBinding::Alias("c".to_string()),
             source: Box::new(Node::Scan { collection: cref() }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         assert_eq!(
             plan.explain(),
@@ -908,7 +940,9 @@ Project UPPER(c.name)
                 },
                 binding: RowBinding::Alias("c".to_string()),
                 source: Box::new(Node::Scan { collection: cref() }),
+                dialect: slate_ast::Dialect::Cosmos,
             }),
+            dialect: slate_ast::Dialect::Cosmos,
         });
         // Pre-order indices: Project=0, Filter=1, Scan=2.
         let stats = PlanStats::for_plan(&plan);

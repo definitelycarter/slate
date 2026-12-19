@@ -209,6 +209,7 @@ fn analyze<'a>(node: &'a Node, a: &mut Analysis<'a>) -> bool {
             expr,
             binding,
             source,
+            ..
         } => {
             a.note_binding(binding);
             a.collect(expr);
@@ -218,6 +219,7 @@ fn analyze<'a>(node: &'a Node, a: &mut Analysis<'a>) -> bool {
             keys,
             binding,
             source,
+            ..
         } => {
             a.note_binding(binding);
             for key in keys {
@@ -229,6 +231,7 @@ fn analyze<'a>(node: &'a Node, a: &mut Analysis<'a>) -> bool {
             predicate,
             binding,
             source,
+            ..
         } => {
             a.note_binding(binding);
             a.collect(predicate);
@@ -272,36 +275,47 @@ fn rewrite(node: Node, compound_indexes: &[(String, Vec<String>)]) -> Node {
             take,
             source: Box::new(rewrite(*source, compound_indexes)),
         },
-        Node::Distinct { source, flatten } => Node::Distinct {
+        Node::Distinct {
+            source,
+            flatten,
+            dialect,
+        } => Node::Distinct {
             source: Box::new(rewrite(*source, compound_indexes)),
             flatten,
+            dialect,
         },
         Node::Project {
             expr,
             binding,
             source,
+            dialect,
         } => Node::Project {
             expr,
             binding,
             source: Box::new(rewrite(*source, compound_indexes)),
+            dialect,
         },
         Node::Sort {
             keys,
             binding,
             source,
+            dialect,
         } => Node::Sort {
             keys,
             binding,
             source: Box::new(rewrite(*source, compound_indexes)),
+            dialect,
         },
         Node::Filter {
             predicate,
             binding,
             source,
+            dialect,
         } => Node::Filter {
             predicate,
             binding,
             source: Box::new(rewrite(*source, compound_indexes)),
+            dialect,
         },
         Node::KeyLookup { collection, source } => match *source {
             Node::IndexScan {
