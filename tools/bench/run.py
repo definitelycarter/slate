@@ -26,8 +26,10 @@ import argparse
 import contextlib
 import dataclasses
 import fcntl
+import functools
 import json
 import os
+import platform
 import shutil
 import signal
 import statistics
@@ -251,6 +253,39 @@ def locked(path):
         yield
 
 
+def launcher(system, machine, which, cpus, setarch_works):
+    """The command prefix for a benchmark binary, and whether it turns ASLR off.
+
+    Pins to the last core when `taskset` exists. On Linux with a working
+    `setarch`, also turns address-space randomization off: otherwise each
+    process draws its own code, heap and stack addresses, and some draws are
+    slower in every case at once, which shows up as between-run noise.
+    """
+    prefix = []
+    aslr_off = False
+    if system == "Linux" and which("setarch") and setarch_works(machine):
+        prefix = ["setarch", machine, "-R"]
+        aslr_off = True
+    if which("taskset"):
+        prefix += ["taskset", "-c", str(cpus - 1)]
+    return prefix, aslr_off
+
+
+def setarch_works(machine):
+    """`setarch` can be refused (by a container's seccomp, say): try it once."""
+    try:
+        run("setarch", machine, "-R", "true", cwd=".")
+    except (BenchError, OSError):
+        return False
+    return True
+
+
+@functools.cache
+def this_machine():
+    """`launcher` for this machine, worked out once per process."""
+    return launcher(platform.system(), platform.machine(), shutil.which, os.cpu_count(), setarch_works)
+
+
 def run_quietly(args, cwd, env, name=None):
     """Run a benchmark binary, or return False if a build started alongside it."""
     with tempfile.TemporaryFile("w+") as output:
@@ -278,7 +313,7 @@ def run_quietly(args, cwd, env, name=None):
 
 def measure(binary, cwd, results, env, criterion_args=CRITERION_ARGS):
     """One run of one harness: {case: median ns}. Waits out other builds."""
-    pin = ["taskset", "-c", str(os.cpu_count() - 1)] if shutil.which("taskset") else []
+    prefix, _ = this_machine()
     deadline = time.monotonic() + IDLE_WAIT_SECS
     while True:
         while build_running():
@@ -286,7 +321,7 @@ def measure(binary, cwd, results, env, criterion_args=CRITERION_ARGS):
                 raise Busy(f"other builds kept running for {IDLE_WAIT_SECS // 60} minutes")
             time.sleep(10)
         shutil.rmtree(results, ignore_errors=True)
-        command = [*pin, binary, *criterion_args]
+        command = [*prefix, binary, *criterion_args]
         if run_quietly(command, cwd, env | {"CRITERION_HOME": str(results)}, Path(binary).name):
             break
         log("  another build started; discarding this run and waiting")
@@ -441,7 +476,7 @@ class Repo:
                 found, unmatched = compare(harness, runs)
                 results += found
                 skipped += unmatched
-        return Outcome(old, new, results, skipped, time.monotonic() - started, limits)
+        return Outcome(old, new, results, skipped, time.monotonic() - started, limits, this_machine()[1])
 
 
 # ── Reporting ───────────────────────────────────────────────
@@ -455,6 +490,7 @@ class Outcome:
     skipped: list
     seconds: float
     limits: Limits = Limits()
+    aslr_off: bool = False
 
 
 def duration(ns):
@@ -486,6 +522,8 @@ def report(outcome, old_name):
         "### Benchmark results",
         f"{head} Tested {outcome.new} against {old_name} {outcome.old} in {outcome.seconds / 60:.0f} minutes.",
     ]
+    if outcome.results:
+        parts.append("ASLR off (`setarch -R`)." if outcome.aslr_off else "ASLR on.")
     if narrowed := outcome.limits.describe():
         parts.append(f"Limited to {narrowed}.")
     if slower:
