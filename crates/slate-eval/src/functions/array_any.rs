@@ -55,6 +55,37 @@ pub fn same_operand(a: &Expression, b: &Expression) -> bool {
     }
 }
 
+/// Whether `lhs OR rhs` is a Mongo array-distributing idiom: `rhs` is an
+/// `ARRAY_ANY_*` call and `lhs` its scalar twin over the same operands —
+/// `f <op> v OR ARRAY_ANY_<op>(f, v)` or
+/// `REGEXMATCH(f, p[, m]) OR ARRAY_ANY_REGEXMATCH(f, p[, m])`. Shared by the
+/// planner, which narrows or unions the idiom, and raweval, which fuses it.
+pub fn is_idiom(lhs: &Expression, rhs: &Expression) -> bool {
+    let Expression::Function { name, args } = rhs else {
+        return false;
+    };
+    match lhs {
+        Expression::Function {
+            name: scalar,
+            args: scalar_args,
+        } => {
+            scalar.eq_ignore_ascii_case("REGEXMATCH")
+                && name.eq_ignore_ascii_case(REGEXMATCH)
+                && scalar_args == args
+        }
+        Expression::Binary {
+            op,
+            lhs: subject,
+            rhs: operand,
+        } => {
+            op_of(name) == Some(*op)
+                && matches!(args.as_slice(), [a, v]
+                    if same_operand(a, subject) && same_operand(v, operand))
+        }
+        _ => false,
+    }
+}
+
 /// `ARRAY_ANY_<op>(arr, value)`.
 pub(super) fn cmp(name: &str, op: BinOp, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 2)?;
@@ -224,6 +255,58 @@ mod tests {
         assert!(same_operand(
             &Expression::Identifier("c".into()),
             &Expression::Identifier("c".into())
+        ));
+    }
+
+    #[test]
+    fn is_idiom_needs_the_scalar_twin_over_the_same_operands() {
+        use super::is_idiom;
+        use slate_ast::{BinOp, Expression};
+        let f = || Expression::Identifier("f".into());
+        let v = |b: Bson| Expression::Value(b);
+        let func = |name: &str, args: Vec<Expression>| Expression::Function {
+            name: name.into(),
+            args,
+        };
+        let bin = |op, rhs| Expression::Binary {
+            op,
+            lhs: Box::new(f()),
+            rhs: Box::new(rhs),
+        };
+        let any_gt = |b| func("ARRAY_ANY_GT", vec![f(), v(b)]);
+
+        assert!(is_idiom(
+            &bin(BinOp::Gt, v(Bson::Int32(1))),
+            &any_gt(Bson::Int32(1))
+        ));
+        assert!(is_idiom(
+            &bin(BinOp::Gt, v(Bson::Double(f64::NAN))),
+            &any_gt(Bson::Double(f64::NAN))
+        ));
+        assert!(!is_idiom(
+            &bin(BinOp::Gte, v(Bson::Int32(1))),
+            &any_gt(Bson::Int32(1))
+        ));
+        assert!(!is_idiom(
+            &bin(BinOp::Gt, v(Bson::Int32(2))),
+            &any_gt(Bson::Int32(1))
+        ));
+
+        let p = || v(Bson::String("^a".into()));
+        assert!(is_idiom(
+            &func("REGEXMATCH", vec![f(), p()]),
+            &func("ARRAY_ANY_REGEXMATCH", vec![f(), p()])
+        ));
+        assert!(!is_idiom(
+            &func("REGEXMATCH", vec![f(), p()]),
+            &func(
+                "ARRAY_ANY_REGEXMATCH",
+                vec![f(), p(), v(Bson::String("i".into()))]
+            )
+        ));
+        assert!(!is_idiom(
+            &func("ARRAY_ANY_REGEXMATCH", vec![f(), p()]),
+            &func("REGEXMATCH", vec![f(), p()])
         ));
     }
 

@@ -1266,32 +1266,12 @@ fn as_mongo_any<'e>(
     sole: Option<&str>,
     udf: UdfCtx<'_>,
 ) -> Option<(&'e Expression, ElemTest)> {
+    if !crate::functions::array_any::is_idiom(lhs, rhs) {
+        return None;
+    }
     let Expression::Function { name, args } = rhs else {
         return None;
     };
-    let scalar_matches = match lhs {
-        Expression::Function {
-            name: scalar,
-            args: scalar_args,
-        } => {
-            scalar.eq_ignore_ascii_case("REGEXMATCH")
-                && name.eq_ignore_ascii_case(crate::functions::array_any::REGEXMATCH)
-                && scalar_args == args
-        }
-        Expression::Binary {
-            op,
-            lhs: subject,
-            rhs: operand,
-        } => {
-            crate::functions::array_any::op_of(name) == Some(*op)
-                && matches!(args.as_slice(), [a, v]
-                    if crate::functions::array_any::same_operand(a, subject) && crate::functions::array_any::same_operand(v, operand))
-        }
-        _ => false,
-    };
-    if !scalar_matches {
-        return None;
-    }
     elem_test(name, args, sole, udf)
 }
 

@@ -471,37 +471,15 @@ fn element_access(pred: &Expression, alias: &str, meta: &CollectionMeta) -> Opti
 }
 
 /// The field of a Mongo array-distributing idiom `lhs OR rhs`: `rhs` an
-/// `ARRAY_ANY_*` call over `alias.<path>` and `lhs` the same test as a scalar
-/// over the same operands — `c.f <op> v OR ARRAY_ANY_<op>(c.f, v)` or
-/// `REGEXMATCH(c.f, p) OR ARRAY_ANY_REGEXMATCH(c.f, p)`. `None` for anything
-/// else.
+/// `ARRAY_ANY_*` call over `alias.<path>` and `lhs` its scalar twin (see
+/// [`slate_eval::functions::array_any::is_idiom`]). `None` for anything else.
 fn array_any_idiom(lhs: &Expression, rhs: &Expression, alias: &str) -> Option<String> {
-    let Expression::Function { name, args } = rhs else {
-        return None;
-    };
-    let same_test = match lhs {
-        Expression::Function {
-            name: scalar,
-            args: scalar_args,
-        } => {
-            scalar.eq_ignore_ascii_case("REGEXMATCH")
-                && name.eq_ignore_ascii_case(slate_eval::functions::array_any::REGEXMATCH)
-                && scalar_args == args
-        }
-        Expression::Binary {
-            op,
-            lhs: subject,
-            rhs: operand,
-        } => {
-            slate_eval::functions::array_any::op_of(name) == Some(*op)
-                && matches!(args.as_slice(), [a, v]
-                    if slate_eval::functions::array_any::same_operand(a, subject) && slate_eval::functions::array_any::same_operand(v, operand))
-        }
-        _ => false,
-    };
-    if !same_test {
+    if !slate_eval::functions::array_any::is_idiom(lhs, rhs) {
         return None;
     }
+    let Expression::Function { args, .. } = rhs else {
+        return None;
+    };
     path_of(args.first()?, alias)
 }
 
