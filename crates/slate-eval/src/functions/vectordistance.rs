@@ -17,14 +17,15 @@
 //!
 //! Either vector being undefined, not an array, empty, of unequal length, or
 //! holding a non-number yields `Undefined` (the function convention for bad
-//! types). An unknown metric string is a hard error — a typo should be loud,
-//! like wrong arity.
+//! types). A `Decimal128` element reads as its f64 value, as in arithmetic. An
+//! unknown metric string is a hard error — a typo should be loud, like wrong
+//! arity.
 
 use bson::Bson;
 
 use crate::error::{EvalError, Result};
 use crate::value::Value;
-use crate::vector::VectorMetric;
+use crate::vector::{VectorMetric, vector_f64};
 
 pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
     if args.len() != 2 && args.len() != 3 {
@@ -59,21 +60,14 @@ pub(super) fn eval(name: &str, args: Vec<Value>) -> Result<Value> {
     Ok(Value::Defined(Bson::Double(metric.measure(&a, &b))))
 }
 
-/// A vector argument: a defined BSON array whose every element is a number,
-/// widened to `f64`. Anything else (undefined, non-array, a non-numeric element)
-/// yields `None` → the call is `Undefined`.
+/// A vector argument: a defined BSON array whose every element is a number
+/// (`Decimal128` included), widened to `f64`. Anything else (undefined,
+/// non-array, a non-numeric element) yields `None` → the call is `Undefined`.
 fn vector(v: &Value) -> Option<Vec<f64>> {
     let Value::Defined(Bson::Array(arr)) = v else {
         return None;
     };
-    arr.iter()
-        .map(|e| match e {
-            Bson::Int32(i) => Some(*i as f64),
-            Bson::Int64(i) => Some(*i as f64),
-            Bson::Double(f) => Some(*f),
-            _ => None,
-        })
-        .collect()
+    vector_f64(arr)
 }
 
 #[cfg(test)]
@@ -199,5 +193,62 @@ mod tests {
     #[test]
     fn wrong_arity_is_an_error() {
         assert!(call("VECTORDISTANCE", vec![def(vec3(1.0, 2.0, 3.0))]).is_err());
+    }
+
+    fn dec(s: &str) -> Bson {
+        Bson::Decimal128(s.parse().unwrap())
+    }
+
+    /// The same number, or both `NaN` (which `==` can't compare).
+    fn same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Defined(Bson::Double(x)), Value::Defined(Bson::Double(y))) => {
+                x == y || (x.is_nan() && y.is_nan())
+            }
+            _ => a == b,
+        }
+    }
+
+    #[test]
+    fn decimal_elements_read_like_the_equivalent_doubles() {
+        // Regression for #119: a `Decimal128` element made the call undefined.
+        let cases: [(&[&str], &[f64]); 4] = [
+            (&["1", "2", "3"], &[1.0, 2.0, 3.0]),
+            (&["0.5", "-2.25", "1E+2"], &[0.5, -2.25, 100.0]),
+            (&["NaN", "1", "0"], &[f64::NAN, 1.0, 0.0]),
+            (
+                &["Infinity", "-Infinity", "1"],
+                &[f64::INFINITY, f64::NEG_INFINITY, 1.0],
+            ),
+        ];
+        let other = || def(vec3(4.0, 5.0, 6.0));
+        for (decimals, doubles) in cases {
+            let as_dec = || def(Bson::Array(decimals.iter().map(|s| dec(s)).collect()));
+            let as_double = || {
+                def(Bson::Array(
+                    doubles.iter().map(|f| Bson::Double(*f)).collect(),
+                ))
+            };
+            for metric in ["cosine", "dotproduct", "euclidean"] {
+                let want = call("VECTORDISTANCE", vec![as_double(), other(), def(metric)]).unwrap();
+                assert!(matches!(want, Value::Defined(Bson::Double(_))), "{want:?}");
+                for args in [
+                    vec![as_dec(), other(), def(metric)],
+                    vec![other(), as_dec(), def(metric)],
+                ] {
+                    let got = call("VECTORDISTANCE", args).unwrap();
+                    assert!(
+                        same(&got, &want),
+                        "{decimals:?} {metric}: {got:?} vs {want:?}"
+                    );
+                }
+            }
+        }
+        // Mixed element types read the same way.
+        let mixed = def(bson!([1_i32, 2_i64, dec("3")]));
+        assert_eq!(
+            call("VECTORDISTANCE", vec![mixed, other(), def("dotproduct")]).unwrap(),
+            def(32.0)
+        );
     }
 }

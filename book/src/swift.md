@@ -261,6 +261,8 @@ do {
     print("Malformed document: \(message)")
 } catch SlateError.TypeMismatch(let message) {
     print("Update hit a field of the wrong type: \(message)")
+} catch SlateError.NumericOverflow(let message) {
+    print("$inc overflowed a 64-bit integer: \(message)")
 }
 ```
 
@@ -270,7 +272,9 @@ throws `SlateError.Serialization`, as does a filter or update whose outer framin
 is malformed; a malformed value nested inside a filter or update throws
 `SlateError.InvalidQuery`. An update operator that meets a stored value of the
 wrong type (`$inc` on a string, `$push` onto a non-array, a dotted path through a
-scalar) throws `SlateError.TypeMismatch` and leaves the document unchanged.
+scalar) throws `SlateError.TypeMismatch` and leaves the document unchanged. An
+`$inc` whose sum doesn't fit a 64-bit integer throws `SlateError.NumericOverflow`
+and leaves the document unchanged too.
 
 `open(path:)` on a store written by a newer Slate, whose on-disk format this
 build doesn't support, throws `SlateError.UnsupportedFormatVersion` and leaves

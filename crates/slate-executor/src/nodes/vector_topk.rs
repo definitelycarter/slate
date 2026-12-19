@@ -52,6 +52,7 @@ use slate_engine::{Catalog, EngineTransaction};
 use slate_eval::VectorMetric;
 use slate_eval::raweval;
 use slate_eval::value::Value;
+use slate_eval::vector::{raw_element_f64, vector_f64};
 use slate_planner::VectorDataType;
 use slate_rawbson::RawField;
 
@@ -311,14 +312,11 @@ fn exact_vector_f64(doc: &RawDocument, field: &str) -> Option<Vec<f64>> {
     };
     let mut out = Vec::new();
     for el in arr {
-        let v = match el {
-            Ok(RawBsonRef::Int32(i)) => i as f64,
-            Ok(RawBsonRef::Int64(i)) => i as f64,
-            Ok(RawBsonRef::Double(d)) => d,
-            // Non-numeric element or a decode error → not a usable vector.
-            _ => return None,
+        // A decode error or a non-numeric element → not a usable vector.
+        let Ok(el) = el else {
+            return None;
         };
-        out.push(v);
+        out.push(raw_element_f64(el)?);
     }
     Some(out)
 }
@@ -340,22 +338,9 @@ fn eval_query_vector(expr: &Expression, env: &ExecEnv) -> Result<Option<Vec<f64>
     let renv = row_env(&binds, env);
     let value = raweval::eval_compiled(&program, &renv)?.into_value()?;
     Ok(match value {
-        Value::Defined(Bson::Array(arr)) => bson_array_to_f64(&arr),
+        Value::Defined(Bson::Array(arr)) => vector_f64(&arr),
         _ => None,
     })
-}
-
-/// A BSON array of numbers widened to `f64`, or `None` if any element is not a
-/// number (mirrors the scalar function's `vector` helper).
-fn bson_array_to_f64(arr: &[Bson]) -> Option<Vec<f64>> {
-    arr.iter()
-        .map(|e| match e {
-            Bson::Int32(i) => Some(*i as f64),
-            Bson::Int64(i) => Some(*i as f64),
-            Bson::Double(f) => Some(*f),
-            _ => None,
-        })
-        .collect()
 }
 
 /// A hashable doc-id key for the pre-filter membership set. Doc-ids are scalar

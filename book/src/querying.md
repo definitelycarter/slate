@@ -47,7 +47,7 @@ db.collection("people")
     .iter::<Person>(&txn)?;            // terminal — run the read
 ```
 
-The filter is a Mongo-style `$`-operator document — `$and`, `$or`, `$eq`/`$ne`/`$gt`/`$gte`/`$lt`/`$lte`, `$in`/`$nin`, `$regex`, `$exists`, and the implicit `{field: value}` equality (which matches a scalar *or* an array containing the value). `slate-query` translates it into the shared AST (`slate_ast::Expression`), which the planner lowers — the *same* AST a SQL query produces, so both surfaces share one planner, executor, and evaluator.
+The filter is a Mongo-style `$`-operator document — `$and`, `$or`, `$eq`/`$ne`/`$gt`/`$gte`/`$lt`/`$lte`, `$in`/`$nin`, `$regex` (or a bare regex value, which is the same pattern match), `$exists`, and the implicit `{field: value}` equality (which matches a scalar *or* an array containing the value; a pattern likewise matches a string *or* an array with a matching string element, and each range bound a value *or* any element of an array that satisfies it). `slate-query` translates it into the shared AST (`slate_ast::Expression`), which the planner lowers — the *same* AST a SQL query produces, so both surfaces share one planner, executor, and evaluator.
 
 ## SQL Queries
 
@@ -266,7 +266,7 @@ db.collection("users")
 
 A **sparse** unique index (MongoDB's `sparse: true`) skips a document that is *missing* the field. An explicit `null` still claims the null slot, so two documents with `email: null` clash even then. `sparse` requires `unique`.
 
-A unique index keeps its regular value-first `i` entry, so it serves index scans, range scans, and covered projections exactly like any other index. It additionally writes a point-lookup `u` entry — keyed by the value alone (`u\0{collection}\0{field}\0{type}{value}`, every number under one type tag) with the owning `_id` stored in the entry value. Enforcement is a point read on that `u` key before each write, backed by the store's write-write conflict detection for concurrent writers.
+A unique index keeps its regular value-first `i` entry, so it serves index scans, range scans, and covered projections exactly like any other index. It additionally writes a point-lookup `u` entry — keyed by the value alone (`u\0{collection}\0{field}\0{type}{len}{value}`, every number under one type tag, one length-prefixed block per compound component) with the owning `_id` stored in the entry value. Enforcement is a point read on that `u` key before each write, backed by the store's write-write conflict detection for concurrent writers.
 
 **Scalar values only (for now).** Uniqueness is defined for single scalar values: a non-multikey path resolves to at most one value per document, so the value → `_id` mapping is one-to-one and the doc_id-less `u` key is unambiguous. A unique index on a multikey (`[]`) path is rejected — array fields fan out to multiple values per document, which implies cross-element uniqueness semantics we have not yet committed to. Compound unique indexes ship — see [Compound Indexes](#compound-indexes) below; multikey unique indexes are tracked in [#40](https://github.com/definitelycarter/slate/issues/40).
 
@@ -337,7 +337,7 @@ db.collection("photos")
     .execute(&txn)?;
 ```
 
-The index is a derived `doc_id → packed-vector` copy of the field (the document's array stays canonical, full-precision; the stored copy is `float32`, or a narrower quantized width), maintained on every write. A kNN query orders by `VECTORDISTANCE` and caps the result with `TOP k` (the CosmosDB form) or a bare `LIMIT k`:
+The index is a derived `doc_id → packed-vector` copy of the field (the document's array stays canonical, full-precision; the stored copy is `float32`, or a narrower quantized width), maintained on every write. Its components must be `Int32`, `Int64` or `Double`: writing a document whose indexed field holds any other element, a `Decimal128` included, fails with an invalid-document error. Without an index, `VECTORDISTANCE` reads a decimal element as its `f64` value, and the query vector `@q` may hold decimals with or without one. A kNN query orders by `VECTORDISTANCE` and caps the result with `TOP k` (the CosmosDB form) or a bare `LIMIT k`:
 
 ```text
 vector index on `embedding` (cosine):

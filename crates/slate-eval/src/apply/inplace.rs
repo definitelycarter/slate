@@ -15,7 +15,8 @@
 //!   set-from-field, and `$unset` (an undefined result removes the field),
 //!   including a value that grows/shrinks/retypes the slot, and creating a
 //!   missing field. An undefined result from `$inc`/`$lpush` over a present
-//!   field is a type mismatch error, and from `$rename`'s set over a missing
+//!   field is a type mismatch error (or, for `$inc` on an integer, a numeric
+//!   overflow error), and from `$rename`'s set over a missing
 //!   source is a no-op;
 //! - **`$push` / `$pop` over the field's own array** — appended/dropped at the
 //!   array tail without re-encoding the array (a non-array field is a type
@@ -33,7 +34,7 @@ use bson::{Bson, Document};
 use slate_ast::{Assignment, Dialect, Expression, UpdateOp};
 use slate_rawbson::{RawField, RawFieldLoc, skip_bson_value};
 
-use super::{ApplyResult, checks_stored_type, mismatch};
+use super::{ApplyResult, checks_stored_type, mismatch, undefined_over};
 use crate::error::{ApplyError, EvalError, bson_type_name};
 use crate::raweval::{self, RawValue, RowEnv};
 
@@ -105,13 +106,14 @@ pub(crate) fn try_apply(
                     if a.op == UpdateOp::RenameTarget {
                         continue;
                     }
-                    // `$inc` (or `$lpush`) yields undefined only for a stored
-                    // value of the wrong type. No duplicate targets, so the
-                    // working bytes still hold the original value here.
+                    // `$inc` (or `$lpush`) yields undefined over a present
+                    // value only for one of the wrong type, or for an `$inc`
+                    // that overflows. No duplicate targets, so the working
+                    // bytes still hold the original value here.
                     if checks_stored_type(a.op)
                         && let Some(loc) = locate(&bytes, field)
                     {
-                        return Err(mismatch(a, 0, bson_type_name(loc.element_type())));
+                        return Err(undefined_over(a, loc.element_type()));
                     }
                     remove_field(&mut bytes, field);
                 } else if let Some((etype, value)) = encode_scalar(&val) {

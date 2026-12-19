@@ -41,6 +41,7 @@ pub use regexmatch::InvalidRegex;
 
 mod abs;
 mod acos;
+pub mod array_any;
 mod array_concat;
 mod array_contains;
 mod array_contains_all;
@@ -226,6 +227,12 @@ builtins! { name, args, dialect;
     "ARRAY_CONTAINS_ANY" => array_contains_any::eval(name, args, dialect),
     "ARRAY_CONCAT" => array_concat::eval(name, args),
     "ARRAY_SLICE" => array_slice::eval(name, args),
+    // Mongo array semantics for the find front-end (not Cosmos functions).
+    "ARRAY_ANY_GT" => array_any::cmp(name, slate_ast::BinOp::Gt, args),
+    "ARRAY_ANY_GTE" => array_any::cmp(name, slate_ast::BinOp::Gte, args),
+    "ARRAY_ANY_LT" => array_any::cmp(name, slate_ast::BinOp::Lt, args),
+    "ARRAY_ANY_LTE" => array_any::cmp(name, slate_ast::BinOp::Lte, args),
+    "ARRAY_ANY_REGEXMATCH" => array_any::regex(name, args),
     // Mutation ops (used by UPDATE assignments; pure functions).
     "INC" => inc::eval(name, args),
     "RPUSH" => rpush::eval(name, args),
@@ -398,11 +405,11 @@ fn int_value(v: &Value) -> Option<i64> {
     }
 }
 
-/// [`int_value`]'s rule for a non-integer type: a finite, integral, in-range
-/// `f64`.
+/// [`int_value`]'s rule for a non-integer type: a finite, integral `f64` in
+/// `[-2^63, 2^63)`, the rule `IS_INTEGER` uses. 2^63 itself is out of range,
+/// so it can't saturate to `i64::MAX`.
 fn integral_f64(f: f64) -> Option<i64> {
-    (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64)
-        .then_some(f as i64)
+    is_integer::is_i64_value(f).then_some(f as i64)
 }
 
 /// Extract a numeric argument as `i64`, truncating a finite `Double` or
@@ -597,6 +604,147 @@ mod tests {
         assert_eq!(
             call("CHOOSE", vec![dec("1.9"), def("a"), def("b")]).unwrap(),
             call("CHOOSE", vec![def(1.9_f64), def("a"), def("b")]).unwrap()
+        );
+    }
+
+    /// Every function that reads an integer through `int_value`, with the
+    /// argument under test as `{}` and the others fixed.
+    const INT_VALUE_CALLS: &[(&str, &[&str])] = &[
+        ("INTADD", &["{}", "1"]),
+        ("INTADD", &["1", "{}"]),
+        ("INTSUB", &["{}", "1"]),
+        ("INTSUB", &["1", "{}"]),
+        ("INTMUL", &["{}", "1"]),
+        ("INTMUL", &["1", "{}"]),
+        ("INTDIV", &["{}", "1"]),
+        ("INTDIV", &["1", "{}"]),
+        ("INTMOD", &["{}", "7"]),
+        ("INTMOD", &["7", "{}"]),
+        ("INTBITAND", &["{}", "-1"]),
+        ("INTBITAND", &["-1", "{}"]),
+        ("INTBITOR", &["{}", "0"]),
+        ("INTBITOR", &["0", "{}"]),
+        ("INTBITXOR", &["{}", "0"]),
+        ("INTBITXOR", &["0", "{}"]),
+        ("INTBITNOT", &["{}"]),
+        ("INTBITLEFTSHIFT", &["{}", "1"]),
+        ("INTBITLEFTSHIFT", &["1", "{}"]),
+        ("INTBITRIGHTSHIFT", &["{}", "1"]),
+        ("INTBITRIGHTSHIFT", &["1", "{}"]),
+        ("TICKSTODATETIME", &["{}"]),
+        ("TIMESTAMPTODATETIME", &["{}"]),
+        (
+            "DATETIMEADD",
+            &["s:ns", "{}", "s:2020-01-01T00:00:00.0000000Z"],
+        ),
+        (
+            "DATETIMEBIN",
+            &["s:2020-01-01T00:00:00.0000000Z", "s:ns", "{}"],
+        ),
+        ("DATETIMEFROMPARTS", &["{}", "1", "1"]),
+        (
+            "DATETIMEFROMPARTS",
+            &["2020", "1", "1", "0", "0", "0", "{}"],
+        ),
+    ];
+
+    /// Call `name` with `x` in place of `{}`; `s:` marks a string, anything
+    /// else is an `Int64`.
+    fn call_with(name: &str, args: &[&str], x: &Value) -> Value {
+        let args = args
+            .iter()
+            .map(|a| match (*a, a.strip_prefix("s:")) {
+                ("{}", _) => x.clone(),
+                (_, Some(s)) => def(s),
+                (n, None) => def(n.parse::<i64>().unwrap()),
+            })
+            .collect();
+        call(name, args).unwrap()
+    }
+
+    #[test]
+    fn integer_arguments_reject_two_to_the_63() {
+        // Regression for #119: 2^63 (`i64::MAX as f64`) passed the range check
+        // and saturated to `i64::MAX`, so `INTSUB(2^63, 1)` was
+        // 9223372036854775806 instead of undefined.
+        let two_63 = 9_223_372_036_854_775_808_f64;
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+        let out_of_range = [
+            def(two_63),
+            // The next double below -2^63 = `i64::MIN`.
+            def(-9_223_372_036_854_777_856_f64),
+            dec("9223372036854775808"),
+            // A decimal reads as its f64 value, so `i64::MAX` written as a
+            // decimal rounds to 2^63 and is out of range too, as it is for
+            // the nearest `Double`.
+            dec("9223372036854775807"),
+            dec("-9223372036854777856"),
+        ];
+        for (name, args) in INT_VALUE_CALLS {
+            for x in &out_of_range {
+                assert_eq!(
+                    call_with(name, args, x),
+                    Value::Undefined,
+                    "{name}{args:?} with {x:?}"
+                );
+            }
+        }
+        assert_eq!(
+            call("INTSUB", vec![def(two_63), def(1)]).unwrap(),
+            Value::Undefined
+        );
+        assert_eq!(
+            call("INTBITNOT", vec![def(two_63)]).unwrap(),
+            Value::Undefined
+        );
+    }
+
+    #[test]
+    fn integer_arguments_accept_the_ends_of_the_range() {
+        // -2^63 is exactly `i64::MIN`; 2^63 - 1024 is the largest double below
+        // 2^63. Each reads as the integer it equals, as a `Double` or a
+        // `Decimal128`.
+        let dec = |s: &str| def(s.parse::<bson::Decimal128>().unwrap());
+        let cases = [
+            (
+                i64::MIN,
+                -9_223_372_036_854_775_808_f64,
+                "-9223372036854775808",
+            ),
+            (
+                9_223_372_036_854_774_784,
+                9_223_372_036_854_774_784_f64,
+                "9223372036854774784",
+            ),
+        ];
+        for (int, double, decimal) in cases {
+            assert_eq!(double as i64, int);
+            for (name, args) in INT_VALUE_CALLS {
+                let want = call_with(name, args, &def(int));
+                assert_eq!(
+                    call_with(name, args, &def(double)),
+                    want,
+                    "{name}{args:?} with {double}"
+                );
+                assert_eq!(
+                    call_with(name, args, &dec(decimal)),
+                    want,
+                    "{name}{args:?} with decimal {decimal}"
+                );
+            }
+        }
+        // Spot-check that these really are read, not undefined.
+        assert_eq!(
+            call("INTBITNOT", vec![def(-9_223_372_036_854_775_808_f64)]).unwrap(),
+            def(i64::MAX)
+        );
+        assert_eq!(
+            call("INTSUB", vec![def(9_223_372_036_854_774_784_f64), def(1)]).unwrap(),
+            def(9_223_372_036_854_774_783_i64)
+        );
+        assert_eq!(
+            call("INTADD", vec![dec("-9223372036854775808"), def(0)]).unwrap(),
+            def(i64::MIN)
         );
     }
 

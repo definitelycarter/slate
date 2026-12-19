@@ -42,9 +42,9 @@ SELECT VALUE UPPER("hello world")
   functions and `ABS` return a `Double` (`FLOOR` of decimal `-2.5` → `-3.0`), the
   `INT*` functions take an integral decimal, and counts and positions truncate a
   fractional one, as they do a fractional `Double`. `TOSTRING` is the exception: it
-  prints the decimal's own string (`"-2.5"`). `INC` doesn't accept a decimal, and
-  decimal elements of a `VECTORDISTANCE` vector or of GeoJSON coordinates aren't
-  read as numbers.
+  prints the decimal's own string (`"-2.5"`). `VECTORDISTANCE` vectors and
+  GeoJSON coordinates read decimal elements the same way. `INC` doesn't accept a
+  decimal.
 - **Fractional counts and indexes are truncated.** `ARRAY_SLICE`, `CHOOSE`,
   `SUBSTRING`, `LEFT`, `RIGHT`, `INDEX_OF` and `REPLICATE` currently truncate a
   fractional number argument (`CHOOSE(1.9, "a", "b")` → `"a"`) rather than
@@ -277,8 +277,12 @@ SELECT VALUE TRUNC(2.37)
 ## Integer & bitwise
 
 The `INT*` functions operate on integers and return `Int64`. An integral `Double`
-or `Decimal128` (`4.0`) counts as an integer; a fractional or non-numeric argument
-yields `undefined`. `NUMBERBIN` and `INC` are listed here too
+or `Decimal128` (`4.0`) counts as an integer if it is in `i64` range, from -2^63
+up to but not including 2^63 (the rule `IS_INTEGER` uses); a fractional,
+out-of-range or non-numeric argument yields `undefined`. So the double 2^63
+(`9223372036854775808`) is undefined rather than read as `i64::MAX`. A decimal
+is judged by its `f64` value, so a decimal that rounds to 2^63, such as
+`9223372036854775807`, is out of range too. `NUMBERBIN` and `INC` are listed here too
 but follow their own rules below.
 
 ### `INTADD(num1, num2)`
@@ -391,7 +395,7 @@ SELECT VALUE NUMBERBIN(37.752, 10)
 
 ### `INC(current, delta)`
 Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which returns `Int64` for any two integers, so an `Int32` would become `Int64`).
-- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). Int64 overflow is not handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
+- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). A sum that doesn't fit an `Int64` yields undefined, like integer `+` (never a wrapped value); `$inc` turns that into a `NumericOverflow` error ([#62](https://github.com/definitelycarter/slate/issues/62)).
 - **Example:** `INC(6, 1)` → `7`
 
 ```slate-sql
@@ -787,6 +791,26 @@ Tests whether an array contains any one of the given values.
 SELECT VALUE ARRAY_CONTAINS_ANY([1, 2, 3, 4], 2, 3, 4, 5)
 ```
 
+### `ARRAY_ANY_GT(arr, value)` / `ARRAY_ANY_GTE` / `ARRAY_ANY_LT` / `ARRAY_ANY_LTE`
+Tests whether some element of an array is `>` (`>=`, `<`, `<=`) a value, comparing each element as `WHERE` does (numbers by value across types, strings with strings; `NaN`, and elements that are arrays or documents, compare with nothing). Not Cosmos functions: they carry MongoDB's array rule for `find`, which translates `{ "f": { "$gt": 10 } }` to `c.f > 10 OR ARRAY_ANY_GT(c.f, 10)` (see [Comparison](./mongo-operators.md#comparison--gt-gte-lt-lte)).
+- **Returns:** Boolean for an array (`false` when no element passes, including an empty array); `undefined` for a non-array or an undefined value (requires exactly 2 args).
+- **Example:** `ARRAY_ANY_GT([5, 50], 10)` → `true`
+- **Index-accelerated** when the array argument is a field path with a `.[]` index and the value is a scalar literal (not `null`): it scans that range of the element index and rechecks.
+
+```slate-sql
+SELECT VALUE ARRAY_ANY_GT([5, 50], 10)
+```
+
+### `ARRAY_ANY_REGEXMATCH(arr, pattern[, modifiers])`
+Tests whether some string element of an array matches a regular expression, with `REGEXMATCH`'s pattern and modifier rules. Not a Cosmos function: it carries MongoDB's array rule for `find`, which translates `{ "f": /x/ }` and `$regex` to `REGEXMATCH(c.f, "x") OR ARRAY_ANY_REGEXMATCH(c.f, "x")` (see [`$regex`](./mongo-operators.md#regex--options)).
+- **Returns:** Boolean for an array (`false` when no string element matches, including an empty array); `undefined` for a non-array, a non-string pattern, or an invalid pattern or modifier.
+- **Example:** `ARRAY_ANY_REGEXMATCH(["no", "xylophone"], "^x")` → `true`
+- **Index-accelerated** when the array argument is a field path with a `.[]` index and the pattern is a literal with an anchored prefix (`^pre…`): it scans that prefix in the element index and rechecks. The pattern is compiled once per execution when it is a literal.
+
+```slate-sql
+SELECT VALUE ARRAY_ANY_REGEXMATCH(["no", "xylophone"], "^x")
+```
+
 ### `ARRAY_LENGTH(arr)`
 Returns the number of elements in an array.
 - **Returns:** Int64.
@@ -1064,8 +1088,9 @@ numbers. `metric` is an optional string (case-insensitive): `"cosine"` (default)
 - **Returns:** Double. Following Cosmos's `VectorDistance`, the *sense* depends on
   the metric: **`cosine`/`dotproduct` are similarities** (higher is closer, so
   `ORDER BY … DESC`), **`euclidean` is a distance** (lower is closer, so
-  `ORDER BY … ASC`). Undefined, non-array, empty, unequal-length, or non-numeric
-  input → undefined; an unknown metric → error.
+  `ORDER BY … ASC`). Elements may be `Int32`, `Int64`, `Double` or `Decimal128`
+  (read as its `f64` value). Undefined, non-array, empty, unequal-length, or
+  non-numeric input → undefined; an unknown metric → error.
 - **Note:** the application supplies the embeddings (Slate stores and compares,
   never generates them). With a flat vector index on the field,
   `ORDER BY VECTORDISTANCE(c.embedding, @q) [DESC|ASC] LIMIT k` is an exact top-k

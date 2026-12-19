@@ -1358,6 +1358,60 @@ fn implicit_equality_matches_documents_and_arrays_inside_arrays() {
 /// through the full SQL stack (#86). `i64::MIN % -1` used to panic; it is 0.
 /// `-i64::MIN` overflows and is undefined, so `SELECT VALUE` drops the row.
 #[test]
+fn integer_functions_reject_two_to_the_63() {
+    // Regression for #119: the double 2^63 passed the integer range check and
+    // saturated to `i64::MAX`, so `INTSUB(c.big, 1)` was 9223372036854775806.
+    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("nums").execute(&txn).unwrap();
+    db.collection("nums")
+        .insert_one(doc! {
+            "_id": "n",
+            "big": 9_223_372_036_854_775_808_f64,
+            "dbig": "9223372036854775808".parse::<bson::Decimal128>().unwrap(),
+            "min": -9_223_372_036_854_775_808_f64,
+            "imin": i64::MIN,
+            "below": 9_223_372_036_854_774_784_f64,
+        })
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+
+    let values = |sql: &str| -> Vec<bson::Bson> {
+        let txn = db.begin(true).unwrap();
+        db.collection("nums")
+            .query(sql)
+            .iter::<bson::Bson>(&txn)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    for field in ["big", "dbig"] {
+        for sql in [
+            format!("SELECT VALUE IntSub(c.{field}, 1) FROM c"),
+            format!("SELECT VALUE IntBitNot(c.{field}) FROM c"),
+            format!("SELECT VALUE IntAdd(0, c.{field}) FROM c"),
+        ] {
+            assert!(values(&sql).is_empty(), "{sql}");
+        }
+    }
+    assert_eq!(
+        values("SELECT VALUE IntBitNot(c.min) FROM c"),
+        vec![bson::Bson::Int64(i64::MAX)]
+    );
+    assert_eq!(
+        values("SELECT VALUE IntAdd(c.imin, 0) FROM c"),
+        vec![bson::Bson::Int64(i64::MIN)]
+    );
+    assert_eq!(
+        values("SELECT VALUE IntSub(c.below, 1) FROM c"),
+        vec![bson::Bson::Int64(9_223_372_036_854_774_783)]
+    );
+    // In a filter too.
+    assert!(values("SELECT VALUE c._id FROM c WHERE IntSub(c.big, 1) > 0").is_empty());
+}
+
+#[test]
 fn integer_mod_and_negation_at_i64_min_do_not_panic() {
     let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
     let txn = db.begin(false).unwrap();

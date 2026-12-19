@@ -8,7 +8,7 @@ use bson::spec::ElementType;
 use slate_store::{Store, StoreError, Transaction};
 
 use crate::encoding::bson_value::{BsonValue, encode_f64_sortable};
-use crate::encoding::index_record::is_index_expired;
+use crate::encoding::index_record::{decode_unique_components, is_index_expired};
 use crate::encoding::{IndexRecord, Key, KeyPrefix, Record};
 use crate::error::{EncodingError, EngineError};
 use crate::index_sync::{IndexChanges, IndexDiff};
@@ -669,13 +669,16 @@ struct PreparedPut<'v> {
 pub(crate) fn unique_violation(collection: &str, key: &[u8], existing_value: &[u8]) -> EngineError {
     let (field, value) = match Key::decode_unique_index(key) {
         Some((_, field, keyed)) => {
-            // keyed value is `[type_byte][sortable_value_bytes]`
-            let value = keyed
-                .split_first()
-                .and_then(|(tag, bytes)| {
-                    ElementType::from(*tag).map(|t| BsonValue::from_parts(t, bytes).to_string())
-                })
-                .unwrap_or_else(|| "<unknown>".to_string());
+            // A single-field key renders its one value (`5`, `null`); a
+            // compound key the tuple, in field order (`(5, null)`).
+            let value = match decode_unique_components(keyed).as_deref() {
+                Some([one]) => one.to_string(),
+                Some(components) => {
+                    let parts: Vec<String> = components.iter().map(ToString::to_string).collect();
+                    format!("({})", parts.join(", "))
+                }
+                None => "<unknown>".to_string(),
+            };
             (field.to_string(), value)
         }
         None => ("<unknown>".to_string(), "<unknown>".to_string()),

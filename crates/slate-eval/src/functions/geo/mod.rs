@@ -19,6 +19,8 @@
 
 use bson::Bson;
 
+use crate::eval::decimal_to_f64;
+
 mod metric;
 mod predicate;
 
@@ -93,13 +95,16 @@ pub(super) fn vertices(g: &Geometry) -> Vec<Coord> {
     }
 }
 
-/// Coerce a BSON numeric (any of the three numeric types — coordinates may be
-/// authored as integers, e.g. `[32, -5]`) to `f64`.
+/// Coerce a BSON number to `f64`. Coordinates may be authored as integers
+/// (`[32, -5]`), and a `Decimal128` reads as its f64 value, as in arithmetic. A
+/// `NaN` or infinite decimal then fails the range check, as such a `Double`
+/// does.
 fn as_f64(b: &Bson) -> Option<f64> {
     match b {
         Bson::Int32(i) => Some(*i as f64),
         Bson::Int64(i) => Some(*i as f64),
         Bson::Double(f) => Some(*f),
+        Bson::Decimal128(d) => decimal_to_f64(d),
         _ => None,
     }
 }
@@ -189,7 +194,9 @@ fn read_ring(b: &Bson) -> Result<Vec<Coord>, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{call_cosmos as call, def};
     use super::*;
+    use crate::value::Value;
     use bson::doc;
 
     fn point(lng: f64, lat: f64) -> Bson {
@@ -263,5 +270,125 @@ mod tests {
     fn unknown_type_is_invalid() {
         let g = Bson::Document(doc! { "type": "Sphere", "coordinates": [0.0, 0.0] });
         assert!(!validity(&g).valid);
+    }
+
+    /// A coordinate as a `Double`, or as the `Decimal128` with the same value.
+    fn num(f: f64, decimal: bool) -> Bson {
+        if !decimal {
+            return Bson::Double(f);
+        }
+        let text = match f {
+            f if f.is_nan() => "NaN".to_string(),
+            f64::INFINITY => "Infinity".to_string(),
+            f64::NEG_INFINITY => "-Infinity".to_string(),
+            f => f.to_string(),
+        };
+        Bson::Decimal128(text.parse().unwrap())
+    }
+
+    fn geometry(ty: &str, coordinates: Bson) -> Value {
+        def(Bson::Document(
+            doc! { "type": ty, "coordinates": coordinates },
+        ))
+    }
+
+    fn pt(lng: f64, lat: f64, decimal: bool) -> Value {
+        geometry(
+            "Point",
+            Bson::Array(vec![num(lng, decimal), num(lat, decimal)]),
+        )
+    }
+
+    fn square(decimal: bool) -> Value {
+        let ring = [
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+            [-1.0, -1.0],
+        ]
+        .iter()
+        .map(|[x, y]| Bson::Array(vec![num(*x, decimal), num(*y, decimal)]))
+        .collect();
+        geometry("Polygon", Bson::Array(vec![Bson::Array(ring)]))
+    }
+
+    fn line(decimal: bool) -> Value {
+        geometry(
+            "LineString",
+            Bson::Array(vec![
+                Bson::Array(vec![num(-2.5, decimal), num(0.25, decimal)]),
+                Bson::Array(vec![num(2.5, decimal), num(0.25, decimal)]),
+            ]),
+        )
+    }
+
+    #[test]
+    fn decimal_coordinates_read_like_the_equivalent_doubles() {
+        // Regression for #119: a `Decimal128` coordinate made every geo
+        // function undefined (or the geometry invalid).
+        type Case = (&'static str, fn(bool) -> Vec<Value>);
+        let cases: &[Case] = &[
+            ("ST_DISTANCE", |d| {
+                vec![pt(-84.388, 33.756, d), pt(-122.335, 47.608, d)]
+            }),
+            ("ST_DISTANCE", |d| vec![pt(0.5, 0.5, d), square(d)]),
+            ("ST_WITHIN", |d| vec![pt(0.5, -0.25, d), square(d)]),
+            ("ST_WITHIN", |d| vec![pt(1.5, 0.0, d), square(d)]),
+            ("ST_INTERSECTS", |d| vec![line(d), square(d)]),
+            ("ST_AREA", |d| vec![square(d)]),
+            ("ST_ISVALID", |d| vec![pt(179.5, -89.5, d)]),
+            ("ST_ISVALIDDETAILED", |d| vec![square(d)]),
+            // Out of range, NaN and infinite coordinates are invalid either way.
+            ("ST_ISVALIDDETAILED", |d| vec![pt(180.5, 0.0, d)]),
+            ("ST_ISVALIDDETAILED", |d| vec![pt(f64::NAN, 0.0, d)]),
+            ("ST_ISVALIDDETAILED", |d| vec![pt(0.0, f64::INFINITY, d)]),
+            ("ST_ISVALID", |d| vec![pt(f64::NEG_INFINITY, 0.0, d)]),
+            ("ST_DISTANCE", |d| {
+                vec![pt(f64::NAN, 0.0, d), pt(0.0, 0.0, d)]
+            }),
+            ("ST_WITHIN", |d| vec![pt(0.0, f64::INFINITY, d), square(d)]),
+            ("ST_AREA", |d| {
+                vec![geometry(
+                    "Polygon",
+                    bson::bson!([[
+                        [num(f64::NAN, d), 0.0],
+                        [1.0, 0.0],
+                        [1.0, 1.0],
+                        [num(f64::NAN, d), 0.0]
+                    ]]),
+                )]
+            }),
+        ];
+        for (name, args) in cases {
+            let want = call(name, args(false)).unwrap();
+            let got = call(name, args(true)).unwrap();
+            assert_eq!(got, want, "{name}");
+        }
+        // The valid cases really are computed, not undefined on both sides.
+        assert_eq!(
+            call("ST_WITHIN", vec![pt(0.5, -0.25, true), square(true)]).unwrap(),
+            def(true)
+        );
+        assert_eq!(
+            call("ST_INTERSECTS", vec![line(true), square(true)]).unwrap(),
+            def(true)
+        );
+        assert_eq!(
+            call("ST_ISVALID", vec![pt(179.5, -89.5, true)]).unwrap(),
+            def(true)
+        );
+        assert_eq!(
+            call("ST_ISVALID", vec![pt(f64::NAN, 0.0, true)]).unwrap(),
+            def(false)
+        );
+        assert!(matches!(
+            call("ST_DISTANCE", vec![pt(1.0, 2.0, true), pt(3.0, 4.0, true)]).unwrap(),
+            Value::Defined(Bson::Double(m)) if m > 0.0
+        ));
+        assert!(matches!(
+            call("ST_AREA", vec![square(true)]).unwrap(),
+            Value::Defined(Bson::Double(a)) if a > 0.0
+        ));
     }
 }
