@@ -378,7 +378,9 @@ Targeted hardening tests, on the memory and redb stores:
   operator on a stored value of the wrong type (`$inc` on a string, `$push` onto
   a non-array, a dotted path through a scalar or an array) returns
   `DbError::TypeMismatch` and leaves the document alone; it used to delete or
-  overwrite the field.
+  overwrite the field. An `$inc` that overflows an Int64 returns
+  `DbError::NumericOverflow` and leaves the document alone; it used to panic in
+  debug builds and write a wrapped value in release builds (#62).
 - **NaN ordering** — *covered* (`slate-db/tests/nan_ordering.rs`). `ORDER BY`,
   `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
   below every other number in any insertion order, both from a full scan and

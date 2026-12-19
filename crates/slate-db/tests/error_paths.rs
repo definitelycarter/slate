@@ -984,6 +984,175 @@ fn update_many_stops_at_the_failing_document_redb() {
     check_update_many_stops(redb);
 }
 
+// ── $inc overflow (#62) ─────────────────────────────────────────
+
+/// `o` with integers at and near the Int64 and Int32 limits.
+fn overflow_db<S: Store + Send + Sync + 'static>(store: S) -> Database<S> {
+    let db = DatabaseBuilder::new().open(store).unwrap();
+    let txn = db.begin(false).unwrap();
+    db.collections().create("o").execute(&txn).unwrap();
+    db.collection("o")
+        .insert_many(vec![doc! {
+            "_id": 1,
+            "max": i64::MAX, "min": i64::MIN,
+            "imax": i32::MAX, "imin": i32::MIN,
+            "d": { "max": i64::MAX },
+        }])
+        .execute(&txn)
+        .unwrap();
+    txn.commit().unwrap();
+    db
+}
+
+fn update_o<S: Store>(
+    db: &Database<S>,
+    txn: &DatabaseTransaction<'_, S>,
+    update: Document,
+) -> Result<u64, DbError> {
+    db.collection("o")
+        .find(doc! { "_id": 1 })
+        .update(update)
+        .execute(txn)
+        .map(|r| r.affected)
+}
+
+/// An `$inc` past the Int64 limit fails with `NumericOverflow` on both update
+/// paths and leaves the document as it was, even after a commit. It used to
+/// panic in debug builds (which these tests are) and write a wrapped value in
+/// release builds.
+fn check_inc_overflow<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {
+    let (store, _dir) = make();
+    let db = overflow_db(store);
+    let before = snapshot(&db, "o");
+    for (update, at, ty) in [
+        (doc! { "$inc": { "max": 1_i64 } }, "max", "long"),
+        (doc! { "$inc": { "max": 1 } }, "max", "long"),
+        (doc! { "$inc": { "min": -1_i64 } }, "min", "long"),
+        (doc! { "$inc": { "min": -1 } }, "min", "long"),
+        (doc! { "$inc": { "imax": i64::MAX } }, "imax", "int"),
+        (doc! { "$inc": { "d.max": 1 } }, "d.max", "long"),
+        // Another operator in the same update is not applied either.
+        (
+            doc! { "$set": { "a": 1 }, "$inc": { "max": 1 } },
+            "max",
+            "long",
+        ),
+    ] {
+        for update in on_both_paths(&update) {
+            let txn = db.begin(false).unwrap();
+            let r = update_o(&db, &txn, update.clone());
+            assert!(
+                matches!(&r, Err(DbError::NumericOverflow { operator, path, found })
+                    if operator == "$inc" && path == at && found == ty),
+                "{update:?}: {r:?}"
+            );
+            // Commit, so a half-applied document would show.
+            txn.commit().unwrap();
+            assert_eq!(snapshot(&db, "o"), before, "{update:?} changed data");
+        }
+    }
+}
+
+#[test]
+fn inc_overflow_leaves_the_document_memory() {
+    check_inc_overflow(memory);
+}
+
+#[test]
+fn inc_overflow_leaves_the_document_redb() {
+    check_inc_overflow(redb);
+}
+
+/// The `$inc` sums near the limits that MongoDB accepts: an Int32 overflow
+/// becomes an Int64, and a double operand makes the result a double.
+fn check_inc_near_the_limits<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {
+    let (store, _dir) = make();
+    let db = overflow_db(store);
+    for (update, field, want) in [
+        (
+            doc! { "$inc": { "imax": 1 } },
+            "imax",
+            Bson::Int64(i32::MAX as i64 + 1),
+        ),
+        (
+            doc! { "$inc": { "imin": -1 } },
+            "imin",
+            Bson::Int64(i32::MIN as i64 - 1),
+        ),
+        (
+            doc! { "$inc": { "max": 1.0 } },
+            "max",
+            Bson::Double(i64::MAX as f64 + 1.0),
+        ),
+        (
+            doc! { "$inc": { "max": -1 } },
+            "max",
+            Bson::Int64(i64::MAX - 1),
+        ),
+        (
+            doc! { "$inc": { "min": 1_i64 } },
+            "min",
+            Bson::Int64(i64::MIN + 1),
+        ),
+    ] {
+        for update in on_both_paths(&update) {
+            let txn = db.begin(false).unwrap();
+            assert_eq!(
+                update_o(&db, &txn, update.clone()).unwrap(),
+                1,
+                "{update:?}"
+            );
+            let got = db
+                .collection("o")
+                .find(doc! { "_id": 1 })
+                .iter::<Document>(&txn)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.get(field), Some(&want), "{update:?}");
+            txn.rollback().unwrap();
+        }
+    }
+}
+
+#[test]
+fn inc_near_the_limits_memory() {
+    check_inc_near_the_limits(memory);
+}
+
+#[test]
+fn inc_near_the_limits_redb() {
+    check_inc_near_the_limits(redb);
+}
+
+/// In a `SELECT`, `INC` overflowing an Int64 is undefined, like integer `+`,
+/// so the property is left out of the row rather than failing the query.
+fn check_select_inc_overflow<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {
+    let (store, _dir) = make();
+    let db = overflow_db(store);
+    let txn = db.begin(true).unwrap();
+    let rows: Vec<Document> = db
+        .collection("o")
+        .query("SELECT INC(c.max, 1) AS up, INC(c.min, -1) AS down, c.max + 1 AS plus, INC(c.imax, 1) AS promoted FROM c")
+        .iter::<Document>(&txn)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows, vec![doc! { "promoted": i32::MAX as i64 + 1 }]);
+    txn.rollback().unwrap();
+}
+
+#[test]
+fn select_inc_overflow_is_undefined_memory() {
+    check_select_inc_overflow(memory);
+}
+
+#[test]
+fn select_inc_overflow_is_undefined_redb() {
+    check_select_inc_overflow(redb);
+}
+
 // ── Missing collections ─────────────────────────────────────────
 
 fn check_missing_collection<S: Store + Send + Sync + 'static>(make: fn() -> (S, Option<TempDir>)) {

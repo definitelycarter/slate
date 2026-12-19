@@ -391,7 +391,7 @@ SELECT VALUE NUMBERBIN(37.752, 10)
 
 ### `INC(current, delta)`
 Type-preserving numeric increment that backs the Mongo `$inc` update operator (distinct from `+`, which returns `Int64` for any two integers, so an `Int32` would become `Int64`).
-- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). Int64 overflow is not handled yet ([#62](https://github.com/definitelycarter/slate/issues/62)).
+- **Returns:** the promoted numeric type (i32+i32 → `Int32`, overflowing to `Int64`; mixed i32/i64 → `Int64`; anything + double → `Double`); a missing `current` starts from `0` of `delta`'s type, and a non-numeric operand yields undefined (`$inc` itself rejects a non-numeric stored value with an error). A sum that doesn't fit an `Int64` yields undefined, like integer `+` (never a wrapped value); `$inc` turns that into a `NumericOverflow` error ([#62](https://github.com/definitelycarter/slate/issues/62)).
 - **Example:** `INC(6, 1)` → `7`
 
 ```slate-sql

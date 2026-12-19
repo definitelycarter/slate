@@ -26,14 +26,20 @@
 //! array-element paths aren't supported yet), except that `$unset` through a
 //! scalar is a no-op, as in MongoDB. `$rename` from a missing
 //! field changes nothing. The error fails the whole document before anything is written.
+//!
+//! **Overflow.** `$inc` on a stored integer yields *undefined* only when the
+//! sum overflows an Int64 (its amount is always a number: `translate` refuses
+//! any other), so that is an [`ApplyError::NumericOverflow`], raised the same
+//! way and leaving the document unchanged (#62).
 
 mod inplace;
 
 use bson::raw::RawDocument;
+use bson::spec::ElementType;
 use bson::{Bson, Document, RawDocumentBuf};
 use slate_ast::{Assignment, UpdateOp};
 
-use crate::error::{ApplyError, EvalError, TypeMismatch, bson_type_name};
+use crate::error::{ApplyError, EvalError, NumericOverflow, TypeMismatch, bson_type_name};
 use crate::eval::{Env, eval};
 use crate::value::Value;
 
@@ -81,6 +87,25 @@ pub(crate) fn checks_stored_type(op: UpdateOp) -> bool {
     )
 }
 
+/// The error for an operator in [`checks_stored_type`] yielding *undefined*
+/// over a present value of type `found` at its full path: a numeric overflow
+/// for `$inc` on an integer (the only way a numeric `$inc` is undefined), a
+/// type mismatch otherwise.
+pub(crate) fn undefined_over(assignment: &Assignment, found: ElementType) -> ApplyError {
+    if assignment.op == UpdateOp::Inc && matches!(found, ElementType::Int32 | ElementType::Int64) {
+        return ApplyError::NumericOverflow(NumericOverflow {
+            operator: assignment.op,
+            path: assignment.path.join("."),
+            found: bson_type_name(found),
+        });
+    }
+    mismatch(
+        assignment,
+        assignment.path.len().saturating_sub(1),
+        bson_type_name(found),
+    )
+}
+
 /// The error for `assignment` meeting a value of type `found` at the first
 /// `depth + 1` segments of its path.
 pub(crate) fn mismatch(assignment: &Assignment, depth: usize, found: &'static str) -> ApplyError {
@@ -119,11 +144,7 @@ fn rebuild(
                     && let Bson::Document(orig) = &snapshot
                     && let Some(found) = get_path(orig, path)
                 {
-                    return Err(mismatch(
-                        assignment,
-                        path.len().saturating_sub(1),
-                        bson_type_name(found.element_type()),
-                    ));
+                    return Err(undefined_over(assignment, found.element_type()));
                 }
                 // `$pop`, and `$rename` from, a path through a scalar or null
                 // is an error in MongoDB (PathNotViable); `$unset` through
@@ -865,5 +886,137 @@ mod tests {
             ),
             Err(ApplyError::TypeMismatch(_))
         ));
+    }
+
+    // ── Numeric overflow (#62) ────────────────────────────────────────────────
+
+    fn overflow(path: &str, found: &'static str) -> Applied {
+        Err(ApplyError::NumericOverflow(NumericOverflow {
+            operator: UpdateOp::Inc,
+            path: path.into(),
+            found,
+        }))
+    }
+
+    fn limits() -> RawDocumentBuf {
+        rawdoc! {
+            "_id": "1",
+            "max": i64::MAX, "min": i64::MIN,
+            "imax": i32::MAX, "imin": i32::MIN,
+            "near": i64::MAX - 1,
+            "d": { "max": i64::MAX },
+        }
+    }
+
+    /// An Int64 sum that doesn't fit is an error on both paths, never a panic
+    /// (this runs in a debug build, so a plain `+` would abort the test) and
+    /// never a wrapped value.
+    #[test]
+    fn inc_overflowing_an_int64_errors() {
+        for (field, delta, found) in [
+            ("max", Bson::Int64(1), "long"),
+            ("max", Bson::Int32(1), "long"),
+            ("min", Bson::Int64(-1), "long"),
+            ("min", Bson::Int32(-1), "long"),
+            ("near", Bson::Int64(2), "long"),
+            ("imax", Bson::Int64(i64::MAX), "int"),
+            ("imin", Bson::Int64(i64::MIN), "int"),
+        ] {
+            on_both(limits(), &[inc(field, delta)], overflow(field, found));
+        }
+    }
+
+    #[test]
+    fn inc_overflow_on_a_dotted_path_errors() {
+        assert_eq!(
+            via_rebuild(&limits(), &[inc("d.max", Bson::Int32(1))]),
+            overflow("d.max", "long")
+        );
+    }
+
+    #[test]
+    fn inc_up_to_the_int64_limits_succeeds() {
+        on_both(
+            limits(),
+            &[inc("near", Bson::Int32(1))],
+            Ok(Some(doc! {
+                "_id": "1",
+                "max": i64::MAX, "min": i64::MIN,
+                "imax": i32::MAX, "imin": i32::MIN,
+                "near": i64::MAX,
+                "d": { "max": i64::MAX },
+            })),
+        );
+    }
+
+    /// An Int32 sum that overflows is promoted to Int64, as in MongoDB.
+    #[test]
+    fn inc_overflowing_an_int32_promotes() {
+        let old = rawdoc! { "_id": "1", "n": i32::MAX, "m": i32::MIN };
+        on_both(
+            old,
+            &[inc("n", Bson::Int32(1)), inc("m", Bson::Int32(-1))],
+            Ok(Some(doc! {
+                "_id": "1",
+                "n": i32::MAX as i64 + 1,
+                "m": i32::MIN as i64 - 1,
+            })),
+        );
+    }
+
+    /// A double operand makes the sum a double, which doesn't overflow.
+    #[test]
+    fn inc_with_a_double_near_the_int64_limit_is_a_double() {
+        on_both(
+            rawdoc! { "_id": "1", "max": i64::MAX, "d": 1.5 },
+            &[
+                inc("max", Bson::Double(1.0)),
+                inc("d", Bson::Int64(i64::MAX)),
+            ],
+            Ok(Some(doc! {
+                "_id": "1",
+                "max": i64::MAX as f64 + 1.0,
+                "d": 1.5 + i64::MAX as f64,
+            })),
+        );
+    }
+
+    /// The overflow fails the whole document, whichever order the assignments
+    /// come in and whichever path applies them.
+    #[test]
+    fn inc_overflow_fails_the_whole_document() {
+        let want = overflow("max", "long");
+        on_both(
+            limits(),
+            &[set("a", Bson::Int32(1)), inc("max", Bson::Int32(1))],
+            want.clone(),
+        );
+        on_both(
+            limits(),
+            &[inc("max", Bson::Int32(1)), set("a", Bson::Int32(1))],
+            want.clone(),
+        );
+        assert!(matches!(
+            apply_assignments(
+                &limits(),
+                "c",
+                &[set("m.x", Bson::Int32(1)), inc("max", Bson::Int32(1))],
+                &Document::new()
+            ),
+            Err(ApplyError::NumericOverflow(_))
+        ));
+    }
+
+    #[test]
+    fn overflow_message_names_the_operator_and_path() {
+        let err = ApplyError::NumericOverflow(NumericOverflow {
+            operator: UpdateOp::Inc,
+            path: "a.b".into(),
+            found: "long",
+        });
+        assert_eq!(
+            err.to_string(),
+            "numeric overflow: $inc on 'a.b': the result overflows a 64-bit integer (stored long)"
+        );
     }
 }
