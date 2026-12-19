@@ -833,6 +833,63 @@ mod tests {
         ));
     }
 
+    /// `{_id: "1", <every rare element type>, <field>: 1}` as raw bytes. Before
+    /// #116 the scanner stopped at regex, JavaScript, Symbol, MinKey, MaxKey,
+    /// Undefined and DBPointer, so a `$set` of a field stored after one of them
+    /// appended a second copy of the field. (The bson crate has no public
+    /// DBPointer constructor, hence raw bytes.)
+    fn doc_with_rare_types_before(field: &str) -> RawDocumentBuf {
+        fn lenstr(s: &str) -> Vec<u8> {
+            let mut v = ((s.len() + 1) as i32).to_le_bytes().to_vec();
+            v.extend_from_slice(s.as_bytes());
+            v.push(0);
+            v
+        }
+        let mut ptr = lenstr("db.c");
+        ptr.extend_from_slice(&[0x01; 12]);
+        let elements: Vec<(u8, &str, Vec<u8>)> = vec![
+            (0x02, "_id", lenstr("1")),
+            (0x0B, "re", b"^a\0i\0".to_vec()),
+            (0x0D, "js", lenstr("f()")),
+            (0x0E, "sym", lenstr("s")),
+            (0xFF, "min", vec![]),
+            (0x7F, "max", vec![]),
+            (0x06, "undef", vec![]),
+            (0x0C, "ptr", ptr),
+            (0x10, field, 1_i32.to_le_bytes().to_vec()),
+        ];
+        let mut body = Vec::new();
+        for (t, name, payload) in elements {
+            body.push(t);
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&payload);
+        }
+        let mut doc = ((4 + body.len() + 1) as i32).to_le_bytes().to_vec();
+        doc.extend_from_slice(&body);
+        doc.push(0);
+        RawDocumentBuf::from_bytes(doc).unwrap()
+    }
+
+    #[test]
+    fn set_after_rare_types_overwrites_instead_of_appending() {
+        let raw = doc_with_rare_types_before("a");
+        let Outcome::Done(Some(out)) =
+            try_apply(&raw, "c", &[set("a", Bson::Int32(9))], &Document::new()).unwrap()
+        else {
+            panic!("expected an in-place edit");
+        };
+        // Count raw keys: decoding to `Document` would hide a duplicate.
+        let a_values: Vec<_> = out
+            .iter()
+            .map(|e| e.unwrap())
+            .filter(|(k, _)| *k == "a")
+            .map(|(_, v)| v.as_i32())
+            .collect();
+        assert_eq!(a_values, vec![Some(9)]);
+        assert_eq!(out.iter().count(), raw.iter().count());
+    }
+
     #[test]
     fn duplicate_target_field_falls_back() {
         let raw = rawdoc! { "a": 1_i32 };

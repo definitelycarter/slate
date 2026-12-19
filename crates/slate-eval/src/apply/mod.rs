@@ -605,6 +605,43 @@ mod tests {
     }
 
     #[test]
+    fn inc_on_a_rare_type_errors() {
+        // #116: these used to read as missing (regex and the rest also hid
+        // every later field), so `INC` created the field instead of erroring.
+        let regex = bson::Regex {
+            pattern: "^a".to_string().try_into().unwrap(),
+            options: "i".to_string().try_into().unwrap(),
+        };
+        let binary = bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![1],
+        };
+        for (value, found) in [
+            (Bson::Binary(binary), "binData"),
+            (
+                Bson::Timestamp(bson::Timestamp {
+                    time: 1,
+                    increment: 2,
+                }),
+                "timestamp",
+            ),
+            (Bson::RegularExpression(regex), "regex"),
+            (Bson::JavaScriptCode("f()".into()), "javascript"),
+            (Bson::Symbol("s".into()), "symbol"),
+            (Bson::MinKey, "minKey"),
+            (Bson::MaxKey, "maxKey"),
+            (Bson::Undefined, "undefined"),
+        ] {
+            let old = RawDocumentBuf::try_from(&doc! { "_id": "1", "v": value }).unwrap();
+            on_both(
+                old,
+                &[inc("v", Bson::Int32(1))],
+                type_mismatch(UpdateOp::Inc, "v", "v", found),
+            );
+        }
+    }
+
+    #[test]
     fn inc_on_missing_creates_the_field() {
         on_both(
             rawdoc! { "_id": "1" },
