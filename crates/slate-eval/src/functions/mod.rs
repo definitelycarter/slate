@@ -93,6 +93,7 @@ mod length;
 mod log;
 mod log10;
 mod lower;
+mod lpop;
 mod lpush;
 mod ltrim;
 mod numberbin;
@@ -238,6 +239,7 @@ builtins! { name, args, dialect;
     "RPUSH" => rpush::eval(name, args),
     "LPUSH" => lpush::eval(name, args),
     "POP" => pop::eval(name, args),
+    "LPOP" => lpop::eval(name, args),
     "CHOOSE" => choose::eval(name, args),
     "SETINTERSECT" => setintersect::eval(name, args, dialect),
     "SETUNION" => setunion::eval(name, args, dialect),
