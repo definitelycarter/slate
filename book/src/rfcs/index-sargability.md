@@ -105,8 +105,8 @@ must never under-return. Three engine facts bear on this:
 2. **Multikey scans must de-duplicate doc-ids.** A `.[]` Eq scan emits one entry
    per matching element, so `tags: ["db","db"]` yields the doc-id twice. `KeyLookup`
    fetches one document per incoming id with no dedup (`key_lookup.rs:21-42`), and a
-   lone `IndexScan` doesn't dedup either — only `IndexMerge` does, via a HashSet on
-   `id_hash` (`index_merge.rs:34`, `:48`, `:72`). So a multikey pushdown that skips
+   lone `IndexScan` doesn't dedup either — only `IndexMerge` does, via a HashSet of
+   doc-ids (`index_merge.rs`). So a multikey pushdown that skips
    dedup over-returns *duplicate rows* — a wrong answer the recheck can't fix
    (it filters values, not multiplicities). See [increment A](#a--multikey-containment).
 3. **A scalar index has no entry for an array-valued field — fixed (was a silent
