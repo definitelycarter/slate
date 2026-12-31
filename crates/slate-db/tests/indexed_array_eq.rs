@@ -563,7 +563,7 @@ fn queries_without_mongo_eq_check_nothing_and_plan_as_before() {
         ),
         (
             rawdoc! { "_id": { "$in": ["a", "b"] } },
-            "Project c\n  Filter ((c._id = \"a\") OR ARRAY_CONTAINS(c._id, \"a\")) OR ((c._id = \"b\") OR ARRAY_CONTAINS(c._id, \"b\"))\n    Scan default_cf.t",
+            "Project c\n  KeyLookup default_cf.t\n    Values (2 rows)",
         ),
         (rawdoc! {}, "Project c\n  Scan default_cf.t"),
     ];

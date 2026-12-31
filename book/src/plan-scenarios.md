@@ -345,6 +345,20 @@ A scalar string index is ordered by raw UTF-8 bytes, and a string prefix is exac
 
 ---
 
+### 22. Primary-Key List — `_id IN (…)`
+
+**Query:** `SELECT * FROM c WHERE c._id IN ('a', 'b', 'a') AND c.score > 50`
+
+```
+Filter(score > 50)
+  └── KeyLookup
+        └── Values("a", "b")
+```
+
+A list of primary keys is looked up directly, with repeats removed, and is *consumed*: each lookup is exact. It is chosen ahead of any index. A list that holds a number (or `null`) stays a `Filter` over a `Scan`, because `=` matches numbers across types and a stored key doesn't; see [Primary-key lookups](./querying.md#primary-key-lookups).
+
+---
+
 ## Full Pipeline Example
 
 **Query:** `SELECT c._id, c.name, c.score FROM c WHERE c.status = 'active' AND c.score > 50 ORDER BY c.score DESC OFFSET 10 LIMIT 5`
