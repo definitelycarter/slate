@@ -130,7 +130,9 @@ missing field. It's an `OR` of those equalities, the same shape SQL
 index lookup per value (an `IndexMerge`) instead of scanning — subject to the
 same array-valued-field rule as implicit equality above. An empty list
 matches nothing. The list can be any length; without an index, each document
-is compared with every value in it.
+is compared with every value in it. A list of `_id`s needs no index: it is looked up
+by key, unless it holds a number (see
+[Primary-key lookups](./querying.md#primary-key-lookups)).
 
 `$nin` is the exact complement: it matches every document `$in` doesn't —
 including documents where the field is **missing**, and excluding an array field

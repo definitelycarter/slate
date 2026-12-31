@@ -294,7 +294,7 @@ For a join-free query the planner binds the whole row to a single alias (`RowBin
 
 - **No deserialization** — the entire pipeline stays in raw bytes. Rows that fail a filter are never cloned or materialized.
 - **Compiled expressions** — `Filter`/`Project` compile their expression once per node execution (`raweval::compile`; once per outer row inside a correlated subquery) and evaluate the resolved form per row, rather than re-walking the AST.
-- **Sargability** — equality/range conjuncts on indexed fields push into an `IndexScan`; primary-key equality becomes a direct `KeyLookup`; the rest stays a residual `Filter`.
+- **Sargability** — equality/range conjuncts on indexed fields push into an `IndexScan`; a primary-key equality or list becomes a direct `KeyLookup`; the rest stays a residual `Filter`.
 - **Index union for OR** — OR queries with indexed branches use `IndexMerge(Or)` to combine ID sets, avoiding full scans.
 - **Dot-notation field access** — filters, sorts, and projections support nested paths like `"address.city"`.
 - **Plan-time hook resolution** — triggers and validators are resolved from a snapshot at plan time and wired into the plan tree: each storing write carries its validators and before-triggers as `WriteHooks`, after-triggers wrap it as `Plan::Trigger` (except upsert, which fires its after-triggers from its own `WriteHooks`, since only each document's outcome says whether it was inserted or updated), and a delete's before-triggers are a `Node::Trigger`. Zero overhead for collections without hooks. See [Triggers & Validators](./scripting.md).

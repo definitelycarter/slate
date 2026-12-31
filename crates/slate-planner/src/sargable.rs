@@ -2,9 +2,9 @@
 //!
 //! The `WHERE` predicate is split: conjuncts that reduce to a point/range (or a
 //! boolean merge of them) over some index's key order are *pushed* into an
-//! index source (wrapped by `KeyLookup` to fetch documents), and primary-key
-//! equality becomes a direct `KeyLookup`. Everything else stays a residual
-//! `Filter`. A predicate that wraps the field in a computation
+//! index source (wrapped by `KeyLookup` to fetch documents), and a primary-key
+//! equality or list becomes a direct `KeyLookup`. Everything else stays a
+//! residual `Filter`. A predicate that wraps the field in a computation
 //! (`UPPER(c.x) = ...`, `c.x + 1 = ...`) is not sargable and falls through.
 //!
 //! ## The unified recogniser
@@ -22,6 +22,8 @@
 //! Each arm also decides whether the conjunct is *consumed* (provably exact —
 //! dropped from the recheck) or *retained* (the index narrows; the residual
 //! `Filter` keeps the result precise) — see [`Residual`].
+
+use std::collections::HashSet;
 
 use bson::{Bson, RawBson};
 use slate_ast::{BinOp, Expression, FromSource, Literal, Query};
@@ -131,10 +133,12 @@ pub(crate) enum Residual {
 
 /// Decide the scan source and the residual (non-pushed) predicate.
 ///
-/// - A top-level `OR` whose every branch is indexable → `IndexMerge(Or)` (with
-///   the full predicate kept as a residual recheck).
-/// - Otherwise the predicate is treated as a conjunction: pk equality wins
-///   (direct key lookup); else each indexed field's atoms become one
+/// - A top-level `OR` that lists primary keys → direct key lookups (see
+///   [`pk_lookup_ids`]).
+/// - Any other top-level `OR` whose every branch is indexable → `IndexMerge(Or)`
+///   (with the full predicate kept as a residual recheck).
+/// - Otherwise the predicate is treated as a conjunction: a pk equality or list
+///   wins (direct key lookups); else each indexed field's atoms become one
 ///   `IndexScan` (range bounds combined), and the [unified recogniser](sargable)
 ///   handles the remaining shapes (Mongo eq, multikey eq, `ARRAY_CONTAINS`
 ///   family, `OR` sub-groups) — all intersected via `IndexMerge(And)` when more
@@ -154,13 +158,17 @@ pub(crate) fn plan_source(
     // lookup, range combining, compound prefixes) see the plain atom.
     let expr = narrow_array_free(expr, alias, meta);
 
-    // Top-level OR → IndexMerge(Or) when fully indexable; recheck the full OR.
+    // Top-level OR over the primary key (`_id IN (…)`) → direct key lookups; any
+    // other → IndexMerge(Or) when fully indexable, rechecking the full OR.
     // A whole-filter Mongo implicit-equality (`f = v OR ARRAY_CONTAINS(f, v)`)
     // is *not* a real disjunction — it is sargable as an equality on `f`, so it
     // falls through to the conjunction path below rather than taking this route.
     if matches!(expr, Expression::Binary { op: BinOp::Or, .. })
         && as_mongo_eq(&expr, alias).is_none()
     {
+        if let Some(ids) = pk_lookup_ids(&expr, alias, &meta.pk_path) {
+            return (key_lookup(container, Node::Values(ids)), None);
+        }
         return match sargable(&expr, alias, meta) {
             Some((access, _)) => (
                 key_lookup(container, lower_access(&access, container)),
@@ -173,19 +181,19 @@ pub(crate) fn plan_source(
     let mut conjuncts = Vec::new();
     flatten_and(expr, &mut conjuncts);
 
-    // Priority 1: primary-key equality (a plain `Eq` or the Mongo idiom) →
-    // direct point lookup. The pk is never an array, so the `ARRAY_CONTAINS`
-    // branch is always false and the equality is exact (safe to consume).
-    for i in 0..conjuncts.len() {
-        if let Some(value) = pk_eq_value(&conjuncts[i], alias, &meta.pk_path)
-            && let Some(id) = bson_to_raw(&value)
-        {
-            let source = Node::KeyLookup {
-                collection: container.clone(),
-                source: Box::new(Node::Values(vec![id])),
-            };
-            return (source, residual_excluding(conjuncts, &[i]));
-        }
+    // Priority 1: a primary-key equality or list → direct key lookups, exact and
+    // so consumed. It goes ahead of any index because the list bounds how many
+    // documents are read. With several, look up the fewest ids.
+    let pk_lookup = conjuncts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, conjunct)| Some((i, pk_lookup_ids(conjunct, alias, &meta.pk_path)?)))
+        .min_by_key(|(_, ids)| ids.len());
+    if let Some((i, ids)) = pk_lookup {
+        return (
+            key_lookup(container, Node::Values(ids)),
+            residual_excluding(conjuncts, &[i]),
+        );
     }
 
     // Collect index accesses from conjuncts, tracking which are consumed.
@@ -1249,6 +1257,85 @@ fn pk_eq_value(expr: &Expression, alias: &str, pk: &str) -> Option<Bson> {
     }
 }
 
+/// The distinct ids to look up for a primary-key equality, or for a disjunction
+/// of them (`c._id IN (…)`, Mongo `{_id: {$in: […]}}`), in first-listed order.
+/// `None` when a key lookup can't answer the predicate.
+///
+/// Looking up these ids finds exactly the documents the predicate matches, so the
+/// caller can consume it. That is why a list holding a number is refused: `=`
+/// compares numbers by value, but a stored key includes the BSON type, so looking
+/// up `1_i64` would miss a document stored under `1_i32`. A null or non-scalar
+/// value isn't an equality atom, so a list holding one is refused too.
+///
+/// A lone equality is looked up whatever its type, so a numeric one does miss the
+/// other widths (<https://github.com/definitelycarter/slate/issues/88>).
+fn pk_lookup_ids(expr: &Expression, alias: &str, pk: &str) -> Option<Vec<RawBson>> {
+    if let Some(value) = pk_eq_value(expr, alias, pk) {
+        return Some(vec![bson_to_raw(&value)?]);
+    }
+    let mut values = Vec::new();
+    collect_pk_values(expr, alias, pk, &mut values)?;
+    // `KeyLookup` fetches once per id it is given, so a repeated id would return
+    // (or update) its document twice.
+    let mut seen = HashSet::with_capacity(values.len());
+    let mut ids = Vec::with_capacity(values.len());
+    for value in &values {
+        if seen.insert(ExactId::new(value)?) {
+            ids.push(bson_to_raw(value)?);
+        }
+    }
+    Some(ids)
+}
+
+/// Append the value of every primary-key equality in the `OR` tree `expr`, or
+/// `None` if any branch is something else.
+fn collect_pk_values(
+    expr: &Expression,
+    alias: &str,
+    pk: &str,
+    values: &mut Vec<Bson>,
+) -> Option<()> {
+    // Before the split: the Mongo equality idiom is itself an `OR`.
+    if let Some(value) = pk_eq_value(expr, alias, pk) {
+        values.push(value);
+        return Some(());
+    }
+    let Expression::Binary {
+        op: BinOp::Or,
+        lhs,
+        rhs,
+    } = expr
+    else {
+        return None;
+    };
+    collect_pk_values(lhs, alias, pk, values)?;
+    collect_pk_values(rhs, alias, pk, values)
+}
+
+/// An id that `=` matches only against a stored key of the same type and value,
+/// so a key lookup agrees with a scan.
+#[derive(PartialEq, Eq, Hash)]
+enum ExactId<'a> {
+    String(&'a str),
+    ObjectId(bson::oid::ObjectId),
+    DateTime(i64),
+    Boolean(bool),
+}
+
+impl<'a> ExactId<'a> {
+    /// `None` for a number, which `=` matches across types, and for any type that
+    /// can't be an id.
+    fn new(value: &'a Bson) -> Option<Self> {
+        match value {
+            Bson::String(s) => Some(Self::String(s)),
+            Bson::ObjectId(oid) => Some(Self::ObjectId(*oid)),
+            Bson::DateTime(dt) => Some(Self::DateTime(dt.timestamp_millis())),
+            Bson::Boolean(b) => Some(Self::Boolean(*b)),
+            _ => None,
+        }
+    }
+}
+
 /// The dotted field path of an `alias.a.b.c` access (`None` for bare `alias`,
 /// computed expressions, or a different root).
 fn path_of(expr: &Expression, alias: &str) -> Option<String> {
@@ -2040,5 +2127,41 @@ mod tests {
             sargable(&pred("ARRAY_ANY_GTE(c.a, null)"), "c", &meta(&["a.[]"])),
             None
         );
+    }
+
+    /// The ids `pk_lookup_ids` finds in the `WHERE` of `sql`.
+    fn pk_ids(filter: &str) -> Option<Vec<RawBson>> {
+        let expr = parse_where(&format!("SELECT VALUE c FROM c WHERE {filter}"));
+        pk_lookup_ids(&expr, "c", "_id")
+    }
+
+    #[test]
+    fn a_pk_list_yields_its_distinct_ids_in_order() {
+        let ids = |ids: &[&str]| Some(ids.iter().map(|s| RawBson::from(*s)).collect::<Vec<_>>());
+        assert_eq!(pk_ids("c._id IN ('b', 'a', 'b')"), ids(&["b", "a"]));
+        assert_eq!(pk_ids("c._id = 'a' OR 'b' = c._id"), ids(&["a", "b"]));
+        assert_eq!(pk_ids("c._id = 'a'"), ids(&["a"]));
+        assert_eq!(
+            pk_ids("c._id IN (true, 'true')"),
+            Some(vec![RawBson::Boolean(true), RawBson::from("true")])
+        );
+    }
+
+    #[test]
+    fn a_pk_list_a_lookup_cannot_answer_is_refused() {
+        for filter in [
+            // Numbers match across BSON types, a stored key doesn't (#88).
+            "c._id IN ('a', 1)",
+            "c._id IN (1.5, 2.5)",
+            "c._id IN ('a', null)",
+            "c._id = 'a' OR c.x = 'b'",
+            "c._id = 'a' OR c._id > 'b'",
+            "c._id NOT IN ('a', 'b')",
+            "c.x IN ('a', 'b')",
+        ] {
+            assert_eq!(pk_ids(filter), None, "{filter}");
+        }
+        // A lone numeric equality is still an exact lookup.
+        assert_eq!(pk_ids("c._id = 1"), Some(vec![RawBson::Int64(1)]));
     }
 }
