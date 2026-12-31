@@ -119,7 +119,7 @@ Two deliberate differences from a Mongo `find` projection:
 
 ### Query size and nesting
 
-The *length* of a query isn't limited: an `IN`/`$in`/`$nin` list or an `AND`/`OR` chain can hold thousands of values. Without a usable index each document is compared with every value, so index the field when both the list and the collection are large. A list of `_id`s needs no index unless it holds a number: see [Primary-key lookups](#primary-key-lookups).
+The *length* of a query isn't limited: an `IN`/`$in`/`$nin` list or an `AND`/`OR` chain can hold thousands of values. Without a usable index each document is compared with every value, so index the field when both the list and the collection are large. A list of `_id`s needs no index, with a few exceptions: see [Primary-key lookups](#primary-key-lookups).
 
 *Nesting* is limited to 64 levels (`slate_ast::MAX_QUERY_DEPTH`), in SQL and in `find` requests alike. A deeper query fails with `DbError::InvalidQuery` rather than overflowing the stack, which would abort the process. These each count as one level unless noted:
 
@@ -167,8 +167,8 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 
 - **Store large IDs as strings** (snowflake IDs, 64-bit hashes, external keys). Strings compare exactly.
 - The stored integer is never rounded; only comparisons are. The one exception is a [covered scan](#covered-scans), which answers from the index and returns the rounded value.
-- **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v`), which looks up the stored key directly. Ranges, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
-- That direct lookup also includes the integer type: `{ "_id": 5_i64 }` does not find a document stored with `_id: 5_i32`. Other fields match across numeric types. SQL integer literals are `Int64`, so `WHERE c._id = 1` misses a document inserted with `doc! { "_id": 1 }` (an `Int32`, Rust's default); insert integer ids as `i64`, or store ids as strings ([#88](https://github.com/definitelycarter/slate/issues/88)). A list of two or more ids that includes a number does match across numeric types, because it scans (see [Primary-key lookups](#primary-key-lookups)).
+- **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v` with a literal of zero or more), which looks up the stored key directly and finds only ids of exactly that value. Ranges, lists, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
+- Exact means the value, not the type. `{ "_id": 5_i64 }`, `{ "_id": 5.0 }` and `WHERE c._id = 5` all find a document stored with `_id: 5_i32`, as they would on any other field. The stored key does include the type, so `5_i32`, `5_i64` and `5.0` can be the `_id`s of three separate documents. An equality then matches all three, in updates and deletes too. Use one number type for the ids of a collection.
 - A [unique index](#unique-indexes) compares the same way, so it rejects the second of two such neighbours as a duplicate.
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable: across domains `=` is false and `!=` is true, while `<`, `>`, `<=` and `>=` are undefined, so a `WHERE` with an ordering comparison across domains matches nothing (even under `NOT`). One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
@@ -283,7 +283,12 @@ Indexes hold numbers as `f64`, so integers beyond 2^53 can match their neighbour
 
 `{ "_id": v }` and `c._id = v` read the document directly by its key. So do `{ "_id": { "$in": [...] } }`, `c._id IN (...)` and an `OR` of `_id` equalities, on their own or as one part of an `AND`: the cost depends on the length of the list, not the size of the collection.
 
-- A list is looked up when every value is a string, `ObjectId`, date or boolean. If it has two or more values and one is a number, `null`, array or document, the list is only a filter, so on its own it scans the collection. A number is excluded because `=` matches it across numeric types, while a stored key includes the type ([#88](https://github.com/definitelycarter/slate/issues/88)).
+- A number is looked up under every type it could be stored as (`Int32`, `Int64` and `Double`), so it takes up to three key reads, or four for zero.
+- A list is looked up when every value is a string, `ObjectId`, date, boolean or number. If it has two or more values, these keep it as a filter only, so on its own it scans the collection:
+  - an integer or double from 2^53 to 2^63 in size, either sign, because `=` also matches its neighbours (see [Large integers](#large-integers))
+  - a `Decimal128` or `NaN`
+  - `null`, an array or a document
+- A single `Decimal128` or `NaN` scans too. So does a negative number written in SQL (`c._id = -5`), which is parsed as a negation, and a [`@param`](https://github.com/definitelycarter/slate/issues/23).
 - In an `AND`, the list is used ahead of any index, and the other conditions filter the documents it finds.
 - A repeated id returns its document once. Without a sort, results follow the order of the list, not the key order a scan gives.
 - `$nin` / `NOT IN`, and an `OR` that also tests another field, still scan.

@@ -178,10 +178,10 @@ fn id_equality_is_exact_but_other_id_filters_are_not() {
     assert_eq!(ids(&db, doc! {}), [Bson::from(NEIGHBOUR)]);
 }
 
-/// The same exactness makes an `_id` lookup sensitive to the integer type, at any
-/// size: the stored key includes it.
+/// Exact means the value, not the type: an `_id` lookup matches across numeric
+/// types like any other field (#88).
 #[test]
-fn id_equality_distinguishes_integer_types() {
+fn id_equality_matches_across_number_types() {
     let (db, _dir) = temp_db();
     create_collection(&db, COLLECTION);
     let txn = db.begin(false).unwrap();
@@ -191,7 +191,9 @@ fn id_equality_distinguishes_integer_types() {
         .unwrap();
     txn.commit().unwrap();
 
-    assert_eq!(ids(&db, doc! { "n": 5_i64 }), [Bson::Int32(5)]);
-    assert_eq!(ids(&db, doc! { "_id": 5_i32 }), [Bson::Int32(5)]);
-    assert!(ids(&db, doc! { "_id": 5_i64 }).is_empty());
+    for field in ["n", "_id"] {
+        for five in [Bson::Int32(5), Bson::Int64(5), Bson::Double(5.0)] {
+            assert_eq!(ids(&db, doc! { field: five }), [Bson::Int32(5)]);
+        }
+    }
 }

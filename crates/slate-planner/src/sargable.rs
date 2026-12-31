@@ -1261,30 +1261,91 @@ fn pk_eq_value(expr: &Expression, alias: &str, pk: &str) -> Option<Bson> {
 /// of them (`c._id IN (…)`, Mongo `{_id: {$in: […]}}`), in first-listed order.
 /// `None` when a key lookup can't answer the predicate.
 ///
-/// Looking up these ids finds exactly the documents the predicate matches, so the
-/// caller can consume it. That is why a list holding a number is refused: `=`
-/// compares numbers by value, but a stored key includes the BSON type, so looking
-/// up `1_i64` would miss a document stored under `1_i32`. A null or non-scalar
-/// value isn't an equality atom, so a list holding one is refused too.
+/// Looking up these ids answers the predicate on its own, so the caller can
+/// consume it. A stored key includes the BSON type but `=` compares numbers by
+/// value, so a number becomes one id per type it could be stored as
+/// ([`push_stored_ids`]).
 ///
-/// A lone equality is looked up whatever its type, so a numeric one does miss the
-/// other widths (<https://github.com/definitelycarter/slate/issues/88>).
+/// From 2^53 up, `=` compares integers that round to the same `f64` as equal, more
+/// of them than can be looked up:
+///
+/// - A list holding such a number is refused, so it scans and matches them all.
+/// - A lone equality is still looked up, and finds only ids of exactly that value.
+///   It is deliberately narrower than a scan, so that deleting by id can't reach a
+///   neighbouring id.
+///
+/// A null or non-scalar value isn't an equality atom, so a list holding one is
+/// refused too. So is a `Decimal128`, which can't be an id but can equal one.
 fn pk_lookup_ids(expr: &Expression, alias: &str, pk: &str) -> Option<Vec<RawBson>> {
+    let mut ids = Vec::new();
     if let Some(value) = pk_eq_value(expr, alias, pk) {
-        return Some(vec![bson_to_raw(&value)?]);
+        push_stored_ids(&value, &mut ids)?;
+        return Some(ids);
     }
     let mut values = Vec::new();
     collect_pk_values(expr, alias, pk, &mut values)?;
     // `KeyLookup` fetches once per id it is given, so a repeated id would return
     // (or update) its document twice.
     let mut seen = HashSet::with_capacity(values.len());
-    let mut ids = Vec::with_capacity(values.len());
+    ids.reserve(values.len());
     for value in &values {
         if seen.insert(ExactId::new(value)?) {
-            ids.push(bson_to_raw(value)?);
+            push_stored_ids(value, &mut ids)?;
         }
     }
     Some(ids)
+}
+
+/// Append every id a document could be stored under whose value is exactly
+/// `value`. For a number that is each of `Int32`, `Int64` and `Double` that can
+/// hold it, and both zeros for a zero, since `0.0` and `-0.0` have different keys.
+/// `NaN` equals nothing, so it adds no id. `None` if `value` can't be an id.
+///
+/// `value`'s own type comes first, so an update or delete limited to one document
+/// prefers the id as given over an equal id of another type.
+fn push_stored_ids(value: &Bson, ids: &mut Vec<RawBson>) -> Option<()> {
+    let (int, double) = match value {
+        Bson::Int32(n) => (Some(i64::from(*n)), Some(f64::from(*n))),
+        Bson::Int64(n) => (Some(*n), exact_f64(*n)),
+        Bson::Double(f) => (exact_i64(*f), (!f.is_nan()).then_some(*f)),
+        other => {
+            ids.push(bson_to_raw(other)?);
+            return Some(());
+        }
+    };
+    let start = ids.len();
+    if let Some(n) = int {
+        if let Ok(n) = i32::try_from(n) {
+            ids.push(RawBson::Int32(n));
+        }
+        ids.push(RawBson::Int64(n));
+    }
+    if let Some(f) = double {
+        ids.push(RawBson::Double(f));
+        if f == 0.0 {
+            ids.push(RawBson::Double(-f));
+        }
+    }
+    // Stable, so the zero as given stays ahead of the other one.
+    let own_type = value.element_type();
+    ids[start..].sort_by_key(|id| id.element_type() != own_type);
+    Some(())
+}
+
+/// 2^53: from here up, different integers can round to the same `f64`.
+const FIRST_INEXACT: f64 = 9_007_199_254_740_992.0;
+/// 2^63: `i64::MAX` rounds up to it. Above it, no `i64` equals an `f64`.
+const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
+
+/// The integer with exactly the value `f`, if an `i64` can hold it.
+fn exact_i64(f: f64) -> Option<i64> {
+    (f.fract() == 0.0 && (-I64_LIMIT..I64_LIMIT).contains(&f)).then_some(f as i64)
+}
+
+/// The double with exactly the value `n`, if there is one.
+fn exact_f64(n: i64) -> Option<f64> {
+    let f = n as f64;
+    (exact_i64(f) == Some(n)).then_some(f)
 }
 
 /// Append the value of every primary-key equality in the `OR` tree `expr`, or
@@ -1312,27 +1373,37 @@ fn collect_pk_values(
     collect_pk_values(rhs, alias, pk, values)
 }
 
-/// An id that `=` matches only against a stored key of the same type and value,
-/// so a key lookup agrees with a scan.
+/// An id value for which `=` matches exactly the ids [`push_stored_ids`] lists, so
+/// a key lookup agrees with a scan. Two are equal when `=` calls them equal.
 #[derive(PartialEq, Eq, Hash)]
 enum ExactId<'a> {
     String(&'a str),
     ObjectId(bson::oid::ObjectId),
     DateTime(i64),
     Boolean(bool),
+    /// The bits of the number as an `f64`, with `-0.0` as `0.0`.
+    Number(u64),
 }
 
 impl<'a> ExactId<'a> {
-    /// `None` for a number, which `=` matches across types, and for any type that
-    /// can't be an id.
+    /// `None` for a number that integers of other values also equal, and for any
+    /// type that can't be an id.
     fn new(value: &'a Bson) -> Option<Self> {
         match value {
             Bson::String(s) => Some(Self::String(s)),
             Bson::ObjectId(oid) => Some(Self::ObjectId(*oid)),
             Bson::DateTime(dt) => Some(Self::DateTime(dt.timestamp_millis())),
             Bson::Boolean(b) => Some(Self::Boolean(*b)),
+            Bson::Int32(n) => Self::number(f64::from(*n)),
+            Bson::Int64(n) => Self::number(*n as f64),
+            Bson::Double(f) => Self::number(*f),
             _ => None,
         }
+    }
+
+    fn number(f: f64) -> Option<Self> {
+        let inexact = (FIRST_INEXACT..=I64_LIMIT).contains(&f.abs());
+        (!inexact).then_some(Self::Number((f + 0.0).to_bits()))
     }
 }
 
@@ -2150,9 +2221,13 @@ mod tests {
     #[test]
     fn a_pk_list_a_lookup_cannot_answer_is_refused() {
         for filter in [
-            // Numbers match across BSON types, a stored key doesn't (#88).
-            "c._id IN ('a', 1)",
-            "c._id IN (1.5, 2.5)",
+            // From 2^53 up, `=` matches neighbouring integers too.
+            "c._id IN ('a', 9007199254740992)",
+            "c._id IN (1, 9007199254740993)",
+            "c._id IN (1, 9007199254740992.0)",
+            "c._id IN (1, 9223372036854775807)",
+            // 2^63, which `i64::MAX` rounds to.
+            "c._id IN (1, 9223372036854775808.0)",
             "c._id IN ('a', null)",
             "c._id = 'a' OR c.x = 'b'",
             "c._id = 'a' OR c._id > 'b'",
@@ -2161,7 +2236,89 @@ mod tests {
         ] {
             assert_eq!(pk_ids(filter), None, "{filter}");
         }
-        // A lone numeric equality is still an exact lookup.
-        assert_eq!(pk_ids("c._id = 1"), Some(vec![RawBson::Int64(1)]));
+    }
+
+    /// Ids with their types and, for doubles, the sign of zero.
+    fn shown(ids: Option<Vec<RawBson>>) -> Option<Vec<String>> {
+        ids.map(|ids| ids.iter().map(|id| format!("{id:?}")).collect())
+    }
+
+    #[test]
+    fn a_numeric_pk_is_looked_up_as_every_type_that_holds_it() {
+        use RawBson::{Double, Int32, Int64};
+        const TWO_53: i64 = 1 << 53;
+        const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+        let two_53 = TWO_53 as f64;
+        for (value, expected) in [
+            // The type as given comes first.
+            (Bson::Int32(1), vec![Int32(1), Int64(1), Double(1.0)]),
+            (Bson::Int64(1), vec![Int64(1), Int32(1), Double(1.0)]),
+            (Bson::Double(1.0), vec![Double(1.0), Int32(1), Int64(1)]),
+            (
+                Bson::Int64(0),
+                vec![Int64(0), Int32(0), Double(0.0), Double(-0.0)],
+            ),
+            (
+                Bson::Double(-0.0),
+                vec![Double(-0.0), Double(0.0), Int32(0), Int64(0)],
+            ),
+            // Too big for an `Int32`.
+            (
+                Bson::Int64(i64::from(i32::MAX) + 1),
+                vec![Int64(2_147_483_648), Double(2_147_483_648.0)],
+            ),
+            (
+                Bson::Int64(TWO_53 - 1),
+                vec![Int64(TWO_53 - 1), Double(two_53 - 1.0)],
+            ),
+            // From 2^53 up: that exact value only, never a neighbour.
+            (Bson::Int64(TWO_53), vec![Int64(TWO_53), Double(two_53)]),
+            (Bson::Int64(TWO_53 + 1), vec![Int64(TWO_53 + 1)]),
+            (Bson::Double(two_53), vec![Double(two_53), Int64(TWO_53)]),
+            (Bson::Int64(i64::MAX), vec![Int64(i64::MAX)]),
+            (
+                Bson::Int64(i64::MIN),
+                vec![Int64(i64::MIN), Double(-TWO_63)],
+            ),
+            (
+                Bson::Double(-TWO_63),
+                vec![Double(-TWO_63), Int64(i64::MIN)],
+            ),
+            // Doubles no integer type holds.
+            (Bson::Double(TWO_63), vec![Double(TWO_63)]),
+            (Bson::Double(1e300), vec![Double(1e300)]),
+            (Bson::Double(1.5), vec![Double(1.5)]),
+            (Bson::Double(f64::INFINITY), vec![Double(f64::INFINITY)]),
+            // Equal to nothing.
+            (Bson::Double(f64::NAN), vec![]),
+        ] {
+            let mut ids = Vec::new();
+            assert_eq!(push_stored_ids(&value, &mut ids), Some(()));
+            assert_eq!(shown(Some(ids)), shown(Some(expected)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_pk_list_with_numbers_lists_each_equal_value_once() {
+        use RawBson::{Double, Int32, Int64};
+        for (filter, expected) in [
+            ("c._id = 1", vec![Int64(1), Int32(1), Double(1.0)]),
+            (
+                "c._id IN (1, 1.0, 'a', 1)",
+                vec![Int64(1), Int32(1), Double(1.0), RawBson::from("a")],
+            ),
+            ("c._id IN (1.5, 2.5)", vec![Double(1.5), Double(2.5)]),
+            (
+                "c._id IN (0.0, 0)",
+                vec![Double(0.0), Double(-0.0), Int32(0), Int64(0)],
+            ),
+            // Past every `i64`, doubles are exact again.
+            (
+                "c._id IN ('a', 1e300)",
+                vec![RawBson::from("a"), Double(1e300)],
+            ),
+        ] {
+            assert_eq!(shown(pk_ids(filter)), shown(Some(expected)), "{filter}");
+        }
     }
 }
