@@ -1126,6 +1126,24 @@ mod tests {
         }
     }
 
+    /// Balancing an `OR` chain must not split a Mongo equality at its start from
+    /// its `ARRAY_CONTAINS` twin: apart, neither half can use the scalar index.
+    #[test]
+    fn long_or_chain_keeps_a_leading_mongo_equality_together() {
+        for rest in 1..6 {
+            let rest: String = (0..rest).map(|i| format!(" OR c.age = {i}")).collect();
+            let sql = format!(
+                "SELECT VALUE c FROM c WHERE c.age = 41 OR ARRAY_CONTAINS(c.age, 41){rest}"
+            );
+            match source_under_bind(lower_with(&sql, &age_indexed())) {
+                Node::KeyLookup { source, .. } => {
+                    assert!(matches!(*source, Node::IndexMerge { .. }), "{sql}")
+                }
+                other => panic!("{sql}: expected KeyLookup(IndexMerge), got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn or_of_implicit_equality_idioms_uses_index_merge_or() {
         // The Mongo `{field: v}` form lowers to `field = v OR ARRAY_CONTAINS(

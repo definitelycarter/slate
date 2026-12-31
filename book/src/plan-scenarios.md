@@ -140,7 +140,7 @@ Effectively an `IN` query. Each value gets its own `IndexScan`, unioned via `Ind
 
 ---
 
-### 10. OR — Three Values (Left-Associative Fold)
+### 10. OR — Three Values (Balanced Tree)
 
 **Query:** `SELECT * FROM c WHERE c.user_id = 1 OR c.user_id = 2 OR c.user_id = 3`
 
@@ -154,7 +154,7 @@ Filter(user_id = 1 OR user_id = 2 OR user_id = 3)
               └── IndexScan(user_id = 3)
 ```
 
-Multiple OR branches fold into a left-associative tree: `((1 Or 2) Or 3)`. Each `IndexMerge(Or)` unions its children's ID sets.
+Multiple OR branches pair up into a balanced tree: `((1 Or 2) Or 3)`, and with a fourth `((1 Or 2) Or (3 Or 4))`. Its depth grows with the logarithm of the number of branches, so a list of thousands of values stays shallow (see [Query size and nesting](./querying.md#query-size-and-nesting)). Each `IndexMerge(Or)` unions its children's ID sets.
 
 ---
 

@@ -226,7 +226,7 @@ this: two transactions claiming one value write the same index key, and so confl
 ### Resource Limits and Safety Valves
 
 Slate runs *inside* the host application's process, so a runaway query must not be
-able to take it down. Two cooperative valves bound that risk. Both are **off by
+able to take it down. Two cooperative valves bound its time and memory. Both are **off by
 default** (unbounded) and configured as a database-wide default with an optional
 per-query override.
 
@@ -245,6 +245,12 @@ unbounded-memory path in the executor: `Sort`, `IndexMerge`, `Distinct`, `Aggreg
 rows *consumed*, so an `ARRAY_AGG` folding every row into a single group is bounded
 too), and the vector kNN's `WHERE` pre-filter candidate set. The cap is checked *as
 each buffer grows*, so it trips before the memory is spent, not after.
+
+**Always on: the nesting limit.** A stack overflow can't be caught, so a query
+nested more than 64 levels deep is refused with `DbError::InvalidQuery` before it
+is planned. This isn't configurable, and the length of a list or an `AND`/`OR`
+chain doesn't count towards it; see
+[Querying → Query size and nesting](./querying.md#query-size-and-nesting).
 
 **Configuration.** Set a database-wide default with
 `DatabaseBuilder::with_limits(QueryLimits { … })`, or the field-at-a-time

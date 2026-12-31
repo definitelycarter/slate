@@ -117,6 +117,20 @@ Two deliberate differences from a Mongo `find` projection:
 
 **Subqueries.** A subquery ranges over an *in-document array* (`FROM x IN <array>`), never another container, so it's a per-row sub-pipeline rather than a second scan. Three forms are supported: a scalar `(SELECT …)` (its single value, or undefined), `EXISTS (…)` (a boolean), and `ARRAY (…)` (the rows collected into an array). They appear in `SELECT` and `WHERE`, may be **correlated** (referencing the outer row, e.g. `(SELECT VALUE COUNT(1) FROM t IN c.tags)`) or uncorrelated (a literal source), and may nest to any depth — e.g. `WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE t.key = "fabric")`. A multi-value subquery can also be a `JOIN` source — `JOIN t IN (SELECT VALUE s FROM s IN c.tags WHERE …)` unwinds the subquery's rows.
 
+### Query size and nesting
+
+The *length* of a query isn't limited: an `IN`/`$in`/`$nin` list or an `AND`/`OR` chain can hold thousands of values. Without a usable index each document is compared with every value, so index the field when both the list and the collection are large.
+
+*Nesting* is limited to 64 levels (`slate_ast::MAX_QUERY_DEPTH`), in SQL and in `find` requests alike. A deeper query fails with `DbError::InvalidQuery` rather than overflowing the stack, which would abort the process. These each count as one level unless noted:
+
+- a bracket, function argument, array or object literal around an expression
+- each further operator in a chain of `+`, `-`, `*`, `/`, `%`, `NOT` or unary `-`, and two for each `??`
+- each segment of a path, in a filter, sort, projection or update (a `find` projection counts each segment twice)
+- each `JOIN` of a query, and three for each subquery
+- each `$and`/`$or` inside another
+
+`??`, `IN` and `BETWEEN` repeat their left operand internally, so nesting them on that side (`((a ?? b) ?? c) ?? …`) grows the query exponentially. That fails with `DbError::InvalidQuery` too, before it can exhaust memory.
+
 ### Numbers and comparison
 
 slate compares and orders all numbers — `Int32`, `Int64`, `Double`, and `Decimal128` (`$numberDecimal`) — as `f64`, matching Cosmos's single JSON number model. Arithmetic is not all `f64`: integer arithmetic stays an integer (`Int64`), and arithmetic involving a double or decimal yields a double. A stored decimal is therefore fully queryable: `SELECT c.price`, `WHERE c.price > 100`, `ORDER BY c.price`, and aggregates all work. One gap: an index on a field holding a `Decimal128` currently misses those documents, so an indexed query doesn't return them ([#65](https://github.com/definitelycarter/slate/issues/65)). The contract:

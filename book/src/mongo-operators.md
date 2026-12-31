@@ -129,7 +129,8 @@ missing field. It's an `OR` of those equalities, the same shape SQL
 `c.category IN (…)` desugars to, so on an indexed field the planner unions one
 index lookup per value (an `IndexMerge`) instead of scanning — subject to the
 same array-valued-field rule as implicit equality above. An empty list
-matches nothing.
+matches nothing. The list can be any length; without an index, each document
+is compared with every value in it.
 
 `$nin` is the exact complement: it matches every document `$in` doesn't —
 including documents where the field is **missing**, and excluding an array field
