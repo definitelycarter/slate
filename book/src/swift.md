@@ -186,7 +186,7 @@ let count: UInt64 = try db.count(collection: "users", filter: bson(["status": "a
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `sort` | array of `{field, direction}` | `direction` is `"asc"` or `"desc"` |
+| `sort` | array of `{field, direction}` | `direction` is `"asc"` or `"desc"`; values sort in [MongoDB's order](querying.md#sort-order) |
 | `skip` | integer | Matches to skip |
 | `take` | integer | Maximum matches to return |
 | `columns` | array of strings | Fields to return |

@@ -20,6 +20,7 @@ pub mod error;
 pub mod eval;
 pub mod functions;
 pub mod raweval;
+pub mod sort;
 pub mod value;
 pub mod vector;
 

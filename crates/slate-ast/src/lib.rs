@@ -332,13 +332,13 @@ pub enum SortDirection {
 /// The query API a statement came through, which decides how it compares
 /// values.
 ///
-/// Slate serves two query APIs whose value equality differs, so the comparator
-/// is a property of the query's execution, not of the plan. The db layer picks
-/// the dialect for the API it was called through and puts it in the query's
-/// execution environment. The evaluator then bakes it into the compiled
-/// comparisons (`=`, `!=`, the Mongo implicit equality, multikey equality,
-/// `ARRAY_CONTAINS` and the set functions) and the `GROUP BY`/`DISTINCT`
-/// hashers.
+/// Slate serves two query APIs whose value equality and sort order differ, so
+/// the comparator is a property of the query's execution, not of the plan. The
+/// db layer picks the dialect for the API it was called through and puts it in
+/// the query's execution environment. The evaluator then bakes it into the
+/// compiled comparisons (`=`, `!=`, the Mongo implicit equality, multikey
+/// equality, `ARRAY_CONTAINS` and the set functions) and the
+/// `GROUP BY`/`DISTINCT` hashers, and the sort picks its order by it.
 ///
 /// Both dialects compare numbers by value (`1`, `1L`, `1.0` and a decimal `1`
 /// are equal), arrays element by element in order, and every other BSON type
@@ -351,11 +351,14 @@ pub enum SortDirection {
 ///   Cosmos DB, so the two documents above are one value (for `=`, `GROUP BY`
 ///   and `DISTINCT`).
 ///
-/// Ordering comparisons (`<`, `ORDER BY`) don't depend on the dialect.
+/// Sorting depends on the dialect too: `find().sort()` and a sorted `distinct`
+/// follow MongoDB's sort order, and `ORDER BY` follows Cosmos DB's (see
+/// `slate_eval::sort`). The ordering comparisons (`<`, `<=`, `>`, `>=`) and
+/// `MIN`/`MAX` don't.
 ///
-/// For now both dialects use the Cosmos rule; giving [`Dialect::Mongo`] its
-/// ordered document equality is planned work (see the roadmap). Only the
-/// plumbing is in place.
+/// For now both dialects use the Cosmos rule for equality; giving
+/// [`Dialect::Mongo`] its ordered document equality is planned work (see the
+/// roadmap). Only the plumbing is in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dialect {
     /// The Mongo-style API (`find`, `distinct`, updates and deletes by filter,

@@ -129,6 +129,12 @@ fn show(v: Option<&Bson>) -> String {
     }
 }
 
+/// `rows` with a missing value shown as null: the two tie in a `find` sort
+/// (#71), so they may come back in either order.
+fn missing_as_null(rows: &[String]) -> Vec<String> {
+    rows.iter().map(|r| r.replace("missing", "null")).collect()
+}
+
 /// Run `sql`, after checking its plan against `setup`.
 fn sql_rows(db: &Database<MemoryStore>, setup: Setup, sql: &str) -> Vec<Bson> {
     let txn = db.begin(true).unwrap();
@@ -297,12 +303,11 @@ fn check_mixed_sort(setup: Setup) {
         let ctx = format!("{setup:?} first={:?}", docs[0].get("_id"));
         assert_eq!(sql_sorted(&db, setup, "ASC"), strs(&MIXED_ASC), "{ctx}");
         assert_eq!(sql_sorted(&db, setup, "DESC"), desc, "{ctx}");
-        assert_eq!(
-            find_sorted(&db, setup, SortDirection::Asc),
-            strs(&MIXED_ASC),
-            "{ctx}"
-        );
-        assert_eq!(find_sorted(&db, setup, SortDirection::Desc), desc, "{ctx}");
+        let find = |dir| missing_as_null(&find_sorted(&db, setup, dir));
+        let want = missing_as_null(&strs(&MIXED_ASC));
+        assert_eq!(find(SortDirection::Asc), want, "{ctx}");
+        let want = missing_as_null(&desc);
+        assert_eq!(find(SortDirection::Desc), want, "{ctx}");
     }
 }
 
@@ -496,9 +501,12 @@ fn check_multi_key(setup: Setup) {
             "{ctx}"
         );
         assert_eq!(gv(sql_docs(&db, setup, &sql("DESC"))), desc, "{ctx}");
-        let find = |dir| gv(find_rows(&db, setup, filter(), &[("g", dir), ("v", dir)]));
-        assert_eq!(find(Asc), strs(&MULTI_ASC), "{ctx}");
-        assert_eq!(find(Desc), desc, "{ctx}");
+        let find = |dir| {
+            let rows = find_rows(&db, setup, filter(), &[("g", dir), ("v", dir)]);
+            missing_as_null(&gv(rows))
+        };
+        assert_eq!(find(Asc), missing_as_null(&strs(&MULTI_ASC)), "{ctx}");
+        assert_eq!(find(Desc), missing_as_null(&desc), "{ctx}");
     }
 }
 
