@@ -1,0 +1,7 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT VALUE DATETIMEADD('ns', 9223372036854775807, '2020-01-01T00:00:00.0000005Z')",
+  "result": [
+    "2312-04-11T23:47:16.8547763Z"
+  ]
+}
