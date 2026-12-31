@@ -772,7 +772,7 @@ SELECT VALUE ARRAY_CONTAINS(["a", 7], 7)
 ```
 
 ### `ARRAY_CONTAINS_ALL(arr, v1, v2, …)`
-Tests whether an array contains every one of the given values.
+Tests whether an array contains every one of the given values, comparing elements as `=` does (numbers by value, arrays and objects deeply; `NaN` equals nothing).
 - **Returns:** Boolean; a missing defined value gives `false`, but if all defined values are present and any argument is `undefined` the result is undefined (requires at least 2 args).
 - **Example:** `ARRAY_CONTAINS_ALL([1, 2, 3, 4], 2, 3, 4, 5)` → `false`
 - **Index-accelerated** over a multikey (`.[]`) index when every needle is a scalar literal: it plans as an `IndexIntersect` of per-value element scans (the intersection of their doc-id sets). See [Plan Scenarios](./plan-scenarios.md).
@@ -782,7 +782,7 @@ SELECT VALUE ARRAY_CONTAINS_ALL([1, 2, 3, 4], 2, 3, 4, 5)
 ```
 
 ### `ARRAY_CONTAINS_ANY(arr, v1, v2, …)`
-Tests whether an array contains any one of the given values.
+Tests whether an array contains any one of the given values, comparing elements as `=` does (numbers by value, arrays and objects deeply; `NaN` equals nothing).
 - **Returns:** Boolean; a present value gives `true`, but if no defined value is present and any argument is `undefined` the result is undefined (requires at least 2 args).
 - **Example:** `ARRAY_CONTAINS_ANY([1, 2, 3, 4], 2, 3, 4, 5)` → `true`
 - **Index-accelerated** over a multikey (`.[]`) index when every needle is a scalar literal: it plans as an `IndexMerge(Or)` of per-value element scans (the union of their doc-id sets). See [Plan Scenarios](./plan-scenarios.md).
@@ -830,8 +830,8 @@ SELECT VALUE ARRAY_SLICE(["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot
 ```
 
 ### `SETINTERSECT(arr1, arr2)`
-Returns the set of values present in both arrays, without duplicates.
-- **Returns:** Array; element order follows the second array.
+Returns the set of values present in both arrays, without duplicates, comparing elements as `=` does (numbers by value, arrays and objects deeply; `NaN` equals nothing, so it is never in the result).
+- **Returns:** Array; elements and their order come from the second array.
 - **Example:** `SETINTERSECT([1, 2, 3, 4], [3, 4, 5, 6])` → `[3, 4]`
 
 ```slate-sql
@@ -839,8 +839,8 @@ SELECT VALUE SETINTERSECT([1, 2, 3, 4], [3, 4, 5, 6])
 ```
 
 ### `SETUNION(arr1, arr2)`
-Returns the set of all values from both arrays, without duplicates.
-- **Returns:** Array; element order follows the first array, then new values from the second.
+Returns the set of all values from both arrays, without duplicates, comparing elements as `=` does (numbers by value, arrays and objects deeply; `NaN` equals nothing, so every `NaN` is kept).
+- **Returns:** Array; element order follows the first array, then new values from the second. Of several equal elements, the first is kept.
 - **Example:** `SETUNION([1, 2, 3, 4], [3, 4, 5, 6])` → `[1, 2, 3, 4, 5, 6]`
 
 ```slate-sql

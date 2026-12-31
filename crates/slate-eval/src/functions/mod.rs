@@ -28,8 +28,6 @@
 //! a function is a new file plus one arm here. Aggregate functions live in
 //! [`crate::agg`].
 
-use std::cmp::Ordering;
-
 use bson::Bson;
 use slate_ast::Dialect;
 
@@ -440,23 +438,13 @@ fn into_array(v: Value) -> Option<Vec<Bson>> {
     }
 }
 
-/// Value-based element equality for the array/set functions: numerics coerce by
-/// value (the same rule `=` and `ARRAY_CONTAINS` use), and the structural types
-/// the scalar comparator can't order (arrays, documents) fall back to BSON
-/// equality.
-///
-/// This is not yet the shared comparator ([`crate::eval::values_equal`]): the
-/// callers receive the query's dialect but don't use it yet (#118).
-fn bson_eq(a: &Bson, b: &Bson) -> bool {
-    match crate::eval::compare_values(a, b) {
-        Some(ord) => ord == Ordering::Equal,
-        None => a == b,
-    }
-}
-
-/// Whether `arr` contains an element equal to `needle` under [`bson_eq`].
-fn contains_eq(arr: &[Bson], needle: &Bson) -> bool {
-    arr.iter().any(|e| bson_eq(e, needle))
+/// Whether `arr` contains an element equal to `needle` under the query's
+/// `dialect`, by the same rule as `=` and `ARRAY_CONTAINS`
+/// ([`crate::eval::values_equal`]): numbers compare by value at any depth, and
+/// `NaN` equals nothing, itself included (as in Cosmos).
+fn contains_eq(arr: &[Bson], needle: &Bson, dialect: Dialect) -> bool {
+    arr.iter()
+        .any(|e| crate::eval::values_equal(e, needle, dialect))
 }
 
 /// Shared logic for the string predicate functions (`STARTSWITH`, `ENDSWITH`,
