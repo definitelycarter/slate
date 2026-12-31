@@ -298,7 +298,7 @@ fn same_value(a: RawBsonRef<'_>, b: RawBsonRef<'_>, dialect: Dialect) -> Result<
 /// `==` compares a double as an `f64` (`0.0 == -0.0`, `NaN != NaN`), so
 /// doubles compare by their bits; every other variant's `==` already compares
 /// its stored contents exactly, and different variants are never equal.
-fn same_bytes(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> bool {
+pub(super) fn same_bytes(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> bool {
     match (a, b) {
         (RawBsonRef::Double(x), RawBsonRef::Double(y)) => x.to_bits() == y.to_bits(),
         _ => a == b,
