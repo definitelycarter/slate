@@ -8,6 +8,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 slate-db = { path = "../slate-db", default-features = false }
+slate-rawbson = { path = "../slate-rawbson" }
 slate-store = { path = "../slate-store", default-features = false, features = ["memory"] }
 wasm-bindgen = "0.2"
 js-sys = "0.3"

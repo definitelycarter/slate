@@ -8,7 +8,7 @@
 //! document/array values, `$lpush`, a repeated target field, supplied query
 //! params — falls back to [`rebuild`].
 //!
-//! [`rebuild`] is the naive strategy: deserialize the document, evaluate each
+//! [`rebuild`] is the naive strategy: decode the document, evaluate each
 //! assignment's right-hand side against the *original* document (so assignments
 //! don't observe each other — matching the Mongo operators, whose operands never
 //! reference sibling assignments), set or remove the target path, and
@@ -128,7 +128,7 @@ fn rebuild(
     params: &Document,
     dialect: Dialect,
 ) -> ApplyResult<Option<RawDocumentBuf>> {
-    let original: Document = bson::deserialize_from_slice(old.as_bytes()).map_err(bson_err)?;
+    let original = slate_rawbson::to_document(old).map_err(bson_err)?;
     // One immutable copy for evaluating each RHS; the original is moved into the
     // mutable working copy. (The in-place path avoids both.)
     let mut doc = original.clone();

@@ -34,7 +34,7 @@ use crate::eval::{
 use crate::functions::InvalidRegex;
 use crate::value::Value;
 use slate_ast::{BinOp, Dialect, Expression, Literal, UnaryOp};
-use slate_rawbson::RawField;
+use slate_rawbson::{MAX_DATA_DEPTH, RawField, TooDeep, check_bson_depth, to_bson, to_document};
 use slate_udf::{Udf, UdfBag};
 
 /// The result of evaluating a [`Expression`] over raw bytes.
@@ -84,9 +84,9 @@ impl<'a> RawValue<'a> {
         Ok(match self {
             RawValue::Undefined => Value::Undefined,
             RawValue::Owned(b) => Value::Defined(b),
-            RawValue::Ref(r) => Value::Defined(Bson::try_from(r).map_err(decode_err)?),
+            RawValue::Ref(r) => Value::Defined(to_bson(r).map_err(decode_err)?),
             RawValue::OwnedRaw(rb) => {
-                Value::Defined(Bson::try_from(rb.as_raw_bson_ref()).map_err(decode_err)?)
+                Value::Defined(to_bson(rb.as_raw_bson_ref()).map_err(decode_err)?)
             }
         })
     }
@@ -607,9 +607,9 @@ fn owned_bson<'v>(v: &'v RawValue) -> Result<Option<Cow<'v, Bson>>> {
     Ok(match v {
         RawValue::Undefined => None,
         RawValue::Owned(b) => Some(Cow::Borrowed(b)),
-        RawValue::Ref(r) => Some(Cow::Owned(Bson::try_from(*r).map_err(decode_err)?)),
+        RawValue::Ref(r) => Some(Cow::Owned(to_bson(*r).map_err(decode_err)?)),
         RawValue::OwnedRaw(rb) => Some(Cow::Owned(
-            Bson::try_from(rb.as_raw_bson_ref()).map_err(decode_err)?,
+            to_bson(rb.as_raw_bson_ref()).map_err(decode_err)?,
         )),
     })
 }
@@ -690,18 +690,19 @@ fn scalar_of_raw(r: RawBsonRef<'_>) -> Option<Scalar<'_>> {
 /// values are equal under [`crate::eval::group_values_equal`], they hash
 /// equal.** The hash follows `dialect`'s comparator; both dialects use the
 /// order-insensitive one for now (PR 2: ordered comparison). Errors only on
-/// malformed BSON.
+/// malformed BSON and on a value that is too deep (see [`MAX_DATA_DEPTH`]).
 pub fn hash_group_raw<H: Hasher>(r: RawBsonRef<'_>, dialect: Dialect, state: &mut H) -> Result<()> {
     match dialect {
         // PR 2: ordered comparison — Mongo will hash document fields in order.
-        Dialect::Cosmos | Dialect::Mongo => hash_unordered_raw(r, state),
+        Dialect::Cosmos | Dialect::Mongo => hash_unordered_raw(r, MAX_DATA_DEPTH, state),
     }
 }
 
 /// The order-insensitive hash behind [`hash_group_raw`]. Everything is hashed
 /// in place without allocating: scalars and arrays directly, documents by
-/// streaming their fields (see [`hash_raw_document`]).
-fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()> {
+/// streaming their fields (see [`hash_raw_document`]). `r` may nest at most
+/// `levels` levels.
+fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, levels: usize, state: &mut H) -> Result<()> {
     match r {
         RawBsonRef::Int32(_)
         | RawBsonRef::Int64(_)
@@ -717,18 +718,19 @@ fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()>
             (None, _) => state.write_u8(group_tag::DECIMAL_BYTES),
         },
         RawBsonRef::Array(arr) => {
+            let inner = enter(levels)?;
             state.write_u8(group_tag::ARRAY);
             let mut len = 0_usize;
             for item in arr {
                 let item = item.map_err(|e| EvalError {
                     message: format!("could not read array element: {e}"),
                 })?;
-                hash_unordered_raw(item, state)?;
+                hash_unordered_raw(item, inner, state)?;
                 len += 1;
             }
             state.write_usize(len);
         }
-        RawBsonRef::Document(raw) => hash_raw_document(raw, state)?,
+        RawBsonRef::Document(raw) => hash_raw_document(raw, enter(levels)?, state)?,
         RawBsonRef::ObjectId(oid) => hash_group_object_id(&oid, state),
         RawBsonRef::Binary(bin) => hash_group_binary(bin.subtype, bin.bytes, state),
         RawBsonRef::Timestamp(ts) => hash_group_timestamp(ts, state),
@@ -756,7 +758,7 @@ fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, state: &mut H) -> Result<()>
 /// equality compares the decoded form, so a document with a repeated key is
 /// decoded and hashed that way instead (only that document; nested documents
 /// make the same choice for themselves).
-fn hash_raw_document<H: Hasher>(raw: &RawDocument, state: &mut H) -> Result<()> {
+fn hash_raw_document<H: Hasher>(raw: &RawDocument, inner: usize, state: &mut H) -> Result<()> {
     let mut keys = KeySet::default();
     let mut sum = 0_u64;
     let mut len = 0_usize;
@@ -770,7 +772,7 @@ fn hash_raw_document<H: Hasher>(raw: &RawDocument, state: &mut H) -> Result<()> 
             return Ok(());
         }
         let mut field = field_hasher(key);
-        hash_unordered_raw(value, &mut field)?;
+        hash_unordered_raw(value, inner, &mut field)?;
         sum = sum.wrapping_add(field.finish());
         len += 1;
     }
@@ -793,22 +795,24 @@ pub fn raw_group_values_equal(
     match dialect {
         // PR 2: ordered comparison — Mongo will compare fields pairwise in
         // stored order.
-        Dialect::Cosmos | Dialect::Mongo => raw_unordered_equal(a, b),
+        Dialect::Cosmos | Dialect::Mongo => raw_unordered_equal(a, b, MAX_DATA_DEPTH),
     }
 }
 
 /// The order-insensitive grouping equality behind [`raw_group_values_equal`]
-/// (`NaN` equals `NaN`), mirroring the owned `unordered_equal` arm by arm.
-fn raw_unordered_equal(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool> {
+/// (`NaN` equals `NaN`), mirroring the owned `unordered_equal` arm by arm. It
+/// compares at most `levels` levels.
+fn raw_unordered_equal(a: RawBsonRef<'_>, b: RawBsonRef<'_>, levels: usize) -> Result<bool> {
     match (a, b) {
         (RawBsonRef::Array(x), RawBsonRef::Array(y)) => {
+            let inner = enter(levels)?;
             let (mut xs, mut ys) = (x.into_iter(), y.into_iter());
             loop {
                 match (xs.next(), ys.next()) {
                     (None, None) => return Ok(true),
                     (Some(p), Some(q)) => {
                         let (p, q) = (p.map_err(decode_err)?, q.map_err(decode_err)?);
-                        if !raw_unordered_equal(p, q)? {
+                        if !raw_unordered_equal(p, q, inner)? {
                             return Ok(false);
                         }
                     }
@@ -817,7 +821,9 @@ fn raw_unordered_equal(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool> {
                 }
             }
         }
-        (RawBsonRef::Document(x), RawBsonRef::Document(y)) => raw_documents_equal(x, y),
+        (RawBsonRef::Document(x), RawBsonRef::Document(y)) => {
+            raw_documents_equal(x, y, enter(levels)?)
+        }
         _ => {
             match (scalar_of_raw(a), scalar_of_raw(b)) {
                 (Some(x), Some(y)) => Ok(scalars_equal(&x, &y, true)),
@@ -828,8 +834,9 @@ fn raw_unordered_equal(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool> {
                 (None, None) if a.element_type() != b.element_type() => Ok(false),
                 // Same rare type: equal when it is the same BSON value, compared
                 // decoded as the owned rule does (decoding normalizes some of them).
-                (None, None) => Ok(Bson::try_from(a).map_err(decode_err)?
-                    == Bson::try_from(b).map_err(decode_err)?),
+                (None, None) => {
+                    Ok(to_bson(a).map_err(decode_err)? == to_bson(b).map_err(decode_err)?)
+                }
             }
         }
     }
@@ -839,7 +846,7 @@ fn raw_unordered_equal(a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool> {
 /// fields, and each field of `y` present in `x` with an equal value. A
 /// document with a repeated key is compared decoded instead (decoding keeps
 /// the last occurrence, which a by-name lookup wouldn't find).
-fn raw_documents_equal(x: &RawDocument, y: &RawDocument) -> Result<bool> {
+fn raw_documents_equal(x: &RawDocument, y: &RawDocument, inner: usize) -> Result<bool> {
     let (Some(x_len), Some(y_len)) = (unique_field_count(x)?, unique_field_count(y)?) else {
         let x = Value::Defined(Bson::Document(decode_document(x)?));
         let y = Value::Defined(Bson::Document(decode_document(y)?));
@@ -851,7 +858,7 @@ fn raw_documents_equal(x: &RawDocument, y: &RawDocument) -> Result<bool> {
     for entry in y {
         let (key, y_value) = entry.map_err(decode_err)?;
         match x.get(key.as_str()).map_err(decode_err)? {
-            Some(x_value) if raw_unordered_equal(x_value, y_value)? => {}
+            Some(x_value) if raw_unordered_equal(x_value, y_value, inner)? => {}
             _ => return Ok(false),
         }
     }
@@ -870,8 +877,14 @@ fn unique_field_count(doc: &RawDocument) -> Result<Option<usize>> {
     Ok(Some(keys.len()))
 }
 
+/// The levels left inside a document or array, or an error if none was left for
+/// it: the raw walks above recurse, so they stop at [`MAX_DATA_DEPTH`].
+fn enter(levels: usize) -> Result<usize> {
+    levels.checked_sub(1).ok_or_else(|| decode_err(TooDeep))
+}
+
 fn decode_document(raw: &RawDocument) -> Result<bson::Document> {
-    bson::Document::try_from(raw).map_err(|e| EvalError {
+    to_document(raw).map_err(|e| EvalError {
         message: format!("could not read document: {e}"),
     })
 }
@@ -966,7 +979,7 @@ fn bool_value<'a>(b: bool) -> RawValue<'a> {
     RawValue::Ref(RawBsonRef::Boolean(b))
 }
 
-fn decode_err(e: bson::error::Error) -> EvalError {
+fn decode_err(e: impl std::fmt::Display) -> EvalError {
     EvalError {
         message: format!("could not decode raw value: {e}"),
     }
@@ -1702,7 +1715,18 @@ pub fn eval_compiled<'a>(c: &'a Compiled, env: &RowEnv<'a>) -> Result<RawValue<'
             // panic the captured args/handle are simply dropped and we return an
             // error.
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| udf.call(&vals))) {
-                Ok(Ok(value)) => Ok(RawValue::from_value(value)),
+                Ok(Ok(value)) => {
+                    // User code can return anything; the rest of the query
+                    // encodes, compares and hashes it recursively.
+                    if let Value::Defined(result) = &value {
+                        check_bson_depth(result).map_err(|e| EvalError {
+                            message: format!(
+                                "user-defined function udf.{name} returned a value {e}"
+                            ),
+                        })?;
+                    }
+                    Ok(RawValue::from_value(value))
+                }
                 Ok(Err(e)) => Err(EvalError {
                     message: e.to_string(),
                 }),

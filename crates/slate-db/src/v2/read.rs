@@ -139,7 +139,7 @@ pub(crate) fn find_plan<F: Serialize, S: Store>(
     options: &FindOptions,
     txn: &Transaction<'_, S>,
 ) -> Result<slate_planner::Plan, DbError> {
-    let filter_raw = bson::serialize_to_raw_document_buf(filter)?;
+    let filter_raw = crate::serialize::filter(filter)?;
     let query = slate_query::find_to_query(&filter_raw, options)?;
     let ctx = slate_planner::PlanContext {
         container: slate_planner::CollectionRef {
@@ -276,7 +276,7 @@ impl<F: Serialize> FindBuilder<'_, F> {
         callback: impl Fn(&[ChangeEvent]) + Send + Sync + 'static,
     ) -> Result<WatchHandle, DbError> {
         self.ensure_filter_only()?;
-        let filter_raw = bson::serialize_to_raw_document_buf(&self.filter)?;
+        let filter_raw = crate::serialize::filter(&self.filter)?;
         WatchRegistry::watch_bson(
             self.watch,
             self.cf,
@@ -293,7 +293,7 @@ impl<F: Serialize> FindBuilder<'_, F> {
     /// Filter-only.
     pub fn stream(self) -> Result<WatchStream, DbError> {
         self.ensure_filter_only()?;
-        let filter_raw = bson::serialize_to_raw_document_buf(&self.filter)?;
+        let filter_raw = crate::serialize::filter(&self.filter)?;
         WatchRegistry::stream_bson(
             self.watch,
             self.cf,

@@ -25,6 +25,7 @@ rocksdb = ["slate-store/rocksdb"]
 slate-engine = { path = "../slate-engine" }
 slate-store = { path = "../slate-store", default-features = false }
 slate-query = { path = "../slate-query" }
+slate-rawbson = { path = "../slate-rawbson" }
 slate-ast = { path = "../slate-ast" }
 slate-planner = { path = "../slate-planner" }
 slate-executor = { path = "../slate-executor" }

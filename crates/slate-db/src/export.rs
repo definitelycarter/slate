@@ -360,6 +360,10 @@ impl Manifest {
             })?;
         let malformed =
             |e: bson::error::Error| DbError::InvalidDocument(format!("malformed manifest: {e}"));
+        // The version probe skips unknown fields, but skipping recurses too.
+        let raw = bson::RawDocument::from_bytes(&bytes).map_err(malformed)?;
+        slate_rawbson::check_depth(raw)
+            .map_err(|e| DbError::InvalidDocument(format!("malformed manifest: {e}")))?;
         let probe: VersionProbe = bson::deserialize_from_slice(&bytes).map_err(malformed)?;
         match probe.version {
             // Version 3 lacks only `IndexDef::sparse`, which defaults to false.

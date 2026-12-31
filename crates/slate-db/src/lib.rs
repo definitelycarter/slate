@@ -7,6 +7,7 @@ pub(crate) mod hooks;
 mod limits;
 #[cfg(feature = "runtime")]
 pub(crate) mod runtime;
+mod serialize;
 pub(crate) mod stats;
 pub(crate) mod trace;
 pub mod v2;
@@ -32,6 +33,7 @@ pub use slate_engine::{
 };
 pub use slate_executor::ChangeEvent;
 pub use slate_query::{DistinctOptions, FindOptions, Sort, SortDirection};
+pub use slate_rawbson::MAX_DATA_DEPTH;
 pub use slate_store::Durability;
 pub use slate_trigger::{Trigger, TriggerBag, TriggerCtx, TriggerError, TriggerTxn};
 pub use slate_udf::{Udf, UdfBag, UdfError, Value};

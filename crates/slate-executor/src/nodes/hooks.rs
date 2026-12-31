@@ -51,6 +51,11 @@ impl<'a> WriteGate<'a> {
         trigger_doc: &RawDocument,
         to_store: &RawDocument,
     ) -> Result<(), ExecError> {
+        // The engine refuses a document that is too deep when it writes it, but
+        // validators and triggers run first and may decode it.
+        if !self.triggers.is_empty() {
+            validate::check_depth(to_store)?;
+        }
         validate::check(&self.validators, to_store)?;
         self.fire(txn, action, trigger_doc)
     }

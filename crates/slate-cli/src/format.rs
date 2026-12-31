@@ -20,7 +20,7 @@ pub fn index_label(identity: &str) -> String {
 
 /// Render one engine result value as a JSON string.
 pub fn render_value(raw: RawBson) -> Result<String, String> {
-    let bson = Bson::try_from(raw).map_err(|e| e.to_string())?;
+    let bson = slate_rawbson::to_bson(raw.as_raw_bson_ref()).map_err(|e| e.to_string())?;
     Ok(render_bson(bson))
 }
 

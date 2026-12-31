@@ -190,6 +190,15 @@ impl From<bson::error::Error> for DbError {
     }
 }
 
+impl From<slate_rawbson::DecodeError> for DbError {
+    fn from(e: slate_rawbson::DecodeError) -> Self {
+        match e {
+            slate_rawbson::DecodeError::TooDeep(e) => crate::serialize::stored_too_deep(e),
+            slate_rawbson::DecodeError::Malformed(e) => e.into(),
+        }
+    }
+}
+
 impl From<slate_query::TranslateError> for DbError {
     fn from(e: slate_query::TranslateError) -> Self {
         DbError::InvalidQuery(e.to_string())

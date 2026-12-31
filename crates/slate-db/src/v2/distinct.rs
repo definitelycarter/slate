@@ -110,7 +110,7 @@ where
     F: Serialize,
     S: Store + 'db,
 {
-    let filter_raw = bson::serialize_to_raw_document_buf(filter)?;
+    let filter_raw = crate::serialize::filter(filter)?;
     let predicate = slate_query::translate_filter(&filter_raw)?;
     let stmt = slate_planner::Statement::Distinct {
         alias: slate_query::ALIAS.to_string(),
