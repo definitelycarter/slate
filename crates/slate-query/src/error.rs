@@ -9,6 +9,8 @@ use std::fmt;
 pub enum Input {
     /// A find filter (also used by the write APIs to select documents).
     Filter,
+    /// The options of a find: its sort and projection.
+    Options,
     /// An update document (`$set`, `$inc`, …).
     Update,
 }
@@ -17,6 +19,7 @@ impl fmt::Display for Input {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Input::Filter => f.write_str("find filter"),
+            Input::Options => f.write_str("find options"),
             Input::Update => f.write_str("update"),
         }
     }
@@ -62,6 +65,10 @@ mod tests {
             (
                 TranslateError::Malformed(Input::Filter, "x".into()),
                 "malformed find filter: x",
+            ),
+            (
+                TranslateError::Unsupported(Input::Options, "x".into()),
+                "unsupported find options: x",
             ),
             (
                 TranslateError::Unsupported(Input::Update, "x".into()),

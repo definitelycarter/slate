@@ -128,6 +128,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   default (`with_limits` / `with_deadline` / `with_materialization_cap`) with an
   optional per-query override (`.deadline(..)` / `.materialization_cap(..)`); see
   [Database → Resource Limits and Safety Valves](./architecture-database.md#resource-limits-and-safety-valves).
+  Separately, a query's nesting depth is always limited, so it can't overflow the stack.
   **Deferred:** C input-size limits (`DbError::TooLarge`) and D a rows-examined cap
   (with the Observability counter) — [#36](https://github.com/definitelycarter/slate/issues/36), [#37](https://github.com/definitelycarter/slate/issues/37).
 - **[Logical Export / Import](./rfcs/logical-export-import.md)** — *done (BSON path).*

@@ -5,6 +5,13 @@
 //! postfix (`.field`, `[index]`) < primary.
 //!
 //! Comparison is non-associative (a single `a <op> b`), matching SQL.
+//!
+//! ## Limits
+//!
+//! The parser recurses on nested input and so does every later pass over the
+//! AST, so it refuses a query nested deeper than [`MAX_QUERY_DEPTH`] instead of
+//! letting it overflow the stack. Long `AND`/`OR` chains and `IN` lists are not
+//! nesting: they parse in a loop into a balanced tree ([`Expression::chain`]).
 
 use crate::error::{Result, SqlError};
 use crate::token::Token;
@@ -13,6 +20,31 @@ use slate_ast::*;
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// How many more levels of expressions and subqueries may be entered.
+    levels_left: usize,
+    /// How many more AST nodes a desugaring may duplicate (see
+    /// [`Parser::duplicate`]).
+    copies_left: usize,
+}
+
+/// The AST nodes any query may duplicate, on top of [`COPIES_PER_TOKEN`].
+const BASE_COPIES: usize = 100_000;
+
+/// Further duplicated nodes allowed per token, so the allowance keeps up with an
+/// `IN` list of any length (each value repeats the left-hand side).
+const COPIES_PER_TOKEN: usize = 64;
+
+/// Whether `tokens` tokens are enough to exceed [`MAX_QUERY_DEPTH`]: no token
+/// adds more than two levels (`??` does, as `IIF(IS_DEFINED(a), …)`). Spares the
+/// usual short expression the walk that measures it.
+fn may_be_too_deep(tokens: usize) -> bool {
+    tokens > MAX_QUERY_DEPTH / 2
+}
+
+fn too_deep() -> SqlError {
+    SqlError::Parse {
+        message: format!("query is nested more than {MAX_QUERY_DEPTH} levels deep"),
+    }
 }
 
 /// The output key for an unaliased projection column (Cosmos rule): the last
@@ -31,7 +63,53 @@ fn infer_key(expr: &Expression, positional: &mut u32) -> String {
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        let copies_left = tokens
+            .len()
+            .saturating_mul(COPIES_PER_TOKEN)
+            .saturating_add(BASE_COPIES);
+        Self {
+            tokens,
+            pos: 0,
+            levels_left: MAX_QUERY_DEPTH,
+            copies_left,
+        }
+    }
+
+    // ── Limits ──────────────────────────────────────────────────
+
+    /// Run `parse` one nesting level down, or fail if there is none left.
+    fn nested<T>(&mut self, parse: fn(&mut Self) -> Result<T>) -> Result<T> {
+        self.levels_left = self.levels_left.checked_sub(1).ok_or_else(too_deep)?;
+        let parsed = parse(self)?;
+        self.levels_left += 1;
+        Ok(parsed)
+    }
+
+    /// Count one more link of an operator chain that nests a level per link
+    /// (`a + b + …`, `c.a.b…`, `NOT NOT …`). Bounding each chain as it grows
+    /// keeps the tree shallow enough to be measured, and dropped, by
+    /// [`parse_expr`](Self::parse_expr).
+    fn link(links: &mut usize) -> Result<()> {
+        *links += 1;
+        if *links > MAX_QUERY_DEPTH {
+            return Err(too_deep());
+        }
+        Ok(())
+    }
+
+    /// Copy an operand that a desugaring repeats. The AST has no node sharing,
+    /// so nesting such operators (`((a ?? b) ?? c) ?? …`) doubles the tree at
+    /// every level; the allowance turns that into an error before it exhausts
+    /// memory.
+    fn duplicate(&mut self, expr: &Expression) -> Result<Expression> {
+        self.copies_left = self
+            .copies_left
+            .checked_sub(expr.node_count())
+            .ok_or_else(|| SqlError::Parse {
+                message: "query is too complex: nested ??, IN or BETWEEN operands repeat too often"
+                    .into(),
+            })?;
+        Ok(expr.clone())
     }
 
     // ── Cursor helpers ──────────────────────────────────────────
@@ -98,6 +176,9 @@ impl Parser {
     pub fn parse_query(&mut self) -> Result<Query> {
         let query = self.parse_query_body()?;
         self.expect(&Token::Eof)?;
+        if may_be_too_deep(self.tokens.len()) && !query.within_depth_limit() {
+            return Err(too_deep());
+        }
         Ok(query)
     }
 
@@ -324,8 +405,17 @@ impl Parser {
 
     // ── Expressions (precedence climbing) ───────────────────────
 
+    /// Parse a complete expression: a clause's, or one nested in brackets, an
+    /// argument list or a literal. All expression recursion passes through here,
+    /// so this is where the depth limit is enforced: on the way down for the
+    /// parser's own recursion, and on the finished tree for the later passes'.
     fn parse_expr(&mut self) -> Result<Expression> {
-        self.parse_coalesce()
+        let start = self.pos;
+        let expr = self.nested(Self::parse_coalesce)?;
+        if may_be_too_deep(self.pos - start) && !expr.within_depth_limit() {
+            return Err(too_deep());
+        }
+        Ok(expr)
     }
 
     /// `a ?? b` — the coalesce operator, lowest precedence (below `OR`) and
@@ -333,79 +423,63 @@ impl Parser {
     /// `IIF(IS_DEFINED(a), a, b)`, so it coalesces only on *undefined* (a defined
     /// `null` is returned as-is), matching Cosmos.
     fn parse_coalesce(&mut self) -> Result<Expression> {
-        let lhs = self.parse_or()?;
-        if self.matches(&Token::Coalesce) {
-            let rhs = self.parse_coalesce()?;
-            Ok(coalesce(lhs, rhs))
-        } else {
-            Ok(lhs)
+        let mut last = self.parse_or()?;
+        let mut earlier = Vec::new();
+        let mut links = 0;
+        while self.matches(&Token::Coalesce) {
+            Self::link(&mut links)?;
+            earlier.push(std::mem::replace(&mut last, self.parse_or()?));
         }
+        while let Some(lhs) = earlier.pop() {
+            last = coalesce(self.duplicate(&lhs)?, lhs, last);
+        }
+        Ok(last)
     }
 
     fn parse_or(&mut self) -> Result<Expression> {
-        let mut lhs = self.parse_and()?;
-        while self.matches(&Token::Or) {
-            let rhs = self.parse_and()?;
-            lhs = binary(BinOp::Or, lhs, rhs);
-        }
-        Ok(lhs)
+        self.parse_chain(&Token::Or, BinOp::Or, Self::parse_and)
     }
 
     fn parse_and(&mut self) -> Result<Expression> {
-        let mut lhs = self.parse_not()?;
-        while self.matches(&Token::And) {
-            let rhs = self.parse_not()?;
-            lhs = binary(BinOp::And, lhs, rhs);
+        self.parse_chain(&Token::And, BinOp::And, Self::parse_not)
+    }
+
+    /// Parse `operand (<token> operand)*` for an associative operator, into a
+    /// tree that stays shallow however long the chain is.
+    fn parse_chain(
+        &mut self,
+        token: &Token,
+        op: BinOp,
+        operand: fn(&mut Self) -> Result<Expression>,
+    ) -> Result<Expression> {
+        let first = operand(self)?;
+        if self.peek() != token {
+            return Ok(first);
         }
-        Ok(lhs)
+        let mut operands = vec![first];
+        while self.matches(token) {
+            operands.push(operand(self)?);
+        }
+        chain(op, operands)
     }
 
     fn parse_not(&mut self) -> Result<Expression> {
-        if self.matches(&Token::Not) {
-            let expr = self.parse_not()?;
-            Ok(Expression::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(expr),
-            })
-        } else {
-            self.parse_comparison()
+        let mut links = 0;
+        while self.matches(&Token::Not) {
+            Self::link(&mut links)?;
         }
+        let expr = self.parse_comparison()?;
+        Ok(unary(UnaryOp::Not, links, expr))
     }
 
     fn parse_comparison(&mut self) -> Result<Expression> {
         let lhs = self.parse_additive()?;
 
-        // `IN (…)` and `BETWEEN … AND …`, each optionally negated with `NOT`.
-        // An infix `NOT` at this position can only introduce one of these two,
-        // so it is safe to consume speculatively.
-        let negated = if self.peek() == &Token::Not {
-            self.advance();
-            true
-        } else {
-            false
-        };
-        match self.peek() {
-            Token::In => {
-                self.advance();
-                let expr = self.parse_in_list(lhs)?;
-                return Ok(maybe_not(negated, expr));
-            }
-            Token::Between => {
-                self.advance();
-                let expr = self.parse_between(lhs)?;
-                return Ok(maybe_not(negated, expr));
-            }
-            Token::Like => {
-                self.advance();
-                let expr = self.parse_like(lhs)?;
-                return Ok(maybe_not(negated, expr));
-            }
-            other if negated => {
-                return Err(SqlError::Parse {
-                    message: format!("expected IN, BETWEEN, or LIKE after NOT, found {other:?}"),
-                });
-            }
-            _ => {}
+        if matches!(
+            self.peek(),
+            Token::Not | Token::In | Token::Between | Token::Like
+        ) {
+            return self.parse_postfix_predicate(lhs);
         }
 
         let op = match self.peek() {
@@ -422,6 +496,31 @@ impl Parser {
         Ok(binary(op, lhs, rhs))
     }
 
+    /// The `[NOT] IN | BETWEEN | LIKE` that follows `lhs`. Apart from
+    /// [`parse_comparison`](Self::parse_comparison) to keep that function's
+    /// stack frame, which every nesting level repeats, small.
+    fn parse_postfix_predicate(&mut self, lhs: Expression) -> Result<Expression> {
+        // `IN (…)` and `BETWEEN … AND …`, each optionally negated with `NOT`.
+        // An infix `NOT` at this position can only introduce one of these two,
+        // so it is safe to consume speculatively.
+        let negated = self.matches(&Token::Not);
+        let expr = if self.matches(&Token::In) {
+            self.parse_in_list(lhs)?
+        } else if self.matches(&Token::Between) {
+            self.parse_between(lhs)?
+        } else if self.matches(&Token::Like) {
+            self.parse_like(lhs)?
+        } else {
+            return Err(SqlError::Parse {
+                message: format!(
+                    "expected IN, BETWEEN, or LIKE after NOT, found {:?}",
+                    self.peek()
+                ),
+            });
+        };
+        Ok(unary(UnaryOp::Not, usize::from(negated), expr))
+    }
+
     /// Desugar `lhs IN (a, b, …)` into `lhs = a OR lhs = b OR …`. Reusing the
     /// equality path means the planner indexes it as an `IndexMerge(Or)` for
     /// free. The LHS is cloned into each disjunct because the OR-of-equalities
@@ -433,22 +532,16 @@ impl Parser {
                 message: "IN requires at least one value".into(),
             });
         }
-        let mut disjunction: Option<Expression> = None;
+        let mut equalities = Vec::new();
         loop {
             let item = self.parse_expr()?;
-            let eq = binary(BinOp::Eq, lhs.clone(), item);
-            disjunction = Some(match disjunction {
-                Some(prev) => binary(BinOp::Or, prev, eq),
-                None => eq,
-            });
+            equalities.push(binary(BinOp::Eq, self.duplicate(&lhs)?, item));
             if !self.matches(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        disjunction.ok_or_else(|| SqlError::Parse {
-            message: "IN requires at least one value".into(),
-        })
+        chain(BinOp::Or, equalities)
     }
 
     /// Desugar `lhs BETWEEN lo AND hi` into `lhs >= lo AND lhs <= hi` —
@@ -459,7 +552,7 @@ impl Parser {
         let lower = self.parse_additive()?;
         self.expect(&Token::And)?;
         let upper = self.parse_additive()?;
-        let ge = binary(BinOp::Gte, lhs.clone(), lower);
+        let ge = binary(BinOp::Gte, self.duplicate(&lhs)?, lower);
         let le = binary(BinOp::Lte, lhs, upper);
         Ok(binary(BinOp::And, ge, le))
     }
@@ -510,12 +603,14 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<Expression> {
         let mut lhs = self.parse_multiplicative()?;
+        let mut links = 0;
         loop {
             let op = match self.peek() {
                 Token::Plus => BinOp::Add,
                 Token::Minus => BinOp::Sub,
                 _ => break,
             };
+            Self::link(&mut links)?;
             self.advance();
             let rhs = self.parse_multiplicative()?;
             lhs = binary(op, lhs, rhs);
@@ -525,6 +620,7 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Result<Expression> {
         let mut lhs = self.parse_unary()?;
+        let mut links = 0;
         loop {
             let op = match self.peek() {
                 Token::Star => BinOp::Mul,
@@ -532,6 +628,7 @@ impl Parser {
                 Token::Percent => BinOp::Mod,
                 _ => break,
             };
+            Self::link(&mut links)?;
             self.advance();
             let rhs = self.parse_unary()?;
             lhs = binary(op, lhs, rhs);
@@ -540,23 +637,21 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expression> {
-        if self.peek() == &Token::Minus {
-            self.advance();
-            let expr = self.parse_unary()?;
-            Ok(Expression::Unary {
-                op: UnaryOp::Neg,
-                expr: Box::new(expr),
-            })
-        } else {
-            self.parse_postfix()
+        let mut links = 0;
+        while self.matches(&Token::Minus) {
+            Self::link(&mut links)?;
         }
+        let expr = self.parse_postfix()?;
+        Ok(unary(UnaryOp::Neg, links, expr))
     }
 
     fn parse_postfix(&mut self) -> Result<Expression> {
         let mut expr = self.parse_primary()?;
+        let mut links = 0;
         loop {
             match self.peek() {
                 Token::Dot => {
+                    Self::link(&mut links)?;
                     self.advance();
                     let field = self.parse_ident()?;
                     expr = Expression::Member {
@@ -565,6 +660,7 @@ impl Parser {
                     };
                 }
                 Token::LBracket => {
+                    Self::link(&mut links)?;
                     self.advance();
                     let index = self.parse_expr()?;
                     self.expect(&Token::RBracket)?;
@@ -588,79 +684,88 @@ impl Parser {
             Token::False => Ok(Expression::Literal(Literal::Bool(false))),
             Token::Null => Ok(Expression::Literal(Literal::Null)),
             Token::Param(p) => Ok(Expression::Parameter(p)),
-            Token::LParen => {
-                // `(SELECT …)` is a scalar subquery; otherwise a grouped expr.
-                if self.peek() == &Token::Select {
-                    let query = self.parse_query_body()?;
-                    self.expect(&Token::RParen)?;
-                    Ok(Expression::Subquery {
-                        query: Box::new(query),
-                        kind: SubqueryKind::Scalar,
-                    })
-                } else {
-                    let expr = self.parse_expr()?;
-                    self.expect(&Token::RParen)?;
-                    Ok(expr)
-                }
-            }
+            Token::LParen => self.parse_group(),
             Token::LBrace => self.parse_object(),
             Token::LBracket => self.parse_array(),
-            Token::Ident(name) => {
-                // `udf.NAME(args)` — a user-defined function call. The `udf`
-                // namespace (Cosmos syntax) is reserved: a leading `udf` followed
-                // by `.` is always a UDF call, never member access. The function
-                // name keeps its case (UDF names are case-sensitive); only the
-                // `udf` keyword is matched case-insensitively, like EXISTS/ARRAY.
-                if name.eq_ignore_ascii_case("udf") && self.peek() == &Token::Dot {
-                    self.advance(); // consume `.`
-                    let fn_name = self.parse_ident()?;
-                    self.expect(&Token::LParen)?;
-                    let args = self.parse_call_args()?;
-                    return Ok(Expression::Udf {
-                        name: fn_name,
-                        args,
-                    });
-                }
-                // `EXISTS (SELECT …)` / `ARRAY (SELECT …)` are subquery forms;
-                // otherwise these are ordinary identifiers/function calls.
-                let upper = name.to_ascii_uppercase();
-                if (upper == "EXISTS" || upper == "ARRAY") && self.peek() == &Token::LParen {
-                    self.advance(); // consume `(`
-                    if self.peek() == &Token::Select {
-                        let query = self.parse_query_body()?;
-                        self.expect(&Token::RParen)?;
-                        let kind = if upper == "EXISTS" {
-                            SubqueryKind::Exists
-                        } else {
-                            SubqueryKind::Array
-                        };
-                        return Ok(Expression::Subquery {
-                            query: Box::new(query),
-                            kind,
-                        });
-                    }
-                    // Not a subquery — a normal call (`(` already consumed).
-                    let args = self.parse_call_args()?;
-                    return Ok(Expression::Function { name, args });
-                }
-                if self.peek() == &Token::LParen {
-                    self.advance();
-                    let args = self.parse_call_args()?;
-                    Ok(Expression::Function { name, args })
-                } else {
-                    // `NaN`/`Infinity` are numeric literals in Cosmos, not
-                    // identifiers (`undefined` stays an identifier — it resolves
-                    // to the undefined value). Case-sensitive, matching Cosmos.
-                    Ok(match name.as_str() {
-                        "NaN" => Expression::Literal(Literal::Float(f64::NAN)),
-                        "Infinity" => Expression::Literal(Literal::Float(f64::INFINITY)),
-                        _ => Expression::Identifier(name),
-                    })
-                }
-            }
+            Token::Ident(name) => self.parse_name(name),
             other => Err(SqlError::Parse {
                 message: format!("unexpected token in expression: {other:?}"),
             }),
+        }
+    }
+
+    // The rest of `parse_primary`, one function per form so that a nesting level
+    // costs the stack frame of the form it uses, not of all of them.
+
+    /// Parse what follows a consumed `(`: `SELECT …)` is a scalar subquery,
+    /// anything else a grouped expression.
+    fn parse_group(&mut self) -> Result<Expression> {
+        if self.peek() == &Token::Select {
+            return self.parse_subquery(SubqueryKind::Scalar);
+        }
+        let expr = self.parse_expr()?;
+        self.expect(&Token::RParen)?;
+        Ok(expr)
+    }
+
+    /// Parse a subquery up to and including its `)`. It takes a nesting level of
+    /// its own besides its expressions', matching how [`MAX_QUERY_DEPTH`] counts.
+    fn parse_subquery(&mut self, kind: SubqueryKind) -> Result<Expression> {
+        let query = self.nested(Self::parse_query_body)?;
+        self.expect(&Token::RParen)?;
+        Ok(Expression::Subquery {
+            query: Box::new(query),
+            kind,
+        })
+    }
+
+    /// Parse what a consumed identifier starts: a call, a subquery form, a
+    /// numeric constant, or a bare name.
+    fn parse_name(&mut self, name: String) -> Result<Expression> {
+        // `udf.NAME(args)` — a user-defined function call. The `udf`
+        // namespace (Cosmos syntax) is reserved: a leading `udf` followed
+        // by `.` is always a UDF call, never member access. The function
+        // name keeps its case (UDF names are case-sensitive); only the
+        // `udf` keyword is matched case-insensitively, like EXISTS/ARRAY.
+        if name.eq_ignore_ascii_case("udf") && self.peek() == &Token::Dot {
+            self.advance(); // consume `.`
+            let fn_name = self.parse_ident()?;
+            self.expect(&Token::LParen)?;
+            let args = self.parse_call_args()?;
+            return Ok(Expression::Udf {
+                name: fn_name,
+                args,
+            });
+        }
+        // `EXISTS (SELECT …)` / `ARRAY (SELECT …)` are subquery forms;
+        // otherwise these are ordinary identifiers/function calls.
+        let upper = name.to_ascii_uppercase();
+        if (upper == "EXISTS" || upper == "ARRAY") && self.peek() == &Token::LParen {
+            self.advance(); // consume `(`
+            if self.peek() == &Token::Select {
+                return self.parse_subquery(if upper == "EXISTS" {
+                    SubqueryKind::Exists
+                } else {
+                    SubqueryKind::Array
+                });
+            }
+            // Not a subquery — a normal call (`(` already consumed).
+            let args = self.parse_call_args()?;
+            return Ok(Expression::Function { name, args });
+        }
+        if self.peek() == &Token::LParen {
+            self.advance();
+            let args = self.parse_call_args()?;
+            Ok(Expression::Function { name, args })
+        } else {
+            // `NaN`/`Infinity` are numeric literals in Cosmos, not
+            // identifiers (`undefined` stays an identifier — it resolves
+            // to the undefined value). Case-sensitive, matching Cosmos.
+            Ok(match name.as_str() {
+                "NaN" => Expression::Literal(Literal::Float(f64::NAN)),
+                "Infinity" => Expression::Literal(Literal::Float(f64::INFINITY)),
+                _ => Expression::Identifier(name),
+            })
         }
     }
 
@@ -729,29 +834,31 @@ fn binary(op: BinOp, lhs: Expression, rhs: Expression) -> Expression {
     }
 }
 
-/// Desugar `a ?? b` to `IIF(IS_DEFINED(a), a, b)`. `a` is duplicated because it
-/// is both the test and the result and the AST has no node sharing; this is a
-/// one-time parse-time clone of the left subexpression.
-fn coalesce(lhs: Expression, rhs: Expression) -> Expression {
+/// Combine a non-empty list of operands with an associative `op`.
+fn chain(op: BinOp, operands: Vec<Expression>) -> Result<Expression> {
+    Expression::chain(op, operands).ok_or_else(|| SqlError::Parse {
+        message: "expected an expression".into(),
+    })
+}
+
+/// Apply a unary operator `times` times.
+fn unary(op: UnaryOp, times: usize, expr: Expression) -> Expression {
+    (0..times).fold(expr, |expr, _| Expression::Unary {
+        op,
+        expr: Box::new(expr),
+    })
+}
+
+/// Desugar `a ?? b` to `IIF(IS_DEFINED(a), a, b)`. `a` is needed twice, as the
+/// test and as the result, so the caller passes two copies of it.
+fn coalesce(tested: Expression, lhs: Expression, rhs: Expression) -> Expression {
     let is_defined = Expression::Function {
         name: "IS_DEFINED".into(),
-        args: vec![lhs.clone()],
+        args: vec![tested],
     };
     Expression::Function {
         name: "IIF".into(),
         args: vec![is_defined, lhs, rhs],
-    }
-}
-
-/// Wrap `expr` in a logical `NOT` when `negated`, else return it unchanged.
-fn maybe_not(negated: bool, expr: Expression) -> Expression {
-    if negated {
-        Expression::Unary {
-            op: UnaryOp::Not,
-            expr: Box::new(expr),
-        }
-    } else {
-        expr
     }
 }
 
@@ -829,6 +936,41 @@ fn push_regex_literal(out: &mut String, c: char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shortcut in [`may_be_too_deep`] never hides a query that is too deep:
+    /// one skipped by it is within the limit, for every form that nests.
+    #[test]
+    fn short_queries_are_never_too_deep() {
+        let forms = [
+            ("(", "1", ")"),
+            ("NOT ", "true", ""),
+            ("- ", "1", ""),
+            ("1 + ", "1", ""),
+            ("", "c", ".a"),
+            ("", "c", "[0]"),
+            ("a ?? ", "1", ""),
+            ("(", "1", " ?? 1)"),
+            ("(", "1", " BETWEEN 0 AND 1)"),
+            ("(", "1", " IN (1))"),
+            ("(", "1", " LIKE 'a')"),
+            ("F(", "1", ")"),
+            ("{a:", "1", "}"),
+            ("[", "1", "]"),
+            ("(SELECT VALUE ", "1", ")"),
+            ("(SELECT ", "1", ")"),
+        ];
+        for (open, inner, close) in forms {
+            for n in 1..=MAX_QUERY_DEPTH {
+                let sql = format!("SELECT {}{inner}{}", open.repeat(n), close.repeat(n));
+                let tokens = crate::lexer::tokenize(&sql).unwrap();
+                if may_be_too_deep(tokens.len()) {
+                    break;
+                }
+                let query = Parser::new(tokens).parse_query().unwrap();
+                assert!(query.within_depth_limit(), "{sql}");
+            }
+        }
+    }
     use crate::lexer::tokenize;
 
     fn parse(src: &str) -> Query {

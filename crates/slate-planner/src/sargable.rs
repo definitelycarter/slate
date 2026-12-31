@@ -1014,14 +1014,16 @@ fn merge_sources(
     logical: LogicalOp,
     sources: Vec<Node>,
 ) -> Option<Node> {
-    let mut iter = sources.into_iter();
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, node| Node::IndexMerge {
+    // Balanced, because every pass over a plan recurses into its sources: a
+    // chain would overflow the stack on a long `$in`. Both merges are
+    // associative and keep the leftmost occurrence, so the ids and their order
+    // don't depend on the grouping.
+    slate_ast::balanced(sources, |lhs, rhs| Node::IndexMerge {
         collection: container.clone(),
         logical,
-        lhs: Box::new(acc),
-        rhs: Box::new(node),
-    }))
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    })
 }
 
 pub(crate) fn scan(container: &CollectionRef) -> Node {
@@ -1329,17 +1331,7 @@ fn residual_excluding(conjuncts: Vec<Expression>, used: &[usize]) -> Option<Expr
         .filter(|(i, _)| !used.contains(i))
         .map(|(_, c)| c)
         .collect();
-    rebuild_and(remaining)
-}
-
-fn rebuild_and(conjuncts: Vec<Expression>) -> Option<Expression> {
-    let mut iter = conjuncts.into_iter();
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, e| Expression::Binary {
-        op: BinOp::And,
-        lhs: Box::new(acc),
-        rhs: Box::new(e),
-    }))
+    Expression::chain(BinOp::And, remaining)
 }
 
 #[cfg(test)]

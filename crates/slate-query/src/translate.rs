@@ -12,8 +12,8 @@
 
 use bson::raw::{RawBsonRef, RawDocument};
 use slate_ast::{
-    Assignment, BinOp, Expression, FromClause, FromSource, Literal, OrderByItem, Query,
-    SelectClause, SortDirection, UnaryOp, UpdateOp,
+    Assignment, BinOp, Expression, FromClause, FromSource, Literal, MAX_QUERY_DEPTH, OrderByItem,
+    Query, SelectClause, SortDirection, UnaryOp, UpdateOp,
 };
 
 use crate::error::{Input, Result, TranslateError};
@@ -29,6 +29,10 @@ pub const ALIAS: &str = "c";
 /// what a Mongo filter *means*.
 pub fn find_to_query(filter: &RawDocument, options: &FindOptions) -> Result<Query> {
     let filter = translate_filter(filter)?;
+    let sort_fields = options.sort.iter().map(|s| &s.field);
+    for field in sort_fields.chain(options.columns.iter().flatten()) {
+        check_path_depth(field, Input::Options)?;
+    }
 
     let order_by = options
         .sort
@@ -42,7 +46,7 @@ pub fn find_to_query(filter: &RawDocument, options: &FindOptions) -> Result<Quer
         })
         .collect();
 
-    Ok(Query {
+    let query = Query {
         select: projection(options.columns.as_deref()),
         // `find` has no DISTINCT; Mongo `distinct` takes the dedicated path.
         distinct: false,
@@ -59,20 +63,42 @@ pub fn find_to_query(filter: &RawDocument, options: &FindOptions) -> Result<Quer
         order_by,
         offset: options.skip.map(|n| n as u64),
         limit: options.take.map(|n| n as u64),
-    })
+    };
+    // The filter passed on its own; only a sort path or a projection (an object
+    // per path segment) can still be too deep.
+    let has_paths = !options.sort.is_empty() || options.columns.is_some();
+    if has_paths && !query.within_depth_limit() {
+        return Err(too_deep(Input::Options));
+    }
+    Ok(query)
 }
 
 /// Translate a find filter document into a `WHERE` predicate.
 ///
 /// `Ok(None)` is the match-all (empty) filter; `Ok(Some(_))` a predicate;
 /// `Err` an unsupported or malformed filter. Exposed for the write paths.
+///
+/// A filter that nests more than [`MAX_QUERY_DEPTH`] levels, through `$and`/`$or`
+/// or a dotted path, is unsupported. The number of clauses, or of values in an
+/// `$in`, isn't limited.
 pub fn translate_filter(doc: &RawDocument) -> Result<Option<Expression>> {
+    translate_nested(doc, MAX_QUERY_DEPTH)
+}
+
+/// [`translate_filter`] with `levels` of `$and`/`$or` nesting left.
+fn translate_nested(doc: &RawDocument, levels: usize) -> Result<Option<Expression>> {
+    let Some(levels) = levels.checked_sub(1) else {
+        return Err(too_deep(Input::Filter));
+    };
     let mut conjuncts = Vec::new();
     for entry in doc.iter() {
         let (key, value) = entry.map_err(malformed)?;
         match key.as_str() {
-            "$and" => extend(&mut conjuncts, translate_logical(value, BinOp::And)?),
-            "$or" => extend(&mut conjuncts, translate_logical(value, BinOp::Or)?),
+            "$and" => extend(
+                &mut conjuncts,
+                translate_logical(value, BinOp::And, levels)?,
+            ),
+            "$or" => extend(&mut conjuncts, translate_logical(value, BinOp::Or, levels)?),
             k if k.starts_with('$') => {
                 return Err(TranslateError::Unsupported(
                     Input::Filter,
@@ -82,7 +108,29 @@ pub fn translate_filter(doc: &RawDocument) -> Result<Option<Expression>> {
             field => conjuncts.push(translate_field(field, value)?),
         }
     }
-    Ok(fold(conjuncts, BinOp::And))
+    let filter = Expression::chain(BinOp::And, conjuncts);
+    // Checked at every nesting level, so what this level built stands on parts
+    // already within the limit and is itself shallow enough to walk and drop.
+    if filter.as_ref().is_some_and(|f| !f.within_depth_limit()) {
+        return Err(too_deep(Input::Filter));
+    }
+    Ok(filter)
+}
+
+/// Refuse a dotted `field` with more segments than a query may nest: its member
+/// chain is one level per segment. Checked before the chain is built.
+fn check_path_depth(field: &str, input: Input) -> Result<()> {
+    if field.split('.').count() > MAX_QUERY_DEPTH {
+        return Err(too_deep(input));
+    }
+    Ok(())
+}
+
+fn too_deep(input: Input) -> TranslateError {
+    TranslateError::Unsupported(
+        input,
+        format!("nested more than {MAX_QUERY_DEPTH} levels deep"),
+    )
 }
 
 /// `SELECT VALUE` clause: identity (whole document) when no projection,
@@ -153,7 +201,7 @@ impl PathTree {
 /// An empty list is rejected, as Mongo does (an empty `$or` would otherwise
 /// fold to match-all). A match-all (`{}`) sub-filter contributes nothing to an
 /// `$and`, but makes the whole `$or` match-all.
-fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>> {
+fn translate_logical(value: RawBsonRef, op: BinOp, levels: usize) -> Result<Option<Expression>> {
     let RawBsonRef::Array(arr) = value else {
         return Err(TranslateError::Malformed(
             Input::Filter,
@@ -171,7 +219,7 @@ fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>>
                 "$and/$or operands must be documents".into(),
             ));
         };
-        match translate_filter(sub)? {
+        match translate_nested(sub, levels)? {
             Some(p) => parts.push(p),
             None => matches_all = true,
         }
@@ -185,13 +233,14 @@ fn translate_logical(value: RawBsonRef, op: BinOp) -> Result<Option<Expression>>
     if matches_all && op == BinOp::Or {
         return Ok(None);
     }
-    Ok(fold(parts, op))
+    Ok(Expression::chain(op, parts))
 }
 
 /// A `{field: ...}` clause — an operator sub-document, a regex (a pattern
 /// match, as in MongoDB: `{f: /x/i}` means `{f: {$regex: "x", $options: "i"}}`)
 /// or implicit equality.
 fn translate_field(field: &str, value: RawBsonRef) -> Result<Expression> {
+    check_path_depth(field, Input::Filter)?;
     if let RawBsonRef::Document(sub) = value
         && let Some(first) = sub.iter().next()
         && first.map_err(malformed)?.0.as_str().starts_with('$')
@@ -287,7 +336,7 @@ fn translate_operators(field: &str, doc: &RawDocument) -> Result<Expression> {
         };
         conds.push(cond);
     }
-    fold(conds, BinOp::And).ok_or_else(|| {
+    Expression::chain(BinOp::And, conds).ok_or_else(|| {
         TranslateError::Malformed(
             Input::Filter,
             format!("empty operator document for '{field}'"),
@@ -368,7 +417,7 @@ fn in_disjunction(field: &str, value: RawBsonRef) -> Result<Option<Expression>> 
         }
         branches.push(eq_or_contains(field, elem)?);
     }
-    Ok(fold(branches, BinOp::Or))
+    Ok(Expression::chain(BinOp::Or, branches))
 }
 
 /// Negate a Mongo match for `$ne`/`$nin`: `IIF(m, false, true)`.
@@ -535,6 +584,7 @@ pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
     let mut out = Vec::new();
     for entry in update.iter() {
         let (key, value) = entry.map_err(malformed_update)?;
+        check_update_depth(key.as_str(), value)?;
         match key.as_str() {
             "$set" => set_op(value, &mut out)?,
             "$unset" => unset_op(value, &mut out)?,
@@ -565,6 +615,25 @@ pub fn update_to_assignments(update: &RawDocument) -> Result<Vec<Assignment>> {
     }
     check_conflicts(&out)?;
     Ok(out)
+}
+
+/// Refuse any target path of one update entry (`$op: {path: …}`, or a bare
+/// `path: value`) that is too deep, before its expressions are built.
+fn check_update_depth(key: &str, value: RawBsonRef) -> Result<()> {
+    if !key.starts_with('$') {
+        return check_path_depth(key, Input::Update);
+    }
+    // Any other operand type is rejected by the operator itself.
+    if let RawBsonRef::Document(operand) = value {
+        for entry in operand.iter() {
+            let (path, value) = entry.map_err(malformed_update)?;
+            check_path_depth(path.as_str(), Input::Update)?;
+            if let ("$rename", RawBsonRef::String(to)) = (key, value) {
+                check_path_depth(to, Input::Update)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn split_path(field: &str) -> Vec<String> {
@@ -828,13 +897,6 @@ fn binary(op: BinOp, lhs: Expression, rhs: Expression) -> Expression {
         lhs: Box::new(lhs),
         rhs: Box::new(rhs),
     }
-}
-
-/// Combine predicates with `op`, or `None` if there are none.
-fn fold(parts: Vec<Expression>, op: BinOp) -> Option<Expression> {
-    let mut it = parts.into_iter();
-    let first = it.next()?;
-    Some(it.fold(first, |acc, e| binary(op, acc, e)))
 }
 
 fn extend(conjuncts: &mut Vec<Expression>, group: Option<Expression>) {

@@ -19,6 +19,39 @@ use std::collections::BTreeSet;
 
 use bson::{RawBson, RawDocumentBuf};
 
+/// The deepest nesting a query may have, in levels.
+///
+/// Every pass over a query (validation, lowering, compiling, evaluation, even
+/// `drop`) recurses once per level, and a stack overflow aborts the process, so
+/// a front-end must reject a query for which [`Query::within_depth_limit`] is
+/// false rather than return it. The value is what the most stack-hungry pass
+/// fits in a 2 MB thread in an unoptimized build; an optimized build needs a
+/// fraction of that. The *length* of an `AND`/`OR` chain or an `IN` list isn't
+/// limited: [`Expression::chain`] nests it by the logarithm of its length.
+pub const MAX_QUERY_DEPTH: usize = 64;
+
+/// Combine `parts` pairwise with `join`, keeping their order, into a tree whose
+/// depth is the base-2 logarithm of their number. `None` if there are none.
+///
+/// Neighbours are paired from the left at every round — `((a b) (c d)) e` — so
+/// the first two parts always end up under one node. That matters for `OR`: the
+/// planner and the evaluator recognise a predicate and its array twin
+/// (`f = v OR ARRAY_CONTAINS(f, v)`) by finding them as one node's operands.
+pub fn balanced<T>(mut parts: Vec<T>, mut join: impl FnMut(T, T) -> T) -> Option<T> {
+    while parts.len() > 1 {
+        let mut round = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut rest = parts.into_iter();
+        while let Some(left) = rest.next() {
+            round.push(match rest.next() {
+                Some(right) => join(left, right),
+                None => left,
+            });
+        }
+        parts = round;
+    }
+    parts.pop()
+}
+
 /// A literal scalar value as written in the source.
 ///
 /// Kept distinct from `bson::Bson` so the AST stays `PartialEq` and free of
@@ -130,7 +163,101 @@ pub enum SubqueryKind {
     Array,
 }
 
+/// What [`Expression::shape`] measures: the levels an expression nests, and the
+/// subqueries it contains (not counting those inside another subquery).
+#[derive(Default)]
+struct Shape {
+    levels: usize,
+    subqueries: usize,
+}
+
 impl Expression {
+    /// Chain `parts` with `op` (`AND` or `OR`), or `None` if there are none.
+    ///
+    /// Both operators are associative, undefined operands included, and
+    /// short-circuit left to right, so the grouping doesn't change the result.
+    /// The tree is [`balanced`], which keeps a long chain shallow enough for the
+    /// recursive passes. Don't use it for an operator that isn't associative.
+    pub fn chain(op: BinOp, parts: Vec<Expression>) -> Option<Expression> {
+        balanced(parts, |lhs, rhs| Expression::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+    }
+
+    /// Whether this expression nests at most [`MAX_QUERY_DEPTH`] levels. Itself
+    /// recurses no deeper than that.
+    pub fn within_depth_limit(&self) -> bool {
+        self.shape(MAX_QUERY_DEPTH).is_some()
+    }
+
+    /// The number of nodes in this expression, subqueries included.
+    pub fn node_count(&self) -> usize {
+        let mut count = 1;
+        self.for_each_child(&mut |child| count += child.node_count());
+        count
+    }
+
+    /// The [`Shape`] of this expression, or `None` if it nests more than
+    /// `budget` levels.
+    fn shape(&self, budget: usize) -> Option<Shape> {
+        let below = budget.checked_sub(1)?;
+        if let Expression::Subquery { query, .. } = self {
+            // Two levels: each query pass is a function of its own between the
+            // outer expression and the inner ones.
+            let levels = query.levels(below.checked_sub(1)?)? + 2;
+            return Some(Shape {
+                levels,
+                subqueries: 1,
+            });
+        }
+        let mut children = Some(Shape::default());
+        self.for_each_child(&mut |child| {
+            children = children.take().and_then(|seen| {
+                let shape = child.shape(below)?;
+                Some(Shape {
+                    levels: seen.levels.max(shape.levels),
+                    subqueries: seen.subqueries + shape.subqueries,
+                })
+            });
+        });
+        children.map(|c| Shape {
+            levels: c.levels + 1,
+            subqueries: c.subqueries,
+        })
+    }
+
+    /// Call `f` on each direct sub-expression (for a subquery, on each of its
+    /// clauses' expressions).
+    fn for_each_child(&self, f: &mut dyn FnMut(&Expression)) {
+        match self {
+            Expression::Literal(_)
+            | Expression::Value(_)
+            | Expression::Identifier(_)
+            | Expression::Parameter(_) => {}
+            Expression::Member { base, .. } | Expression::PathGet { base, .. } => f(base),
+            Expression::Index { base, index } => {
+                f(base);
+                f(index);
+            }
+            Expression::Unary { expr, .. } => f(expr),
+            Expression::Binary { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            Expression::MultikeyEq { base, value, .. } => {
+                f(base);
+                f(value);
+            }
+            Expression::Function { args, .. }
+            | Expression::Udf { args, .. }
+            | Expression::Array(args) => args.iter().for_each(f),
+            Expression::Object(fields) => fields.iter().for_each(|(_, e)| f(e)),
+            Expression::Subquery { query, .. } => query.for_each_expr(f),
+        }
+    }
+
     /// Add the names of every `@parameter` referenced in this expression
     /// (recursively, without the leading `@`) to `out`.
     pub fn collect_parameters<'a>(&'a self, out: &mut BTreeSet<&'a str>) {
@@ -265,6 +392,64 @@ pub struct Query {
 }
 
 impl Query {
+    /// Whether this query nests at most [`MAX_QUERY_DEPTH`] levels, counting
+    /// what its plan nests as well: each `JOIN` and each subquery is an operator
+    /// wrapped around the ones before it. Itself recurses no deeper than that.
+    pub fn within_depth_limit(&self) -> bool {
+        self.levels(MAX_QUERY_DEPTH).is_some()
+    }
+
+    /// The levels this query nests, or `None` if more than `budget`.
+    fn levels(&self, budget: usize) -> Option<usize> {
+        let mut deepest = 0;
+        let mut operators = 0;
+        if let Some(from) = &self.from {
+            operators += from.joins.len();
+            if let FromSource::Subroot { path, .. } = &from.source {
+                // Lowered to the member chain `base.p1.p2…`.
+                deepest = path.len() + 1;
+            }
+        }
+        let mut within = true;
+        self.for_each_expr(&mut |expr| {
+            if !within {
+                return;
+            }
+            match expr.shape(budget) {
+                Some(shape) => {
+                    deepest = deepest.max(shape.levels);
+                    operators += shape.subqueries;
+                }
+                None => within = false,
+            }
+        });
+        if matches!(self.select, SelectClause::Projections(_)) {
+            // Lowered to one object literal around the projected expressions.
+            deepest += 1;
+        }
+        let levels = deepest + operators;
+        (within && levels <= budget).then_some(levels)
+    }
+
+    /// Call `f` on the top-level expression(s) of every clause.
+    fn for_each_expr(&self, f: &mut dyn FnMut(&Expression)) {
+        match &self.select {
+            SelectClause::Value(e) => f(e),
+            SelectClause::Star => {}
+            SelectClause::Projections(items) => items.iter().for_each(|it| f(&it.expr)),
+        }
+        if let Some(from) = &self.from {
+            if let FromSource::Array { array, .. } = &from.source {
+                f(array);
+            }
+            from.joins.iter().for_each(|join| f(&join.array));
+        }
+        self.filter.iter().for_each(&mut *f);
+        self.group_by.iter().for_each(&mut *f);
+        self.having.iter().for_each(&mut *f);
+        self.order_by.iter().for_each(|item| f(&item.expr));
+    }
+
     /// The names of every `@parameter` referenced anywhere in the query — the
     /// projection, `JOIN … IN`/`FROM … IN` array expressions, `WHERE`,
     /// `GROUP BY`, `HAVING`, `ORDER BY`, and any nested subqueries — with the
@@ -514,6 +699,85 @@ mod tests {
 
     fn param(n: &str) -> Expression {
         Expression::Parameter(n.into())
+    }
+
+    /// An expression of exactly `n` levels.
+    fn nested(n: usize) -> Expression {
+        (1..n).fold(param("p"), |e, _| Expression::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(e),
+        })
+    }
+
+    fn select(expr: Expression) -> Query {
+        Query {
+            select: SelectClause::Value(expr),
+            distinct: false,
+            from: None,
+            filter: None,
+            group_by: vec![],
+            having: None,
+            order_by: vec![],
+            offset: None,
+            limit: None,
+        }
+    }
+
+    #[test]
+    fn balanced_keeps_order_and_pairs_the_first_two() {
+        let group = |n: usize| {
+            let parts = (0..n).map(|i| i.to_string()).collect();
+            balanced(parts, |a, b| format!("({a} {b})"))
+        };
+        assert_eq!(group(0), None);
+        assert_eq!(group(1).as_deref(), Some("0"));
+        assert_eq!(group(2).as_deref(), Some("(0 1)"));
+        assert_eq!(group(3).as_deref(), Some("((0 1) 2)"));
+        assert_eq!(group(5).as_deref(), Some("(((0 1) (2 3)) 4)"));
+    }
+
+    #[test]
+    fn a_chain_nests_by_the_logarithm_of_its_length() {
+        let parts = (0..20_000).map(|_| param("p")).collect();
+        let shape = Expression::chain(BinOp::Or, parts)
+            .and_then(|e| e.shape(MAX_QUERY_DEPTH))
+            .unwrap();
+        assert_eq!(shape.levels, 16); // 15 levels of OR, then the leaf
+    }
+
+    #[test]
+    fn depth_limit_is_exact() {
+        assert!(nested(MAX_QUERY_DEPTH).within_depth_limit());
+        assert!(!nested(MAX_QUERY_DEPTH + 1).within_depth_limit());
+        assert!(select(nested(MAX_QUERY_DEPTH)).within_depth_limit());
+        assert!(!select(nested(MAX_QUERY_DEPTH + 1)).within_depth_limit());
+    }
+
+    /// Joins and subqueries stack plan operators, so they add up instead of
+    /// taking the deepest one.
+    #[test]
+    fn depth_counts_joins_and_subqueries() {
+        let sub = |e| Expression::Subquery {
+            query: Box::new(select(e)),
+            kind: SubqueryKind::Scalar,
+        };
+        // Two levels for the subquery, one for its leaf, one operator.
+        assert_eq!(select(sub(param("p"))).levels(MAX_QUERY_DEPTH), Some(4));
+        let siblings = |n| select(Expression::Array((0..n).map(|_| sub(param("p"))).collect()));
+        assert_eq!(siblings(3).levels(MAX_QUERY_DEPTH), Some(1 + 3 + 3));
+        assert!(!siblings(MAX_QUERY_DEPTH).within_depth_limit());
+
+        let mut joined = select(param("p"));
+        joined.from = Some(FromClause {
+            source: FromSource::ImplicitContainer { alias: "c".into() },
+            joins: (0..MAX_QUERY_DEPTH)
+                .map(|_| Join {
+                    alias: "j".into(),
+                    array: param("p"),
+                })
+                .collect(),
+        });
+        assert!(!joined.within_depth_limit());
     }
 
     #[test]
