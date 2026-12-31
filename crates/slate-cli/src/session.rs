@@ -354,7 +354,7 @@ impl<S: BackupStore> Session<S> {
         // so the result reads like a query (and gets a row count).
         let rows = values
             .into_iter()
-            .map(|v| Bson::try_from(v).map_err(es).map(format::render_bson))
+            .map(format::render_value)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Output::Rows(rows))
     }

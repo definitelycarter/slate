@@ -1368,6 +1368,7 @@ dependencies = [
  "rustyline",
  "serde_json",
  "slate-db",
+ "slate-rawbson",
  "slate-sql",
  "slate-store",
  "tempfile",
@@ -1390,6 +1391,7 @@ dependencies = [
  "slate-executor",
  "slate-planner",
  "slate-query",
+ "slate-rawbson",
  "slate-sql",
  "slate-store",
  "slate-trigger",
@@ -1465,6 +1467,7 @@ dependencies = [
  "regex",
  "serde",
  "slate-ast",
+ "slate-rawbson",
 ]
 
 [[package]]
@@ -1520,6 +1523,7 @@ version = "0.1.0"
 dependencies = [
  "bson",
  "slate-db",
+ "slate-rawbson",
  "slate-store",
  "uniffi",
 ]
@@ -1548,6 +1552,7 @@ dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "slate-db",
+ "slate-rawbson",
  "slate-store",
  "wasm-bindgen",
  "wasm-bindgen-test",

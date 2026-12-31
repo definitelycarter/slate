@@ -60,8 +60,8 @@ pub(crate) fn update_plan<F: Serialize, U: Serialize, S: Store>(
     one: bool,
     txn: &Transaction<'_, S>,
 ) -> Result<slate_planner::Plan, DbError> {
-    let filter_raw = bson::serialize_to_raw_document_buf(filter)?;
-    let update_raw = bson::serialize_to_raw_document_buf(update)?;
+    let filter_raw = crate::serialize::filter(filter)?;
+    let update_raw = crate::serialize::update(update)?;
     let assignments = slate_query::update_to_assignments(&update_raw)?;
     let query = super::exec::write_query(&filter_raw, one.then_some(1))?;
     let ctx = super::exec::write_context(
@@ -84,7 +84,7 @@ pub(crate) fn delete_plan<F: Serialize, S: Store>(
     one: bool,
     txn: &Transaction<'_, S>,
 ) -> Result<slate_planner::Plan, DbError> {
-    let filter_raw = bson::serialize_to_raw_document_buf(filter)?;
+    let filter_raw = crate::serialize::filter(filter)?;
     let query = super::exec::write_query(&filter_raw, one.then_some(1))?;
     let ctx = super::exec::write_context(
         txn,
@@ -106,8 +106,8 @@ pub(crate) fn replace_plan<F: Serialize, R: Serialize, S: Store>(
     replacement: &R,
     txn: &Transaction<'_, S>,
 ) -> Result<slate_planner::Plan, DbError> {
-    let filter_raw = bson::serialize_to_raw_document_buf(filter)?;
-    let replacement = bson::serialize_to_raw_document_buf(replacement)?;
+    let filter_raw = crate::serialize::filter(filter)?;
+    let replacement = crate::serialize::document(replacement)?;
     // Replace targets a single document, mirroring v1's `replace_one`.
     let query = super::exec::write_query(&filter_raw, Some(1))?;
     let ctx = super::exec::write_context(
@@ -571,11 +571,7 @@ impl<D: Serialize> UpsertBuilder<'_, D> {
 /// `Insert`/`Upsert` statements take.
 fn serialize_docs<D: Serialize>(docs: &[D]) -> Result<Vec<RawBson>, DbError> {
     docs.iter()
-        .map(|doc| {
-            bson::serialize_to_raw_document_buf(doc)
-                .map(RawBson::Document)
-                .map_err(DbError::from)
-        })
+        .map(|doc| crate::serialize::document(doc).map(RawBson::Document))
         .collect()
 }
 

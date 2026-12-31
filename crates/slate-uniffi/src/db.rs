@@ -61,9 +61,13 @@ impl SlateDatabase {
     fn parse_options(options: Option<Vec<u8>>) -> Result<FindOptions, SlateError> {
         match options {
             Some(bytes) => {
-                bson::deserialize_from_slice(&bytes).map_err(|e| SlateError::InvalidQuery {
-                    message: e.to_string(),
-                })
+                let invalid = |message| SlateError::InvalidQuery { message };
+                let raw =
+                    bson::RawDocument::from_bytes(&bytes).map_err(|e| invalid(e.to_string()))?;
+                // Deserializing recurses, even through fields it ignores.
+                slate_rawbson::check_depth(raw)
+                    .map_err(|e| invalid(format!("find options are {e}")))?;
+                bson::deserialize_from_slice(&bytes).map_err(|e| invalid(e.to_string()))
             }
             None => Ok(FindOptions::default()),
         }
@@ -459,6 +463,32 @@ mod tests {
                 "len {len}: {err:?}"
             );
             assert!(db.find_one("c".into(), nested_len(len)).is_err());
+        }
+    }
+
+    /// A document nested `levels` levels.
+    fn nested(levels: i32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for inner in (1..levels).rev() {
+            bytes.extend((5 + 8 * inner).to_le_bytes());
+            bytes.extend(*b"\x03a\0");
+        }
+        bytes.extend(5_i32.to_le_bytes());
+        bytes.extend((0..levels).map(|_| 0));
+        bytes
+    }
+
+    #[test]
+    fn too_deep_input_throws() {
+        let db = db_with_index();
+        db.insert_one("c".into(), nested(100)).unwrap();
+        for levels in [101, 20_000] {
+            let err = db.insert_one("c".into(), nested(levels)).unwrap_err();
+            assert!(matches!(err, SlateError::Serialization { .. }), "{err:?}");
+            // Options are deserialized, which recurses even into unknown fields.
+            let all = rawdoc! {}.into_bytes();
+            let err = db.find("c".into(), all, Some(nested(levels))).unwrap_err();
+            assert!(matches!(err, SlateError::InvalidQuery { .. }), "{err:?}");
         }
     }
 

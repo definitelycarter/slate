@@ -15,6 +15,7 @@ redb = ["slate-store/redb"]
 
 [dependencies]
 slate-db = { path = "../slate-db" }
+slate-rawbson = { path = "../slate-rawbson" }
 slate-sql = { path = "../slate-sql" }
 slate-store = { path = "../slate-store", default-features = false }
 bson = { workspace = true, features = ["serde_json-1"] }

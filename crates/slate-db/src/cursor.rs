@@ -4,9 +4,11 @@ use bson::RawDocumentBuf;
 use serde::de::DeserializeOwned;
 use slate_engine::KvEngine;
 use slate_executor::ExecEnv;
+use slate_rawbson::to_bson;
 use slate_store::Store;
 
 use crate::error::DbError;
+use crate::serialize::from_raw;
 
 type KvTxn<'a, S> = <KvEngine<S> as slate_engine::Engine>::Txn<'a>;
 
@@ -102,9 +104,7 @@ impl<T: DeserializeOwned> Iterator for CursorIter<'_, T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let raw = self.inner.next()?;
-        Some(
-            raw.and_then(|buf| bson::deserialize_from_slice(buf.as_bytes()).map_err(DbError::from)),
-        )
+        Some(raw.and_then(|buf| from_raw(&buf)))
     }
 }
 
@@ -164,7 +164,7 @@ impl<T: DeserializeOwned> Iterator for ValuesIter<'_, T> {
     fn next(&mut self) -> Option<Self::Item> {
         let raw = self.inner.next()?;
         Some(raw.and_then(|value| {
-            let bson = bson::Bson::try_from(value.as_raw_bson_ref()).map_err(DbError::from)?;
+            let bson = to_bson(value.as_raw_bson_ref()).map_err(DbError::from)?;
             bson::deserialize_from_bson(bson).map_err(DbError::from)
         }))
     }

@@ -251,6 +251,10 @@ nested more than 64 levels deep is refused with `DbError::InvalidQuery` before i
 is planned. This isn't configurable, and the length of a list or an `AND`/`OR`
 chain doesn't count towards it; see
 [Querying → Query size and nesting](./querying.md#query-size-and-nesting).
+Data has its own limit of 100 levels, checked on every write, parameter and decode;
+`slate-rawbson` owns the check, and `slate-db` counts levels while it serializes an
+owned input, before there are bytes to check. See
+[Querying → Document depth](./querying.md#document-depth).
 
 **Configuration.** Set a database-wide default with
 `DatabaseBuilder::with_limits(QueryLimits { … })`, or the field-at-a-time

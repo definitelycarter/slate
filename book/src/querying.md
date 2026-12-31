@@ -131,6 +131,20 @@ The *length* of a query isn't limited: an `IN`/`$in`/`$nin` list or an `AND`/`OR
 
 `??`, `IN` and `BETWEEN` repeat their left operand internally, so nesting them on that side (`((a ?? b) ?? c) ?? …`) grows the query exponentially. That fails with `DbError::InvalidQuery` too, before it can exhaust memory.
 
+### Document depth
+
+A document or value may nest at most 100 levels (`slate_db::MAX_DATA_DEPTH`), the same as MongoDB. Each document, array and JavaScript scope is one level, the outermost included, so `{ a: [1] }` is two. As with queries, anything deeper is a normal error instead of a stack overflow that aborts the process:
+
+- **Documents** to insert, upsert, merge, replace with or import, those a trigger writes, and the result of an update fail with `DbError::InvalidDocument`. Validators and triggers never see a new document that is too deep.
+- **Update values and SQL parameters** fail with `DbError::InvalidQuery`. So do a filter that is too deep and a UDF's result.
+
+A store written before this limit existed may hold deeper documents. They stay readable with `iter_raw`, and can be deleted, replaced, or brought back under the limit by `$unset` on a top-level field. Whatever has to decode, compare or group by the deep value returns an error: typed reads (`iter::<T>`), `DISTINCT`, `GROUP BY`, `ORDER BY`, comparisons, functions, and updates that use a dotted path. An update that would leave the document too deep is refused as well.
+
+Two limits remain outside Slate's control, both in the `bson` crate:
+
+- **Debug builds use far more stack.** Reading a document as `bson::Document` takes about 26 KB of stack per level unoptimized (2.5 KB optimized), so on a 2 MB thread a debug build can still overflow at roughly 75 levels. Use `iter_raw`, a larger stack, or an optimized build for documents that deep.
+- **Dropping** an owned `bson::Document` nested thousands of levels can itself overflow. Pass untrusted input as raw BSON (`RawDocumentBuf`), which never recurses.
+
 ### Numbers and comparison
 
 slate compares and orders all numbers — `Int32`, `Int64`, `Double`, and `Decimal128` (`$numberDecimal`) — as `f64`, matching Cosmos's single JSON number model. Arithmetic is not all `f64`: integer arithmetic stays an integer (`Int64`), and arithmetic involving a double or decimal yields a double. A stored decimal is therefore fully queryable: `SELECT c.price`, `WHERE c.price > 100`, `ORDER BY c.price`, and aggregates all work. One gap: an index on a field holding a `Decimal128` currently misses those documents, so an indexed query doesn't return them ([#65](https://github.com/definitelycarter/slate/issues/65)). The contract:

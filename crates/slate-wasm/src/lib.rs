@@ -16,7 +16,34 @@ fn to_js_err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
+/// Whether `val` nests at most `levels` levels of objects and arrays.
+fn js_within(val: &JsValue, levels: usize) -> bool {
+    let Some(object) = val.dyn_ref::<js_sys::Object>() else {
+        return true;
+    };
+    // Bytes convert whole; listing them as properties would be slow.
+    if js_sys::ArrayBuffer::is_view(val) {
+        return true;
+    }
+    let Some(inner) = levels.checked_sub(1) else {
+        return false;
+    };
+    let children = match val.dyn_ref::<js_sys::Map>() {
+        // A map converts like an object, but its entries aren't properties.
+        Some(map) => js_sys::Array::from(&map.values()),
+        None => js_sys::Object::values(object),
+    };
+    children.iter().all(|child| js_within(&child, inner))
+}
+
 fn js_to_doc(val: JsValue) -> Result<Document, JsError> {
+    // Conversion recurses once per level, so it must not start on a value deep
+    // enough to overflow the stack. This also stops at a cyclic object. A filter
+    // nests two levels per `$and`, so allow twice the data limit here; data that
+    // is too deep is refused when it is written.
+    if !js_within(&val, 2 * slate_rawbson::MAX_DATA_DEPTH) {
+        return Err(to_js_err("value is nested too deep"));
+    }
     serde_wasm_bindgen::from_value(val).map_err(to_js_err)
 }
 
@@ -26,7 +53,7 @@ fn js_to_raw(val: JsValue) -> Result<RawDocumentBuf, JsError> {
 }
 
 fn raw_to_js(raw: RawDocumentBuf) -> Result<JsValue, JsError> {
-    let doc: Document = bson::deserialize_from_slice(raw.as_bytes()).map_err(to_js_err)?;
+    let doc = slate_rawbson::to_document(&raw).map_err(to_js_err)?;
     serde::Serialize::serialize(&doc, &SERIALIZER).map_err(to_js_err)
 }
 
@@ -37,7 +64,7 @@ fn raw_to_js(raw: RawDocumentBuf) -> Result<JsValue, JsError> {
 /// strings — so query rows are converted at the BSON value level rather than as
 /// documents.
 fn value_to_js(value: bson::RawBson) -> Result<JsValue, DbError> {
-    let bson = bson::Bson::try_from(value.as_raw_bson_ref())?;
+    let bson = slate_rawbson::to_bson(value.as_raw_bson_ref())?;
     serde::Serialize::serialize(&bson, &SERIALIZER)
         .map_err(|e| DbError::Serialization(e.to_string()))
 }

@@ -211,7 +211,7 @@ impl<P: Serialize> QueryBuilder<'_, P> {
     /// Serialize the bound parameters (if any) once, for the terminals below.
     fn params_raw(&self) -> Result<Option<RawDocumentBuf>, DbError> {
         match &self.params {
-            Some(p) => Ok(Some(bson::serialize_to_raw_document_buf(p)?)),
+            Some(p) => Ok(Some(crate::serialize::params(p)?)),
             None => Ok(None),
         }
     }

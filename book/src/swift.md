@@ -276,6 +276,10 @@ scalar) throws `SlateError.TypeMismatch` and leaves the document unchanged. An
 `$inc` whose sum doesn't fit a 64-bit integer throws `SlateError.NumericOverflow`
 and leaves the document unchanged too.
 
+A document nested more than 100 levels deep throws `SlateError.Serialization`,
+and an update value that deep throws `SlateError.InvalidQuery`; see
+[Querying → Document depth](./querying.md#document-depth).
+
 `open(path:)` on a store written by a newer Slate, whose on-disk format this
 build doesn't support, throws `SlateError.UnsupportedFormatVersion` and leaves
 the store untouched; the message names the format and both versions. Open it

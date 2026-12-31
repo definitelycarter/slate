@@ -20,6 +20,7 @@ use std::fmt::Display;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use slate_engine::EngineError;
 use slate_validator::{Validator, ValidatorBag, ValidatorCtx, Verdict};
 
 use crate::ExecError;
@@ -54,11 +55,21 @@ where
         .collect()
 }
 
+/// Refuse a document that is too deep to store, with the error storing it gives.
+pub(crate) fn check_depth(doc: &bson::RawDocument) -> Result<(), ExecError> {
+    slate_rawbson::check_depth(doc)
+        .map_err(|e| ExecError::Engine(EngineError::InvalidDocument(e.to_string())))
+}
+
 /// Run each validator on `doc`, stopping at the first that does not accept it.
+/// A document that is too deep never reaches one.
 pub(crate) fn check<N: Display>(
     validators: &[ResolvedValidator<N>],
     doc: &bson::RawDocument,
 ) -> Result<(), ExecError> {
+    if !validators.is_empty() {
+        check_depth(doc)?;
+    }
     let ctx = ValidatorCtx::new(doc);
 
     for (name, validator) in validators {

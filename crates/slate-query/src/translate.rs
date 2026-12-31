@@ -15,6 +15,7 @@ use slate_ast::{
     Assignment, BinOp, Expression, FromClause, FromSource, Literal, MAX_QUERY_DEPTH, OrderByItem,
     Query, SelectClause, SortDirection, UnaryOp, UpdateOp,
 };
+use slate_rawbson::to_bson;
 
 use crate::error::{Input, Result, TranslateError};
 use crate::{FindOptions, SortDirection as FindSort};
@@ -648,7 +649,7 @@ fn undefined() -> Expression {
 /// Any scalar/document/array operand as an `Expression::Value` (unlike a filter
 /// `literal`, an update value may be a whole document or array).
 fn value_expr(value: RawBsonRef) -> Result<Expression> {
-    let b = bson::Bson::try_from(value).map_err(|e| {
+    let b = to_bson(value).map_err(|e| {
         TranslateError::Malformed(Input::Update, format!("could not read update value: {e}"))
     })?;
     Ok(Expression::Value(b))
@@ -885,7 +886,7 @@ fn literal(value: RawBsonRef) -> Result<Expression> {
             format!("non-scalar literal of type {:?}", value.element_type()),
         ));
     }
-    let b = bson::Bson::try_from(value).map_err(|e| {
+    let b = to_bson(value).map_err(|e| {
         TranslateError::Malformed(Input::Filter, format!("could not read filter value: {e}"))
     })?;
     Ok(Expression::Value(b))

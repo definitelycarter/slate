@@ -13,6 +13,12 @@ use bson::raw::{
 };
 use bson::spec::{BinarySubtype, ElementType};
 
+mod depth;
+pub use depth::{
+    DecodeError, MAX_DATA_DEPTH, TooDeep, check_bson_depth, check_depth, check_value_depth,
+    to_bson, to_document,
+};
+
 mod merge;
 pub use merge::{RawMergeError, raw_merge};
 
