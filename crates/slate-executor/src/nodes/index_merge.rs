@@ -1,13 +1,14 @@
 //! The `IndexMerge` node — combine two ID streams by AND (intersection) or OR
 //! (union), deduplicating by document identity.
 //!
-//! A *blocking, binary* transform: `Or` buffers both sides; `And` buffers the
-//! right side into an ID set, then filters the left. Identity is the document's
-//! primary key (for documents) or the value itself (for bare IDs from an
-//! `IndexScan`), compared exactly: the same bytes of the same BSON type, so `1`
-//! and `1.0` name two documents. A hash only picks the bucket; it never decides
-//! that two IDs are the same.
+//! A *blocking, binary* transform: both sides are buffered. `Or` keeps the first
+//! row with each ID; `And` keeps the left rows whose ID is on the right.
+//! Identity is the document's primary key (for documents) or the value itself
+//! (for bare IDs from an `IndexScan`), compared exactly: the same bytes of the
+//! same BSON type, so `1` and `1.0` name two documents. A hash only picks the
+//! bucket; it never decides that two IDs are the same.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
@@ -44,7 +45,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
             let mut keep = Vec::with_capacity(left.len() + right.len());
             for row in left.iter().chain(&right) {
                 keep.push(match row_id(row, pk_path)? {
-                    Some(id) => seen.insert(DocId::Borrowed(id)),
+                    Some(id) => seen.insert(DocId(id)),
                     None => true,
                 });
             }
@@ -55,18 +56,22 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
             ))
         }
         LogicalOp::And => {
-            let mut right_ids = HashSet::new();
+            let mut ids = Vec::new();
             for item in right {
-                let row = item?;
-                if let Some(id) = into_id(row, pk_path)? {
-                    right_ids.insert(DocId::Owned(id));
+                if let Some(id) = into_id(item?, pk_path)? {
+                    ids.push(id);
                 }
-                budget::check_cap(right_ids.len(), cap, "IndexMerge")?;
+                budget::check_cap(ids.len(), cap, "IndexMerge")?;
             }
+            // Built once the size is known, so it never grows: growing hashes
+            // every id again. It points at the ids in the buffer, because an id
+            // is seven times the size of a pointer and a set has empty slots.
+            let mut right_ids = HashSet::with_capacity(ids.len());
+            right_ids.extend(ids.iter().map(BufferedId));
             let mut merged = Vec::new();
             for row in collect_capped(left, cap)? {
-                if let Some(id) = row_id(&row, pk_path)?
-                    && right_ids.contains(&DocId::Borrowed(id))
+                if let Some(id) = whole_id(&row, pk_path)?
+                    && right_ids.contains(&BufferedId(&id))
                 {
                     merged.push(Ok(row));
                 }
@@ -113,25 +118,27 @@ fn into_id(row: Option<RawBson>, pk_path: &str) -> Result<Option<RawBson>, ExecE
     }
 }
 
-/// A document id as a set key, equal only to the same bytes of the same BSON
-/// type. The borrowed form lets a set of owned ids be probed without copying.
-enum DocId<'a> {
-    Owned(RawBson),
-    Borrowed(RawBsonRef<'a>),
-}
-
-impl DocId<'_> {
-    fn as_ref(&self) -> RawBsonRef<'_> {
-        match self {
-            DocId::Owned(id) => id.as_raw_bson_ref(),
-            DocId::Borrowed(id) => *id,
+/// [`row_id`] as a whole value, to look up among [`BufferedId`]s. A bare ID is
+/// borrowed; only a document's pk is copied out.
+fn whole_id<'r>(
+    row: &'r Option<RawBson>,
+    pk_path: &str,
+) -> Result<Option<Cow<'r, RawBson>>, ExecError> {
+    match row {
+        Some(RawBson::Document(_)) => {
+            Ok(row_id(row, pk_path)?.map(|id| Cow::Owned(RawBson::from(id))))
         }
+        bare => Ok(bare.as_ref().map(Cow::Borrowed)),
     }
 }
 
+/// A document id as a set key, equal only to the same bytes of the same BSON
+/// type.
+struct DocId<'a>(RawBsonRef<'a>);
+
 impl PartialEq for DocId<'_> {
     fn eq(&self, other: &Self) -> bool {
-        same_bytes(self.as_ref(), other.as_ref())
+        same_bytes(self.0, other.0)
     }
 }
 
@@ -139,9 +146,8 @@ impl Eq for DocId<'_> {}
 
 impl Hash for DocId<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let id = self.as_ref();
-        state.write_u8(id.element_type() as u8);
-        match id {
+        state.write_u8(self.0.element_type() as u8);
+        match self.0 {
             RawBsonRef::String(s) => s.hash(state),
             RawBsonRef::ObjectId(oid) => oid.bytes().hash(state),
             RawBsonRef::Int32(i) => i.hash(state),
@@ -157,13 +163,40 @@ impl Hash for DocId<'_> {
     }
 }
 
+/// A [`DocId`] as a pointer to a buffered id, a fifth of the size.
+struct BufferedId<'a>(&'a RawBson);
+
+impl BufferedId<'_> {
+    fn doc_id(&self) -> DocId<'_> {
+        DocId(self.0.as_raw_bson_ref())
+    }
+}
+
+impl PartialEq for BufferedId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.doc_id() == other.doc_id()
+    }
+}
+
+impl Eq for BufferedId<'_> {}
+
+impl Hash for BufferedId<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.doc_id().hash(state);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::Executor;
+    use super::BufferedId;
     use crate::nodes::test_support::{people_ref, seeded_people};
+    use crate::nodes::values;
+    use crate::{ExecError, Executor};
     use bson::{Bson, RawBson};
     use slate_engine::Engine;
     use slate_planner::{IndexScanRange, LogicalOp, Node, Plan, ScanDirection};
+    use std::collections::HashSet;
+    use std::hash::{BuildHasherDefault, Hasher};
 
     fn eq(age: i64) -> Node {
         Node::IndexScan {
@@ -279,5 +312,91 @@ mod tests {
     #[test]
     fn and_disjoint_is_empty() {
         assert!(merge(LogicalOp::And, eq(36), eq(44)).is_empty());
+    }
+
+    /// Hashes every key to the same value.
+    #[derive(Default)]
+    struct Collide;
+
+    impl Hasher for Collide {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, _: &[u8]) {}
+    }
+
+    /// The set of buffered ids tells ids apart when every hash is the same.
+    #[test]
+    fn colliding_buffered_ids_stay_distinct() {
+        let ids = [
+            RawBson::Int32(1),
+            RawBson::Int64(1),
+            RawBson::Double(1.0),
+            RawBson::Double(0.0),
+            RawBson::Double(-0.0),
+            RawBson::Double(f64::NAN),
+            RawBson::Boolean(true),
+            RawBson::DateTime(bson::DateTime::from_millis(1)),
+            RawBson::ObjectId(bson::oid::ObjectId::from_bytes([1; 12])),
+            id("1"),
+            id("2"),
+        ];
+        for (i, one) in ids.iter().enumerate() {
+            let others = ids.iter().enumerate().filter(|(j, _)| *j != i);
+            let mut set: HashSet<_, BuildHasherDefault<Collide>> =
+                others.map(|(_, id)| BufferedId(id)).collect();
+            assert_eq!(set.len(), ids.len() - 1);
+            assert!(!set.contains(&BufferedId(one)), "{one:?}");
+            // A copy, so it is found by its contents and not its address.
+            let copy = one.clone();
+            assert!(set.insert(BufferedId(one)));
+            assert!(set.contains(&BufferedId(&copy)), "{one:?}");
+            assert!(!set.insert(BufferedId(&copy)), "{one:?}");
+        }
+    }
+
+    /// An intersection of enough ids to fill many buckets, with repeats: every
+    /// left row whose id is on the right stays, in left order.
+    #[test]
+    fn and_keeps_left_order_and_repeats() {
+        let ids = |ns: &mut dyn Iterator<Item = i32>| {
+            Node::Values(ns.map(|n| id(&format!("rec-{n}"))).collect())
+        };
+        let left = ids(&mut (0..1000).chain([600, 1]));
+        let right = ids(&mut (500..1500).chain(500..600));
+        let want: Vec<_> = (500..1000)
+            .chain([600])
+            .map(|n| id(&format!("rec-{n}")))
+            .collect();
+        assert_eq!(merge(LogicalOp::And, left, right), want);
+    }
+
+    /// Either side of either merge trips the cap at one row over it, not at it.
+    #[test]
+    fn cap_applies_to_each_side() {
+        let engine = seeded_people();
+        let txn = engine.begin(true).unwrap();
+        let rows = |n: i32| values::execute((0..n).map(RawBson::Int32).collect());
+        let run = |logical, left, right| {
+            super::execute(
+                &txn,
+                &people_ref(),
+                logical,
+                rows(left),
+                rows(right),
+                Some(3),
+            )
+            .and_then(crate::collect)
+        };
+        for logical in [LogicalOp::And, LogicalOp::Or] {
+            assert_eq!(run(logical, 3, 3).unwrap().len(), 3);
+            for (left, right) in [(4, 1), (1, 4)] {
+                let result = run(logical, left, right);
+                assert!(
+                    matches!(result, Err(ExecError::LimitExceeded(_))),
+                    "{left} and {right} rows: {result:?}"
+                );
+            }
+        }
     }
 }
