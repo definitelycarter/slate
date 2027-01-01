@@ -50,18 +50,80 @@ fn format_ticks(ticks: i128) -> Option<String> {
     Some(format!("{}.{frac:07}Z", ndt.format("%Y-%m-%dT%H:%M:%S")))
 }
 
-/// Ticks per fixed-duration `DateTimePart` (calendar parts — year/month — are
-/// handled separately). `None` for an unknown or variable-length part.
-fn fixed_part_ticks(part: &str) -> Option<i128> {
-    Some(match part {
-        "dd" => 86_400 * TICKS_PER_SEC,
-        "hh" => 3_600 * TICKS_PER_SEC,
-        "mi" => 60 * TICKS_PER_SEC,
-        "ss" => TICKS_PER_SEC,
-        "ms" => TICKS_PER_MS,
-        "mcs" => 10,
-        _ => return None,
-    })
+// ── date parts ───────────────────────────────────────────────────
+
+const NANOS_PER_TICK: i128 = 100;
+
+/// A date part, whichever of its names the query used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DatePart {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+    Nanosecond,
+}
+
+/// Every name Cosmos documents for a part. Matching ignores ASCII case.
+const PART_NAMES: [(&str, DatePart); 23] = [
+    ("year", DatePart::Year),
+    ("yyyy", DatePart::Year),
+    ("yy", DatePart::Year),
+    ("month", DatePart::Month),
+    ("mm", DatePart::Month),
+    ("m", DatePart::Month),
+    ("day", DatePart::Day),
+    ("dd", DatePart::Day),
+    ("d", DatePart::Day),
+    ("hour", DatePart::Hour),
+    ("hh", DatePart::Hour),
+    ("minute", DatePart::Minute),
+    ("mi", DatePart::Minute),
+    ("n", DatePart::Minute),
+    ("second", DatePart::Second),
+    ("ss", DatePart::Second),
+    ("s", DatePart::Second),
+    ("millisecond", DatePart::Millisecond),
+    ("ms", DatePart::Millisecond),
+    ("microsecond", DatePart::Microsecond),
+    ("mcs", DatePart::Microsecond),
+    ("nanosecond", DatePart::Nanosecond),
+    ("ns", DatePart::Nanosecond),
+];
+
+/// The date part a function argument names, or `None` if it isn't one.
+fn part_arg(v: &Value) -> Option<DatePart> {
+    let name = str_arg(v)?;
+    PART_NAMES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+        .map(|&(_, part)| part)
+}
+
+/// Ticks per whole-tick, fixed-duration part. `None` for the calendar parts
+/// (year/month vary in length) and for nanoseconds (shorter than a tick), which
+/// each caller handles itself.
+fn fixed_part_ticks(part: DatePart) -> Option<i128> {
+    match part {
+        DatePart::Year | DatePart::Month | DatePart::Nanosecond => None,
+        DatePart::Day => Some(86_400 * TICKS_PER_SEC),
+        DatePart::Hour => Some(3_600 * TICKS_PER_SEC),
+        DatePart::Minute => Some(60 * TICKS_PER_SEC),
+        DatePart::Second => Some(TICKS_PER_SEC),
+        DatePart::Millisecond => Some(TICKS_PER_MS),
+        DatePart::Microsecond => Some(10),
+    }
+}
+
+/// Nanoseconds to the nearest tick, halves away from zero, as Cosmos rounds a
+/// `DATETIMEADD` amount.
+fn round_nanos_to_ticks(nanos: i64) -> i128 {
+    let half = NANOS_PER_TICK / 2 * i128::from(nanos.signum());
+    (i128::from(nanos) + half) / NANOS_PER_TICK
 }
 
 fn dt(ticks: i128) -> Value {
@@ -136,7 +198,7 @@ pub(super) fn from_ticks(name: &str, args: Vec<Value>) -> Result<Value> {
 
 pub(super) fn part(name: &str, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 2)?;
-    let (Some(p), Some(s)) = (str_arg(&args[0]), str_arg(&args[1])) else {
+    let (Some(p), Some(s)) = (part_arg(&args[0]), str_arg(&args[1])) else {
         return Ok(Value::Undefined);
     };
     let Some(ticks) = parse_ticks(s) else {
@@ -147,16 +209,15 @@ pub(super) fn part(name: &str, args: Vec<Value>) -> Result<Value> {
     };
     let utc = ndt.and_utc();
     let v: i64 = match p {
-        "yyyy" => ndt.year() as i64,
-        "mm" => ndt.month() as i64,
-        "dd" => ndt.day() as i64,
-        "hh" => ndt.hour() as i64,
-        "mi" => ndt.minute() as i64,
-        "ss" => ndt.second() as i64,
-        "ms" => utc.timestamp_subsec_millis() as i64,
-        "mcs" => utc.timestamp_subsec_micros() as i64,
-        "ns" => utc.timestamp_subsec_nanos() as i64,
-        _ => return Ok(Value::Undefined),
+        DatePart::Year => ndt.year() as i64,
+        DatePart::Month => ndt.month() as i64,
+        DatePart::Day => ndt.day() as i64,
+        DatePart::Hour => ndt.hour() as i64,
+        DatePart::Minute => ndt.minute() as i64,
+        DatePart::Second => ndt.second() as i64,
+        DatePart::Millisecond => utc.timestamp_subsec_millis() as i64,
+        DatePart::Microsecond => utc.timestamp_subsec_micros() as i64,
+        DatePart::Nanosecond => utc.timestamp_subsec_nanos() as i64,
     };
     Ok(Value::Defined(Bson::Int64(v)))
 }
@@ -207,7 +268,7 @@ pub(super) fn from_parts(name: &str, args: Vec<Value>) -> Result<Value> {
 pub(super) fn add(name: &str, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 3)?;
     let (Some(p), Some(amount), Some(s)) =
-        (str_arg(&args[0]), int_value(&args[1]), str_arg(&args[2]))
+        (part_arg(&args[0]), int_value(&args[1]), str_arg(&args[2]))
     else {
         return Ok(Value::Undefined);
     };
@@ -216,8 +277,8 @@ pub(super) fn add(name: &str, args: Vec<Value>) -> Result<Value> {
     };
     // Year/month are calendar-aware; the rest are fixed durations on the tick line.
     if let Some(months) = match p {
-        "yyyy" => Some(amount.checked_mul(12)),
-        "mm" => Some(Some(amount)),
+        DatePart::Year => Some(amount.checked_mul(12)),
+        DatePart::Month => Some(Some(amount)),
         _ => None,
     } {
         let Some(months) = months else {
@@ -242,16 +303,18 @@ pub(super) fn add(name: &str, args: Vec<Value>) -> Result<Value> {
             None => Value::Undefined,
         });
     }
-    match fixed_part_ticks(p) {
-        Some(size) => Ok(dt(ticks + amount as i128 * size)),
-        None => Ok(Value::Undefined),
-    }
+    let delta = match fixed_part_ticks(p) {
+        Some(size) => i128::from(amount) * size,
+        // Only nanoseconds are left: year and month returned above.
+        None => round_nanos_to_ticks(amount),
+    };
+    Ok(dt(ticks + delta))
 }
 
 pub(super) fn diff(name: &str, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 3)?;
     let (Some(p), Some(start), Some(end)) =
-        (str_arg(&args[0]), str_arg(&args[1]), str_arg(&args[2]))
+        (part_arg(&args[0]), str_arg(&args[1]), str_arg(&args[2]))
     else {
         return Ok(Value::Undefined);
     };
@@ -260,12 +323,12 @@ pub(super) fn diff(name: &str, args: Vec<Value>) -> Result<Value> {
     };
     // Calendar parts compare components; fixed parts count boundaries crossed.
     let v: i128 = match p {
-        "yyyy" | "mm" => {
+        DatePart::Year | DatePart::Month => {
             let (Some(sn), Some(en)) = (ticks_to_ndt(st), ticks_to_ndt(et)) else {
                 return Ok(Value::Undefined);
             };
             let years = en.year() as i128 - sn.year() as i128;
-            if p == "yyyy" {
+            if p == DatePart::Year {
                 years
             } else {
                 years * 12 + (en.month() as i128 - sn.month() as i128)
@@ -273,17 +336,22 @@ pub(super) fn diff(name: &str, args: Vec<Value>) -> Result<Value> {
         }
         _ => match fixed_part_ticks(p) {
             Some(size) => et.div_euclid(size) - st.div_euclid(size),
-            None => return Ok(Value::Undefined),
+            // Only nanoseconds are left.
+            None => (et - st) * NANOS_PER_TICK,
         },
     };
-    Ok(Value::Defined(Bson::Int64(v as i64)))
+    // Nanoseconds pass i64 after about 292 years.
+    Ok(match i64::try_from(v) {
+        Ok(v) => Value::Defined(Bson::Int64(v)),
+        Err(_) => Value::Undefined,
+    })
 }
 
 pub(super) fn bin(name: &str, args: Vec<Value>) -> Result<Value> {
     if !(2..=4).contains(&args.len()) {
         return Err(super::arity_err(name, "2 to 4"));
     }
-    let (Some(s), Some(p)) = (str_arg(&args[0]), str_arg(&args[1])) else {
+    let (Some(s), Some(p)) = (str_arg(&args[0]), part_arg(&args[1])) else {
         return Ok(Value::Undefined);
     };
     let bin_size = match args.get(2) {
@@ -300,10 +368,19 @@ pub(super) fn bin(name: &str, args: Vec<Value>) -> Result<Value> {
         },
         None => 0, // Unix epoch
     };
-    let (Some(ticks), Some(unit)) = (parse_ticks(s), fixed_part_ticks(p)) else {
+    let Some(ticks) = parse_ticks(s) else {
         return Ok(Value::Undefined);
     };
-    let size = unit * bin_size;
+    let size = match p {
+        DatePart::Year | DatePart::Month => None,
+        // Cosmos drops the part of a bin that is smaller than a tick, and
+        // rejects a bin with nothing left.
+        DatePart::Nanosecond => Some(bin_size / NANOS_PER_TICK).filter(|&size| size > 0),
+        _ => fixed_part_ticks(p).map(|unit| unit * bin_size),
+    };
+    let Some(size) = size else {
+        return Ok(Value::Undefined);
+    };
     let binned = origin + (ticks - origin).div_euclid(size) * size;
     Ok(dt(binned))
 }
@@ -441,6 +518,243 @@ mod tests {
             )),
             "2021-01-08T15:00:00.0000000Z"
         );
+    }
+
+    /// Every documented name, grouped by part.
+    const NAMES: [&[&str]; 9] = [
+        &["year", "yyyy", "yy"],
+        &["month", "mm", "m"],
+        &["day", "dd", "d"],
+        &["hour", "hh"],
+        &["minute", "mi", "n"],
+        &["second", "ss", "s"],
+        &["millisecond", "ms"],
+        &["microsecond", "mcs"],
+        &["nanosecond", "ns"],
+    ];
+
+    /// Check `run(name)` against each part's expected value (`None` for
+    /// undefined), for every name in lower and upper case.
+    fn assert_every_name(
+        run: impl Fn(&str) -> crate::value::Value,
+        expected: [Option<crate::value::Value>; 9],
+    ) {
+        for (names, want) in NAMES.iter().zip(expected) {
+            let want = want.unwrap_or(crate::value::Value::Undefined);
+            for name in *names {
+                assert_eq!(run(name), want, "{name}");
+                let upper = name.to_uppercase();
+                assert_eq!(run(&upper), want, "{upper}");
+            }
+        }
+        // `h`, `week` and the plurals are not Cosmos names.
+        for name in ["h", "week", "years", " yyyy", "", "bogus"] {
+            assert!(run(name).is_undefined(), "{name:?}");
+        }
+    }
+
+    // The expected values below are the Cosmos emulator's results, unless a test
+    // says otherwise.
+
+    #[test]
+    fn part_accepts_every_name() {
+        assert_every_name(
+            |p| {
+                call(
+                    "DATETIMEPART",
+                    vec![def(p), def("2016-05-29T08:30:12.1301617Z")],
+                )
+                .unwrap()
+            },
+            [2016_i64, 5, 29, 8, 30, 12, 130, 130161, 130161700].map(|v| Some(def(v))),
+        );
+    }
+
+    #[test]
+    fn add_accepts_every_name() {
+        assert_every_name(
+            |p| add(p, 1, "2016-05-29T08:30:12.1301617Z"),
+            [
+                "2017-05-29T08:30:12.1301617Z",
+                "2016-06-29T08:30:12.1301617Z",
+                "2016-05-30T08:30:12.1301617Z",
+                "2016-05-29T09:30:12.1301617Z",
+                "2016-05-29T08:31:12.1301617Z",
+                "2016-05-29T08:30:13.1301617Z",
+                "2016-05-29T08:30:12.1311617Z",
+                "2016-05-29T08:30:12.1301627Z",
+                "2016-05-29T08:30:12.1301617Z",
+            ]
+            .map(|v| Some(def(v))),
+        );
+    }
+
+    #[test]
+    fn diff_accepts_every_name() {
+        assert_every_name(
+            |p| {
+                diff(
+                    p,
+                    "2016-05-29T08:30:12.1301617Z",
+                    "2018-07-30T10:45:50.2345678Z",
+                )
+            },
+            [
+                2_i64,
+                26,
+                792,
+                19010,
+                1140615,
+                68436938,
+                68436938104,
+                68436938104406,
+                68436938104406100,
+            ]
+            .map(|v| Some(def(v))),
+        );
+    }
+
+    #[test]
+    fn bin_accepts_every_fixed_length_name() {
+        // 100, so that the nanosecond bin is one whole tick.
+        assert_every_name(
+            |p| bin("2020-01-01T00:00:00.1234567Z", p, 100, None),
+            [
+                None,
+                None,
+                Some("2019-10-31T00:00:00.0000000Z"),
+                Some("2019-12-28T08:00:00.0000000Z"),
+                Some("2019-12-31T22:40:00.0000000Z"),
+                Some("2020-01-01T00:00:00.0000000Z"),
+                Some("2020-01-01T00:00:00.1000000Z"),
+                Some("2020-01-01T00:00:00.1234000Z"),
+                Some("2020-01-01T00:00:00.1234567Z"),
+            ]
+            .map(|v| v.map(def)),
+        );
+    }
+
+    fn add(part: &str, n: i64, date: &str) -> crate::value::Value {
+        call("DATETIMEADD", vec![def(part), def(n), def(date)]).unwrap()
+    }
+
+    fn diff(part: &str, start: &str, end: &str) -> crate::value::Value {
+        call("DATETIMEDIFF", vec![def(part), def(start), def(end)]).unwrap()
+    }
+
+    fn bin(date: &str, part: &str, size: i64, origin: Option<&str>) -> crate::value::Value {
+        let mut args = vec![def(date), def(part), def(size)];
+        args.extend(origin.map(def));
+        call("DATETIMEBIN", args).unwrap()
+    }
+
+    #[test]
+    fn add_nanoseconds_rounds_to_the_nearest_tick() {
+        // (amount, last digit), starting from a last digit of 5.
+        for (n, digit) in [
+            (0, 5),
+            (5, 5),
+            (49, 5),
+            (50, 6),
+            (99, 6),
+            (149, 6),
+            (150, 7),
+            (250, 8),
+            (-1, 5),
+            (-49, 5),
+            (-50, 4),
+            (-150, 3),
+            (-250, 2),
+        ] {
+            for year in [1960, 2020] {
+                assert_eq!(
+                    add("ns", n, &format!("{year}-01-01T00:00:00.0000005Z")),
+                    def(format!("{year}-01-01T00:00:00.000000{digit}Z").as_str()),
+                    "{year}: {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_nanoseconds_counts_whole_ticks() {
+        let start = "2020-01-01T00:00:00.0000005Z";
+        for (end, want) in [
+            (start, 0_i64),
+            ("2020-01-01T00:00:00.0000006Z", 100),
+            ("2020-01-01T00:00:00.0000004Z", -100),
+            ("2312-01-01T00:00:00.0000000Z", 9214559999999999500),
+        ] {
+            assert_eq!(diff("ns", start, end), def(want), "{end}");
+        }
+    }
+
+    #[test]
+    fn bin_nanoseconds_floors_the_size_to_whole_ticks() {
+        let date = "2020-01-01T00:00:00.1234567Z";
+        for (size, want) in [
+            (100, "2020-01-01T00:00:00.1234567Z"),
+            (199, "2020-01-01T00:00:00.1234567Z"),
+            (200, "2020-01-01T00:00:00.1234566Z"),
+            (299, "2020-01-01T00:00:00.1234566Z"),
+            (500, "2020-01-01T00:00:00.1234565Z"),
+            (1050, "2020-01-01T00:00:00.1234560Z"),
+        ] {
+            assert_eq!(bin(date, "ns", size, None), def(want), "{size}");
+        }
+        for size in [1, 50, 99] {
+            assert!(bin(date, "ns", size, None).is_undefined(), "{size}");
+        }
+        // The default size is 1, less than a tick.
+        assert!(
+            call("DATETIMEBIN", vec![def(date), def("ns")])
+                .unwrap()
+                .is_undefined()
+        );
+        assert_eq!(
+            bin(date, "ns", 750, Some("2020-01-01T00:00:00.0000000Z")),
+            def("2020-01-01T00:00:00.1234562Z")
+        );
+        assert_eq!(
+            bin("1960-01-01T00:00:00.1234567Z", "ns", 300, None),
+            def("1960-01-01T00:00:00.1234566Z")
+        );
+    }
+
+    #[test]
+    fn nanoseconds_at_the_i64_extremes() {
+        let date = "2020-01-01T00:00:00.0000005Z";
+        assert_eq!(
+            add("ns", i64::MAX, date),
+            def("2312-04-11T23:47:16.8547763Z")
+        );
+        assert_eq!(
+            add("ns", -i64::MAX, date),
+            def("1727-09-22T00:12:43.1452247Z")
+        );
+        assert_eq!(
+            bin(date, "ns", i64::MAX, None),
+            def("1970-01-01T00:00:00.0000000Z")
+        );
+        // Past i64 the emulator wraps around; Slate gives undefined.
+        for end in [
+            "2400-01-01T00:00:00.0000000Z",
+            "9999-12-31T23:59:59.9999999Z",
+            "1700-01-01T00:00:00.0000000Z",
+        ] {
+            assert!(diff("ns", date, end).is_undefined(), "{end}");
+        }
+    }
+
+    #[test]
+    fn fixed_parts_at_the_i64_extremes_are_undefined() {
+        let date = "2020-01-01T00:00:00.0000000Z";
+        for part in ["dd", "hh", "mi", "ss", "ms"] {
+            for n in [i64::MIN, i64::MAX] {
+                assert!(add(part, n, date).is_undefined(), "{part}: {n}");
+            }
+        }
+        assert!(bin("1960-01-01T00:00:00.0000000Z", "dd", i64::MAX, None).is_undefined());
     }
 
     #[test]

@@ -1,0 +1,40 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT VALUE { 'year': DATETIMEPART('year', '2016-05-29T08:30:12.1301617Z'), 'yyyy': DATETIMEPART('yyyy', '2016-05-29T08:30:12.1301617Z'), 'yy': DATETIMEPART('yy', '2016-05-29T08:30:12.1301617Z'), 'YYYY': DATETIMEPART('YYYY', '2016-05-29T08:30:12.1301617Z'), 'month': DATETIMEPART('month', '2016-05-29T08:30:12.1301617Z'), 'mm': DATETIMEPART('mm', '2016-05-29T08:30:12.1301617Z'), 'm': DATETIMEPART('m', '2016-05-29T08:30:12.1301617Z'), 'MM': DATETIMEPART('MM', '2016-05-29T08:30:12.1301617Z'), 'day': DATETIMEPART('day', '2016-05-29T08:30:12.1301617Z'), 'dd': DATETIMEPART('dd', '2016-05-29T08:30:12.1301617Z'), 'd': DATETIMEPART('d', '2016-05-29T08:30:12.1301617Z'), 'DD': DATETIMEPART('DD', '2016-05-29T08:30:12.1301617Z'), 'hour': DATETIMEPART('hour', '2016-05-29T08:30:12.1301617Z'), 'hh': DATETIMEPART('hh', '2016-05-29T08:30:12.1301617Z'), 'HH': DATETIMEPART('HH', '2016-05-29T08:30:12.1301617Z'), 'minute': DATETIMEPART('minute', '2016-05-29T08:30:12.1301617Z'), 'mi': DATETIMEPART('mi', '2016-05-29T08:30:12.1301617Z'), 'n': DATETIMEPART('n', '2016-05-29T08:30:12.1301617Z'), 'MI': DATETIMEPART('MI', '2016-05-29T08:30:12.1301617Z'), 'second': DATETIMEPART('second', '2016-05-29T08:30:12.1301617Z'), 'ss': DATETIMEPART('ss', '2016-05-29T08:30:12.1301617Z'), 's': DATETIMEPART('s', '2016-05-29T08:30:12.1301617Z'), 'SS': DATETIMEPART('SS', '2016-05-29T08:30:12.1301617Z'), 'millisecond': DATETIMEPART('millisecond', '2016-05-29T08:30:12.1301617Z'), 'ms': DATETIMEPART('ms', '2016-05-29T08:30:12.1301617Z'), 'MS': DATETIMEPART('MS', '2016-05-29T08:30:12.1301617Z'), 'microsecond': DATETIMEPART('microsecond', '2016-05-29T08:30:12.1301617Z'), 'mcs': DATETIMEPART('mcs', '2016-05-29T08:30:12.1301617Z'), 'MCS': DATETIMEPART('MCS', '2016-05-29T08:30:12.1301617Z'), 'nanosecond': DATETIMEPART('nanosecond', '2016-05-29T08:30:12.1301617Z'), 'ns': DATETIMEPART('ns', '2016-05-29T08:30:12.1301617Z'), 'NS': DATETIMEPART('NS', '2016-05-29T08:30:12.1301617Z'), 'h': DATETIMEPART('h', '2016-05-29T08:30:12.1301617Z'), 'week': DATETIMEPART('week', '2016-05-29T08:30:12.1301617Z'), 'years': DATETIMEPART('years', '2016-05-29T08:30:12.1301617Z'), 'bogus': DATETIMEPART('bogus', '2016-05-29T08:30:12.1301617Z') }",
+  "result": [
+    {
+      "DD": 29,
+      "HH": 8,
+      "MCS": 130161,
+      "MI": 30,
+      "MM": 5,
+      "MS": 130,
+      "NS": 130161700,
+      "SS": 12,
+      "YYYY": 2016,
+      "d": 29,
+      "day": 29,
+      "dd": 29,
+      "hh": 8,
+      "hour": 8,
+      "m": 5,
+      "mcs": 130161,
+      "mi": 30,
+      "microsecond": 130161,
+      "millisecond": 130,
+      "minute": 30,
+      "mm": 5,
+      "month": 5,
+      "ms": 130,
+      "n": 30,
+      "nanosecond": 130161700,
+      "ns": 130161700,
+      "s": 12,
+      "second": 12,
+      "ss": 12,
+      "year": 2016,
+      "yy": 2016,
+      "yyyy": 2016
+    }
+  ]
+}

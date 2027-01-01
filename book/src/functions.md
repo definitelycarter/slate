@@ -924,14 +924,29 @@ SELECT VALUE LPOP([1, 2, 3])
 Cosmos models an instant three ways: a **DateTime** ISO 8601 string
 (`YYYY-MM-DDTHH:MM:SS.fffffffZ`, UTC, 7 fractional digits = 100ns precision), a
 **Timestamp** (Unix epoch milliseconds), and **Ticks** (100-nanosecond intervals
-since the Unix epoch). Part arguments use the abbreviations `yyyy`, `mm`, `dd`,
-`hh`, `mi`, `ss`, `ms`, `mcs`; `DATETIMEPART` also accepts `ns`. Cosmos's long
-names and other abbreviations (`year`, `yy`, `nanosecond`, …) and `ns` in the other
-functions currently yield undefined ([#81](https://github.com/definitelycarter/slate/issues/81)).
+since the Unix epoch).
+
+Part arguments take any of these names, in upper or lower case. Any other name
+yields undefined.
+
+| Part | Names |
+|------|-------|
+| Year | `year`, `yyyy`, `yy` |
+| Month | `month`, `mm`, `m` |
+| Day | `day`, `dd`, `d` |
+| Hour | `hour`, `hh` |
+| Minute | `minute`, `mi`, `n` |
+| Second | `second`, `ss`, `s` |
+| Millisecond | `millisecond`, `ms` |
+| Microsecond | `microsecond`, `mcs` |
+| Nanosecond | `nanosecond`, `ns` |
+
+A DateTime can't hold less than 100ns, so each function below says what it does
+with a smaller number of nanoseconds.
 
 ### `DATETIMEADD(part, amount, dateTime)`
 Adds an integer `amount` of the given date part to a DateTime string.
-- **Returns:** DateTime string; year/month parts are calendar-aware, the rest are fixed durations; an unparseable date, bad part, or non-integer amount yields undefined.
+- **Returns:** DateTime string; year/month parts are calendar-aware, the rest are fixed durations. A nanosecond `amount` is rounded to the nearest 100ns, halves away from zero (`49` adds nothing, `50` adds 100ns). An unparseable date, bad part, or non-integer amount yields undefined.
 - **Example:** `DATETIMEADD("mm", 1, "2020-07-03T00:00:00.0000000")` → `"2020-08-03T00:00:00.0000000Z"`
 
 ```slate-sql
@@ -940,7 +955,7 @@ SELECT VALUE DATETIMEADD("mm", 1, "2020-07-03T00:00:00.0000000")
 
 ### `DATETIMEBIN(dateTime, part[, binSize[, origin]])`
 Rounds a DateTime down to the nearest bin of `binSize` units of `part`, measured from `origin` (default Unix epoch).
-- **Returns:** DateTime string; `binSize` defaults to 1 and must be a positive integer; `part` must be a fixed-duration part; bad inputs yield undefined.
+- **Returns:** DateTime string; `binSize` defaults to 1 and must be a positive integer; `part` must be a fixed-duration part, so year and month yield undefined. A nanosecond `binSize` is rounded down to a multiple of 100, and one below 100 (including the default) yields undefined. Other bad inputs yield undefined.
 - **Example:** `DATETIMEBIN("2021-01-08T18:35:00.0000000", "hh", 5)` → `"2021-01-08T15:00:00.0000000Z"`
 
 ```slate-sql
@@ -949,7 +964,7 @@ SELECT VALUE DATETIMEBIN("2021-01-08T18:35:00.0000000", "hh", 5)
 
 ### `DATETIMEDIFF(part, startDate, endDate)`
 Returns the count of `part` boundaries crossed from `startDate` to `endDate` (end minus start).
-- **Returns:** Int64; year/month compare calendar components while fixed parts count boundaries crossed; an unparseable date or bad part yields undefined.
+- **Returns:** Int64; year/month compare calendar components while fixed parts count boundaries crossed. Nanoseconds are always a multiple of 100. An unparseable date, a bad part, or a count too large for an Int64 (nanoseconds more than about 292 years apart) yields undefined.
 - **Example:** `DATETIMEDIFF("mm", "2018-03-05T05:00:00.0000000", "2019-02-04T16:00:00.0000000")` → `11`
 
 ```slate-sql

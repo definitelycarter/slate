@@ -45,6 +45,7 @@ DATASETS = [
     ("negative", "datasets/products.json", "queries/negative.sql"),
     ("subquery_perms", "datasets/products.json", "queries/subquery_perms.sql"),
     ("value_equality", "datasets/values.json", "queries/value_equality.sql"),
+    ("datetime", "datasets/products.json", "queries/datetime.sql"),
 ]
 
 # Auto-include the generated matrices (gen.py) when present.
