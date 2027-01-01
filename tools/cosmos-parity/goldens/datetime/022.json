@@ -1,0 +1,24 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT VALUE { 'below_yyyy': DATETIMEADD('yyyy', 0, '1600-12-31T23:59:59.9999999Z'), 'below_mm': DATETIMEADD('mm', 0, '1600-12-31T23:59:59.9999999Z'), 'below_dd': DATETIMEADD('dd', 0, '1600-12-31T23:59:59.9999999Z'), 'below_ns': DATETIMEADD('ns', 0, '1600-12-31T23:59:59.9999999Z'), 'first_yyyy': DATETIMEADD('yyyy', 0, '1601-01-01T00:00:00.0000000Z'), 'first_mm': DATETIMEADD('mm', 0, '1601-01-01T00:00:00.0000000Z'), 'first_dd': DATETIMEADD('dd', 0, '1601-01-01T00:00:00.0000000Z'), 'first_ns': DATETIMEADD('ns', 0, '1601-01-01T00:00:00.0000000Z'), 'second_yyyy': DATETIMEADD('yyyy', 0, '1601-01-01T00:00:00.0000001Z'), 'second_mm': DATETIMEADD('mm', 0, '1601-01-01T00:00:00.0000001Z'), 'second_dd': DATETIMEADD('dd', 0, '1601-01-01T00:00:00.0000001Z'), 'second_ns': DATETIMEADD('ns', 0, '1601-01-01T00:00:00.0000001Z'), 'penultimate_yyyy': DATETIMEADD('yyyy', 0, '9999-12-31T23:59:59.9999998Z'), 'penultimate_mm': DATETIMEADD('mm', 0, '9999-12-31T23:59:59.9999998Z'), 'penultimate_dd': DATETIMEADD('dd', 0, '9999-12-31T23:59:59.9999998Z'), 'penultimate_ns': DATETIMEADD('ns', 0, '9999-12-31T23:59:59.9999998Z'), 'last_yyyy': DATETIMEADD('yyyy', 0, '9999-12-31T23:59:59.9999999Z'), 'last_mm': DATETIMEADD('mm', 0, '9999-12-31T23:59:59.9999999Z'), 'last_dd': DATETIMEADD('dd', 0, '9999-12-31T23:59:59.9999999Z'), 'last_ns': DATETIMEADD('ns', 0, '9999-12-31T23:59:59.9999999Z'), 'above_yyyy': DATETIMEADD('yyyy', 0, '10000-01-01T00:00:00.0000000Z'), 'above_mm': DATETIMEADD('mm', 0, '10000-01-01T00:00:00.0000000Z'), 'above_dd': DATETIMEADD('dd', 0, '10000-01-01T00:00:00.0000000Z'), 'above_ns': DATETIMEADD('ns', 0, '10000-01-01T00:00:00.0000000Z'), 'above_signed_yyyy': DATETIMEADD('yyyy', 0, '+10000-01-01T00:00:00.0000000Z'), 'above_signed_mm': DATETIMEADD('mm', 0, '+10000-01-01T00:00:00.0000000Z'), 'above_signed_dd': DATETIMEADD('dd', 0, '+10000-01-01T00:00:00.0000000Z'), 'above_signed_ns': DATETIMEADD('ns', 0, '+10000-01-01T00:00:00.0000000Z'), 'y1500_yyyy': DATETIMEADD('yyyy', 0, '1500-01-01T00:00:00.0000000Z'), 'y1500_mm': DATETIMEADD('mm', 0, '1500-01-01T00:00:00.0000000Z'), 'y1500_dd': DATETIMEADD('dd', 0, '1500-01-01T00:00:00.0000000Z'), 'y1500_ns': DATETIMEADD('ns', 0, '1500-01-01T00:00:00.0000000Z'), 'y1_yyyy': DATETIMEADD('yyyy', 0, '0001-01-01T00:00:00.0000000Z'), 'y1_mm': DATETIMEADD('mm', 0, '0001-01-01T00:00:00.0000000Z'), 'y1_dd': DATETIMEADD('dd', 0, '0001-01-01T00:00:00.0000000Z'), 'y1_ns': DATETIMEADD('ns', 0, '0001-01-01T00:00:00.0000000Z') }",
+  "result": [
+    {
+      "first_dd": "1601-01-01T00:00:00.0000000Z",
+      "first_mm": "1601-01-01T00:00:00.0000000Z",
+      "first_ns": "1601-01-01T00:00:00.0000000Z",
+      "first_yyyy": "1601-01-01T00:00:00.0000000Z",
+      "last_dd": "9999-12-31T23:59:59.9999999Z",
+      "last_mm": "9999-12-31T23:59:59.9999999Z",
+      "last_ns": "9999-12-31T23:59:59.9999999Z",
+      "last_yyyy": "9999-12-31T23:59:59.9999999Z",
+      "penultimate_dd": "9999-12-31T23:59:59.9999998Z",
+      "penultimate_mm": "9999-12-31T23:59:59.9999998Z",
+      "penultimate_ns": "9999-12-31T23:59:59.9999998Z",
+      "penultimate_yyyy": "9999-12-31T23:59:59.9999998Z",
+      "second_dd": "1601-01-01T00:00:00.0000001Z",
+      "second_mm": "1601-01-01T00:00:00.0000001Z",
+      "second_ns": "1601-01-01T00:00:00.0000001Z",
+      "second_yyyy": "1601-01-01T00:00:00.0000001Z"
+    }
+  ]
+}

@@ -10,6 +10,11 @@
 //! edges, so the conversions are exact. `chrono` is used only for calendar math
 //! and ISO parsing/formatting — never for the wall clock (the `clock` feature is
 //! off), so this stays wasm-safe; `GETCURRENT*` instead read an injected `now`.
+//!
+//! Only instants in [`SUPPORTED_TICKS`] exist, as in Cosmos: an input or a result
+//! outside it is undefined.
+
+use std::ops::RangeInclusive;
 
 use bson::Bson;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike};
@@ -22,6 +27,14 @@ use super::{arity, int_value, str_arg};
 const TICKS_PER_SEC: i128 = 10_000_000;
 const TICKS_PER_MS: i128 = 10_000;
 
+/// The instants Cosmos supports: `1601-01-01T00:00:00.0000000Z` to
+/// `9999-12-31T23:59:59.9999999Z`. Every date function has these same limits.
+const SUPPORTED_TICKS: RangeInclusive<i128> = -116_444_736_000_000_000..=2_534_023_007_999_999_999;
+
+fn supported(ticks: i128) -> Option<i128> {
+    SUPPORTED_TICKS.contains(&ticks).then_some(ticks)
+}
+
 // ── tick <-> ISO conversions ─────────────────────────────────────
 
 fn ndt_to_ticks(ndt: &NaiveDateTime) -> i128 {
@@ -29,12 +42,13 @@ fn ndt_to_ticks(ndt: &NaiveDateTime) -> i128 {
     utc.timestamp() as i128 * TICKS_PER_SEC + utc.timestamp_subsec_nanos() as i128 / 100
 }
 
+/// Parse an ISO string. `None` if it's malformed or outside [`SUPPORTED_TICKS`].
 fn parse_ticks(s: &str) -> Option<i128> {
     let s = s.trim().trim_end_matches('Z');
     let ndt = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
         .ok()?;
-    Some(ndt_to_ticks(&ndt))
+    supported(ndt_to_ticks(&ndt))
 }
 
 fn ticks_to_ndt(ticks: i128) -> Option<NaiveDateTime> {
@@ -43,9 +57,10 @@ fn ticks_to_ndt(ticks: i128) -> Option<NaiveDateTime> {
     DateTime::from_timestamp(secs, nanos).map(|dt| dt.naive_utc())
 }
 
-/// Format ticks as the Cosmos ISO string (7 fractional digits + `Z`).
+/// Format ticks as the Cosmos ISO string (7 fractional digits + `Z`). `None`
+/// outside [`SUPPORTED_TICKS`].
 fn format_ticks(ticks: i128) -> Option<String> {
-    let ndt = ticks_to_ndt(ticks)?;
+    let ndt = ticks_to_ndt(supported(ticks)?)?;
     let frac = ticks.rem_euclid(TICKS_PER_SEC);
     Some(format!("{}.{frac:07}Z", ndt.format("%Y-%m-%dT%H:%M:%S")))
 }
@@ -133,6 +148,14 @@ fn dt(ticks: i128) -> Value {
     }
 }
 
+/// An `Int64` result, or undefined if it doesn't fit one.
+fn int64(v: i128) -> Value {
+    match i64::try_from(v) {
+        Ok(v) => Value::Defined(Bson::Int64(v)),
+        Err(_) => Value::Undefined,
+    }
+}
+
 // ── GETCURRENT* (clock-dependent) ────────────────────────────────
 
 /// Whether `name` is a `GETCURRENT*` function (including the `…STATIC` forms).
@@ -151,13 +174,16 @@ pub(super) fn is_current(name: &str) -> bool {
 }
 
 /// Resolve a `GETCURRENT*` function from `now_ms`. The plain and `…STATIC` forms
-/// are equivalent here (now is fixed for the transaction).
+/// are equivalent here (now is fixed for the transaction). A clock outside
+/// [`SUPPORTED_TICKS`] makes all of them undefined.
 pub(super) fn current(name: &str, now_ms: i64) -> Value {
-    let ticks = now_ms as i128 * TICKS_PER_MS;
+    let Some(ticks) = supported(i128::from(now_ms) * TICKS_PER_MS) else {
+        return Value::Undefined;
+    };
     match name.to_ascii_uppercase().as_str() {
         "GETCURRENTDATETIME" | "GETCURRENTDATETIMESTATIC" => dt(ticks),
         "GETCURRENTTIMESTAMP" | "GETCURRENTTIMESTAMPSTATIC" => Value::Defined(Bson::Int64(now_ms)),
-        "GETCURRENTTICKS" | "GETCURRENTTICKSSTATIC" => Value::Defined(Bson::Int64(ticks as i64)),
+        "GETCURRENTTICKS" | "GETCURRENTTICKSSTATIC" => int64(ticks),
         _ => Value::Undefined,
     }
 }
@@ -167,7 +193,7 @@ pub(super) fn current(name: &str, now_ms: i64) -> Value {
 pub(super) fn to_ticks(name: &str, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 1)?;
     Ok(match str_arg(&args[0]).and_then(parse_ticks) {
-        Some(t) => Value::Defined(Bson::Int64(t as i64)),
+        Some(t) => int64(t),
         None => Value::Undefined,
     })
 }
@@ -175,7 +201,7 @@ pub(super) fn to_ticks(name: &str, args: Vec<Value>) -> Result<Value> {
 pub(super) fn to_timestamp(name: &str, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 1)?;
     Ok(match str_arg(&args[0]).and_then(parse_ticks) {
-        Some(t) => Value::Defined(Bson::Int64((t.div_euclid(TICKS_PER_MS)) as i64)),
+        Some(t) => int64(t.div_euclid(TICKS_PER_MS)),
         None => Value::Undefined,
     })
 }
@@ -183,7 +209,7 @@ pub(super) fn to_timestamp(name: &str, args: Vec<Value>) -> Result<Value> {
 pub(super) fn from_timestamp(name: &str, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 1)?;
     Ok(match int_value(&args[0]) {
-        Some(ms) => dt(ms as i128 * TICKS_PER_MS),
+        Some(ms) => dt(i128::from(ms) * TICKS_PER_MS),
         None => Value::Undefined,
     })
 }
@@ -191,7 +217,7 @@ pub(super) fn from_timestamp(name: &str, args: Vec<Value>) -> Result<Value> {
 pub(super) fn from_ticks(name: &str, args: Vec<Value>) -> Result<Value> {
     arity(name, &args, 1)?;
     Ok(match int_value(&args[0]) {
-        Some(t) => dt(t as i128),
+        Some(t) => dt(i128::from(t)),
         None => Value::Undefined,
     })
 }
@@ -341,10 +367,7 @@ pub(super) fn diff(name: &str, args: Vec<Value>) -> Result<Value> {
         },
     };
     // Nanoseconds pass i64 after about 292 years.
-    Ok(match i64::try_from(v) {
-        Ok(v) => Value::Defined(Bson::Int64(v)),
-        Err(_) => Value::Undefined,
-    })
+    Ok(int64(v))
 }
 
 pub(super) fn bin(name: &str, args: Vec<Value>) -> Result<Value> {
@@ -782,5 +805,288 @@ mod tests {
                 .unwrap()
                 .is_undefined()
         );
+    }
+
+    // ── supported range ──
+
+    const FIRST: &str = "1601-01-01T00:00:00.0000000Z";
+    const SECOND: &str = "1601-01-01T00:00:00.0000001Z";
+    const PENULTIMATE: &str = "9999-12-31T23:59:59.9999998Z";
+    const LAST: &str = "9999-12-31T23:59:59.9999999Z";
+    const MID: &str = "2000-01-01T00:00:00.0000000Z";
+
+    /// One tick outside each limit, then dates further out.
+    const OUTSIDE: [&str; 8] = [
+        "1600-12-31T23:59:59.9999999Z",
+        "+10000-01-01T00:00:00.0000000Z",
+        "10000-01-01T00:00:00.0000000Z",
+        "1500-01-01T00:00:00.0000000Z",
+        "0001-01-01T00:00:00.0000000Z",
+        "-0005-01-01T00:00:00.0000000Z",
+        "+40000-01-01T00:00:00.0000000Z",
+        "-262143-01-01T00:00:00.0000000Z",
+    ];
+
+    const PARTS: [&str; 9] = ["yyyy", "mm", "dd", "hh", "mi", "ss", "ms", "mcs", "ns"];
+
+    fn undefined() -> crate::value::Value {
+        crate::value::Value::Undefined
+    }
+
+    fn one<T: Into<Bson>>(name: &str, arg: T) -> crate::value::Value {
+        call(name, vec![def(arg)]).unwrap()
+    }
+
+    #[test]
+    fn inputs_at_the_limits_are_accepted() {
+        for (date, ticks, ms, year, ns) in [
+            (FIRST, -116444736000000000_i64, -11644473600000_i64, 1601, 0),
+            (SECOND, -116444735999999999, -11644473600000, 1601, 100),
+            (
+                PENULTIMATE,
+                2534023007999999998,
+                253402300799999,
+                9999,
+                999999800,
+            ),
+            (LAST, 2534023007999999999, 253402300799999, 9999, 999999900),
+        ] {
+            assert_eq!(one("DATETIMETOTICKS", date), def(ticks), "{date}");
+            // Cosmos gives ...599999 for SECOND: it rounds dates before 1970 up
+            // to a millisecond, and Slate rounds them down.
+            assert_eq!(one("DATETIMETOTIMESTAMP", date), def(ms), "{date}");
+            for (part, want) in [("yyyy", year), ("ns", ns)] {
+                assert_eq!(
+                    call("DATETIMEPART", vec![def(part), def(date)]).unwrap(),
+                    def(i64::from(want)),
+                    "{part} {date}"
+                );
+            }
+            for part in PARTS {
+                assert_eq!(add(part, 0, date), def(date), "{part} {date}");
+                assert_eq!(diff(part, date, date), def(0_i64), "{part} {date}");
+            }
+            assert_eq!(bin(date, "ns", 100, None), def(date), "{date}");
+            assert_eq!(bin(date, "dd", 7, Some(date)), def(date), "{date}");
+            assert!(!bin(MID, "dd", 1, Some(date)).is_undefined(), "{date}");
+        }
+    }
+
+    #[test]
+    fn inputs_outside_the_limits_are_undefined() {
+        for date in OUTSIDE {
+            for name in ["DATETIMETOTICKS", "DATETIMETOTIMESTAMP"] {
+                assert!(one(name, date).is_undefined(), "{name} {date}");
+            }
+            for part in PARTS {
+                for result in [
+                    call("DATETIMEPART", vec![def(part), def(date)]).unwrap(),
+                    add(part, 0, date),
+                    add(part, 1, date),
+                    add(part, -1, date),
+                    diff(part, date, MID),
+                    diff(part, MID, date),
+                    bin(date, part, 100, None),
+                    bin(MID, part, 100, Some(date)),
+                ] {
+                    assert!(result.is_undefined(), "{part} {date}: {result:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ticks_and_timestamps_to_datetime_at_the_limits() {
+        for (ticks, want) in [
+            (i64::MIN, None),
+            (-116444736000000001, None),
+            (-116444736000000000, Some(FIRST)),
+            (-116444735999999999, Some(SECOND)),
+            (-1, Some("1969-12-31T23:59:59.9999999Z")),
+            (2534023007999999998, Some(PENULTIMATE)),
+            (2534023007999999999, Some(LAST)),
+            (2534023008000000000, None),
+            (i64::MAX, None),
+        ] {
+            let want = want.map_or_else(undefined, def);
+            assert_eq!(one("TICKSTODATETIME", ticks), want, "{ticks}");
+        }
+        for (ms, want) in [
+            (i64::MIN, None),
+            (-11644473600001, None),
+            (-11644473600000, Some(FIRST)),
+            (-11644473599999, Some("1601-01-01T00:00:00.0010000Z")),
+            (-1, Some("1969-12-31T23:59:59.9990000Z")),
+            (253402300799998, Some("9999-12-31T23:59:59.9980000Z")),
+            (253402300799999, Some("9999-12-31T23:59:59.9990000Z")),
+            (253402300800000, None),
+            (i64::MAX, None),
+        ] {
+            let want = want.map_or_else(undefined, def);
+            assert_eq!(one("TIMESTAMPTODATETIME", ms), want, "{ms}");
+        }
+    }
+
+    #[test]
+    fn from_parts_at_the_limits() {
+        for (parts, want) in [
+            ([1600, 12, 31, 23, 59, 59, 9999999], None),
+            ([1601, 1, 1, 0, 0, 0, 0], Some(FIRST)),
+            ([1601, 1, 1, 0, 0, 0, 1], Some(SECOND)),
+            ([9999, 12, 31, 23, 59, 59, 9999998], Some(PENULTIMATE)),
+            ([9999, 12, 31, 23, 59, 59, 9999999], Some(LAST)),
+            ([10000, 1, 1, 0, 0, 0, 0], None),
+            ([1500, 1, 1, 0, 0, 0, 0], None),
+            ([0, 1, 1, 0, 0, 0, 0], None),
+            ([-5, 1, 1, 0, 0, 0, 0], None),
+            ([i64::MIN, 1, 1, 0, 0, 0, 0], None),
+            ([i64::MAX, 1, 1, 0, 0, 0, 0], None),
+            // 2000 + 2^32, which the emulator wraps to 2000.
+            ([4294969296, 1, 1, 0, 0, 0, 0], None),
+        ] {
+            assert_eq!(
+                call("DATETIMEFROMPARTS", parts.map(def).to_vec()).unwrap(),
+                want.map_or_else(undefined, def),
+                "{parts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_past_either_limit_is_undefined() {
+        for part in PARTS {
+            // 50ns is the smallest amount that rounds to a tick.
+            let n = if part == "ns" { 50 } else { 1 };
+            assert!(add(part, -n, FIRST).is_undefined(), "{part}");
+            assert!(add(part, n, LAST).is_undefined(), "{part}");
+            for n in [i64::MIN, i64::MAX] {
+                let result = add(part, n, FIRST);
+                assert!(
+                    result.is_undefined() || (part == "ns" && n > 0),
+                    "{part} {n}: {result:?}"
+                );
+            }
+        }
+        for (part, n, date, want) in [
+            ("ns", -49, FIRST, Some(FIRST)),
+            ("ns", 49, LAST, Some(LAST)),
+            ("ns", -50, SECOND, Some(FIRST)),
+            ("ns", 50, PENULTIMATE, Some(LAST)),
+            ("ns", -150, SECOND, None),
+            ("ns", 150, PENULTIMATE, None),
+            ("yyyy", -399, MID, Some(FIRST)),
+            ("yyyy", -400, MID, None),
+            ("yyyy", 7999, "2000-12-31T23:59:59.9999999Z", Some(LAST)),
+            ("yyyy", 8000, MID, None),
+            ("mm", -4788, MID, Some(FIRST)),
+            ("mm", -4789, MID, None),
+            ("mm", 95988, "2000-12-31T23:59:59.9999999Z", Some(LAST)),
+            ("mm", 96000, MID, None),
+            ("dd", -145731, MID, Some(FIRST)),
+            ("dd", -145732, MID, None),
+            ("dd", 2921939, MID, Some("9999-12-31T00:00:00.0000000Z")),
+            ("dd", 2921940, MID, None),
+        ] {
+            assert_eq!(
+                add(part, n, date),
+                want.map_or_else(undefined, def),
+                "{part} {n} {date}"
+            );
+        }
+    }
+
+    #[test]
+    fn bin_starting_before_the_first_instant_is_undefined() {
+        for (date, part, size, origin, want) in [
+            (SECOND, "dd", 1, None, Some(FIRST)),
+            (FIRST, "dd", 7, None, None),
+            (
+                "1601-01-05T00:00:00.0000000Z",
+                "dd",
+                7,
+                None,
+                Some("1601-01-04T00:00:00.0000000Z"),
+            ),
+            // 1601-01-01 is 134,774 days before the default origin.
+            (
+                "1610-01-01T00:00:00.0000000Z",
+                "dd",
+                134774,
+                None,
+                Some(FIRST),
+            ),
+            ("1610-01-01T00:00:00.0000000Z", "dd", 134775, None, None),
+            (FIRST, "ns", 300, Some(SECOND), None),
+            (FIRST, "dd", 100000, Some(FIRST), Some(FIRST)),
+            (LAST, "dd", 7, Some(LAST), Some(LAST)),
+            (FIRST, "dd", i64::MAX, Some(LAST), None),
+            (LAST, "dd", i64::MAX, Some(FIRST), Some(FIRST)),
+        ] {
+            assert_eq!(
+                bin(date, part, size, origin),
+                want.map_or_else(undefined, def),
+                "{date} {part} {size} {origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_across_the_whole_range() {
+        for (part, want) in [
+            ("yyyy", Some(8398_i64)),
+            ("mm", Some(100787)),
+            ("dd", Some(3067670)),
+            ("hh", Some(73624103)),
+            ("mi", Some(4417446239)),
+            ("ss", Some(265046774399)),
+            ("ms", Some(265046774399999)),
+            ("mcs", Some(265046774399999999)),
+            ("ns", None),
+        ] {
+            assert_eq!(
+                diff(part, FIRST, LAST),
+                want.map_or_else(undefined, def),
+                "{part}"
+            );
+            assert_eq!(
+                diff(part, LAST, FIRST),
+                want.map_or_else(undefined, |n| def(-n)),
+                "{part}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_time_is_undefined_when_the_clock_is_out_of_range() {
+        use super::current;
+        let all = |now_ms| {
+            [
+                "GETCURRENTDATETIME",
+                "GETCURRENTTIMESTAMP",
+                "GETCURRENTTICKS",
+                "GETCURRENTDATETIMESTATIC",
+                "GETCURRENTTIMESTAMPSTATIC",
+                "GETCURRENTTICKSSTATIC",
+            ]
+            .map(|name| current(name, now_ms))
+        };
+        for (now_ms, date, ticks) in [
+            (-11644473600000, FIRST, -116444736000000000_i64),
+            (
+                253402300799999,
+                "9999-12-31T23:59:59.9990000Z",
+                2534023007999990000,
+            ),
+        ] {
+            let want = || [def(date), def(now_ms), def(ticks)];
+            let got = all(now_ms);
+            assert_eq!(got[..3], want());
+            assert_eq!(got[3..], want());
+        }
+        for now_ms in [-11644473600001, 253402300800000, i64::MIN, i64::MAX] {
+            for v in all(now_ms) {
+                assert!(v.is_undefined(), "{now_ms}: {v:?}");
+            }
+        }
     }
 }

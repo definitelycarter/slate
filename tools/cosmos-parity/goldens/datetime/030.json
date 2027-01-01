@@ -1,0 +1,15 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT VALUE { 'first': DATETIMEBIN('1601-01-01T00:00:00.0000001Z', 'dd', 1), 'below': DATETIMEBIN('1601-01-01T00:00:00.0000000Z', 'dd', 7), 'first_week': DATETIMEBIN('1601-01-05T00:00:00.0000000Z', 'dd', 7), 'starts_at_limit': DATETIMEBIN('1610-01-01T00:00:00.0000000Z', 'dd', 134774), 'starts_before_limit': DATETIMEBIN('1610-01-01T00:00:00.0000000Z', 'dd', 134775), 'below_by_a_tick': DATETIMEBIN('1601-01-01T00:00:00.0000000Z', 'ns', 300, '1601-01-01T00:00:00.0000001Z'), 'origin_first': DATETIMEBIN('1601-01-01T00:00:00.0000000Z', 'dd', 100000, '1601-01-01T00:00:00.0000000Z'), 'origin_last': DATETIMEBIN('2000-01-01T00:00:00.0000000Z', 'dd', 7, '9999-12-31T23:59:59.9999999Z'), 'last': DATETIMEBIN('9999-12-31T23:59:59.9999999Z', 'ns', 100), 'last_origin': DATETIMEBIN('9999-12-31T23:59:59.9999999Z', 'dd', 7, '9999-12-31T23:59:59.9999999Z') }",
+  "result": [
+    {
+      "first": "1601-01-01T00:00:00.0000000Z",
+      "first_week": "1601-01-04T00:00:00.0000000Z",
+      "last": "9999-12-31T23:59:59.9999999Z",
+      "last_origin": "9999-12-31T23:59:59.9999999Z",
+      "origin_first": "1601-01-01T00:00:00.0000000Z",
+      "origin_last": "1999-12-31T23:59:59.9999999Z",
+      "starts_at_limit": "1601-01-01T00:00:00.0000000Z"
+    }
+  ]
+}

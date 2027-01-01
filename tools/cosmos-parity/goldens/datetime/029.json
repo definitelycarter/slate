@@ -1,0 +1,17 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT VALUE { 'yyyy_first': DATETIMEADD('yyyy', -399, '2000-01-01T00:00:00.0000000Z'), 'yyyy_below': DATETIMEADD('yyyy', -400, '2000-01-01T00:00:00.0000000Z'), 'yyyy_last': DATETIMEADD('yyyy', 7999, '2000-12-31T23:59:59.9999999Z'), 'yyyy_above': DATETIMEADD('yyyy', 8000, '2000-01-01T00:00:00.0000000Z'), 'mm_first': DATETIMEADD('mm', -4788, '2000-01-01T00:00:00.0000000Z'), 'mm_below': DATETIMEADD('mm', -4789, '2000-01-01T00:00:00.0000000Z'), 'mm_last': DATETIMEADD('mm', 95988, '2000-12-31T23:59:59.9999999Z'), 'mm_above': DATETIMEADD('mm', 96000, '2000-01-01T00:00:00.0000000Z'), 'dd_first': DATETIMEADD('dd', -145731, '2000-01-01T00:00:00.0000000Z'), 'dd_below': DATETIMEADD('dd', -145732, '2000-01-01T00:00:00.0000000Z'), 'dd_last': DATETIMEADD('dd', 2921939, '2000-01-01T00:00:00.0000000Z'), 'dd_above': DATETIMEADD('dd', 2921940, '2000-01-01T00:00:00.0000000Z'), 'ns_first': DATETIMEADD('ns', -100, '1601-01-01T00:00:00.0000001Z'), 'ns_last': DATETIMEADD('ns', 100, '9999-12-31T23:59:59.9999998Z'), 'ns_rounds_to_zero': DATETIMEADD('ns', 49, '9999-12-31T23:59:59.9999999Z'), 'ns_rounds_over': DATETIMEADD('ns', 50, '9999-12-31T23:59:59.9999999Z') }",
+  "result": [
+    {
+      "dd_first": "1601-01-01T00:00:00.0000000Z",
+      "dd_last": "9999-12-31T00:00:00.0000000Z",
+      "mm_first": "1601-01-01T00:00:00.0000000Z",
+      "mm_last": "9999-12-31T23:59:59.9999999Z",
+      "ns_first": "1601-01-01T00:00:00.0000000Z",
+      "ns_last": "9999-12-31T23:59:59.9999999Z",
+      "ns_rounds_to_zero": "9999-12-31T23:59:59.9999999Z",
+      "yyyy_first": "1601-01-01T00:00:00.0000000Z",
+      "yyyy_last": "9999-12-31T23:59:59.9999999Z"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT VALUE { 'below_yyyy': DATETIMEPART('yyyy', '1600-12-31T23:59:59.9999999Z'), 'below_ns': DATETIMEPART('ns', '1600-12-31T23:59:59.9999999Z'), 'first_yyyy': DATETIMEPART('yyyy', '1601-01-01T00:00:00.0000000Z'), 'first_ns': DATETIMEPART('ns', '1601-01-01T00:00:00.0000000Z'), 'second_yyyy': DATETIMEPART('yyyy', '1601-01-01T00:00:00.0000001Z'), 'second_ns': DATETIMEPART('ns', '1601-01-01T00:00:00.0000001Z'), 'penultimate_yyyy': DATETIMEPART('yyyy', '9999-12-31T23:59:59.9999998Z'), 'penultimate_ns': DATETIMEPART('ns', '9999-12-31T23:59:59.9999998Z'), 'last_yyyy': DATETIMEPART('yyyy', '9999-12-31T23:59:59.9999999Z'), 'last_ns': DATETIMEPART('ns', '9999-12-31T23:59:59.9999999Z'), 'above_yyyy': DATETIMEPART('yyyy', '10000-01-01T00:00:00.0000000Z'), 'above_ns': DATETIMEPART('ns', '10000-01-01T00:00:00.0000000Z'), 'above_signed_yyyy': DATETIMEPART('yyyy', '+10000-01-01T00:00:00.0000000Z'), 'above_signed_ns': DATETIMEPART('ns', '+10000-01-01T00:00:00.0000000Z'), 'y1500_yyyy': DATETIMEPART('yyyy', '1500-01-01T00:00:00.0000000Z'), 'y1500_ns': DATETIMEPART('ns', '1500-01-01T00:00:00.0000000Z'), 'y1_yyyy': DATETIMEPART('yyyy', '0001-01-01T00:00:00.0000000Z'), 'y1_ns': DATETIMEPART('ns', '0001-01-01T00:00:00.0000000Z') }",
+  "result": [
+    {
+      "first_ns": 0,
+      "first_yyyy": 1601,
+      "last_ns": 999999900,
+      "last_yyyy": 9999,
+      "penultimate_ns": 999999800,
+      "penultimate_yyyy": 9999,
+      "second_ns": 100,
+      "second_yyyy": 1601
+    }
+  ]
+}

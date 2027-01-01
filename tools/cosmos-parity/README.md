@@ -8,7 +8,7 @@ oracle is real Cosmos.
 Three replays — two hermetic (no Docker), one live:
 - **`cargo test -p slate-db --test cosmos_golden`** — our own curated matrices
   (`queries/*.sql`) vs **committed goldens** captured from the emulator (no Docker
-  at replay; see "Slate-matrix golden suite" below). **291 / 293 match**; the 2
+  at replay; see "Slate-matrix golden suite" below). **304 / 306 match**; the 2
   remaining are the divide/modulo-by-zero gap, reported as known gaps.
 - **`run_samples.py`** — the **Azure-Samples corpus** vs its authoritative
   `result.json` (no emulator needed). Currently **115 / 117 match**; the 2
@@ -66,7 +66,7 @@ golden suite** — the successor to the removed v1↔v2 differential, folded int
 Docker and no network:
 
 ```bash
-cargo test -p slate-db --test cosmos_golden          # hermetic replay (291/293)
+cargo test -p slate-db --test cosmos_golden          # hermetic replay (304/306)
 python3 tools/cosmos-parity/capture_goldens.py        # re-capture from the emulator (Docker)
 python3 tools/cosmos-parity/capture_goldens.py --triage   # report only, write nothing
 ```
@@ -184,8 +184,21 @@ overflows; left out of `datetime.sql` — confirm on hosted Cosmos):
 - **`DATETIMEDIFF('ns', …)` past `i64`** (dates more than about 292 years apart) —
   the emulator wraps around (2020 to 2400 is `-6455115273709552116`); slate returns
   undefined.
-- **Years outside 1601–9999** — the emulator returns undefined for such an input or
-  result; slate computes a value.
+- **`DATETIMEBIN` with a bin longer than `i64` ticks** (`'dd'` with a size of
+  `9223372036854775807`) — the emulator returns the date unchanged; slate returns the
+  start of the bin, or undefined if that is before 1601.
+- **`DATETIMEFROMPARTS` with an out-of-range number** — the emulator wraps a year or
+  month to 32 bits (year `4294969296` is 2000) and keeps the first seven digits of a
+  longer fraction (`10000000` is `.1000000`); the reference says an invalid date is
+  undefined, and so does slate.
+
+Date function gaps (the emulator is self-consistent and the reference doesn't
+disagree; also left out of `datetime.sql`):
+- **`DATETIMETOTIMESTAMP` before 1970** — the emulator drops the part of a
+  millisecond by rounding towards 1970 (`1969-12-31T23:59:59.9999999Z` is `0`); slate
+  rounds down (`-1`).
+- **Accepted date strings** — the emulator accepts a date alone (`'1601-01-01'`) and
+  rejects second `60` and more than seven fractional digits; slate does the opposite.
 
 Oracle-coverage boundary (the emulator structurally can't validate it — SKILL §9):
 - **Vector search** — `VECTORDISTANCE` and its flat vector index (`ORDER BY
