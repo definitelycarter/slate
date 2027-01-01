@@ -231,13 +231,32 @@ default** (unbounded) and configured as a database-wide default with an optional
 per-query override.
 
 **A — query deadline.** A per-query `Duration` after which a query aborts with
-`DbError::Timeout`. It is *cooperative*, not preemptive: each streaming **source
-node** (`Scan`, `IndexScan`, `CompoundIndexScan`, `IndexIntersect`, and the vector
-kNN scan) checks an elapsed-time budget *between rows* — one clock read every 1024
-rows, amortized to noise — so a long scan stops promptly, but a call already
-blocked off-CPU inside a backend syscall is not interrupted mid-syscall. The check
+`DbError::Timeout`. It is *cooperative*, not preemptive: nodes check an elapsed-time
+budget *between rows*, one clock read every 1024 rows, amortized to noise. The check
 reads the same injectable clock that backs TTL and `GETCURRENT*`
 (`DatabaseBuilder::with_clock`), so it is wasm-safe and deterministically testable.
+These nodes check it:
+
+- **Scans**: `Scan`, `IndexScan`, `CompoundIndexScan`, `IndexIntersect`, and the
+  vector kNN scan.
+- **`Unwind`**, which makes the rows of a `JOIN`. A query can supply the array itself
+  (`JOIN x IN [1, 2, …]`) and nested joins multiply, so one stored document can become
+  millions of rows. It counts across its input rows, and counts each row both when it
+  is built and when it is handed on. A subquery's `FROM x IN …` is an `Unwind` too.
+- **`KeyLookup`**, whose ids can come from the query (`_id IN (…)`).
+- **`Sort`, `Aggregate` and `Subquery`**, as they hand rows on. They drain their source
+  first, so the scan's checks are over before the nodes above them do their work.
+
+`Values` doesn't check, because it also carries the documents of an insert, which a
+default deadline doesn't stop.
+
+A query can still overrun its deadline between two checks:
+
+- Up to 1024 rows pass between clock reads, so rows that are slow to evaluate add up.
+- Evaluating one expression isn't interrupted, nor is the sort inside `Sort` or a
+  backend call blocked off-CPU.
+- The clock starts once the query is planned, so parsing and planning a very long query
+  don't count.
 
 **B — materialization cap (the OOM guard).** A ceiling on the rows a *blocking*
 node may buffer before aborting with `DbError::LimitExceeded`. It bounds every

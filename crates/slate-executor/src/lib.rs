@@ -285,9 +285,9 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
         Ok((rows, stats))
     }
 
-    /// A fresh [`Ticker`] carrying the query's deadline (if any) for one source
-    /// node — the cooperative-timeout check it folds into its scan loop. Each
-    /// source node gets its own counter; `None` deadline makes it a no-op.
+    /// A fresh [`Ticker`] carrying the query's deadline (if any) for one node —
+    /// the cooperative-timeout check it folds into its per-row loop. Each node
+    /// gets its own counter; `None` deadline makes it a no-op.
     fn ticker(&self) -> Ticker {
         Ticker::new(self.env.deadline.clone())
     }
@@ -357,7 +357,7 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
 
             Node::KeyLookup { collection, source } => {
                 let source = self.execute_node(*source, current)?;
-                nodes::key_lookup::execute(self.txn, &collection, source)?
+                nodes::key_lookup::execute(self.txn, &collection, source, self.ticker())?
             }
 
             Node::VectorTopK {
@@ -541,7 +541,13 @@ impl<'a, T: EngineTransaction + Catalog> Executor<'a, T> {
                     let value = nodes::subquery::reduce(sub, kind)?;
                     out.push(nodes::subquery::augment(row, &key, value)?);
                 }
-                Box::new(out.into_iter().map(|v| Ok(Some(v))))
+                // The source is drained, so its deadline checks are over. Keep
+                // checking here for the work the nodes above do per row.
+                let mut ticker = self.ticker();
+                Box::new(out.into_iter().map(move |v| {
+                    ticker.tick()?;
+                    Ok(Some(v))
+                }))
             }
         };
 

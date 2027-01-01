@@ -123,8 +123,7 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
 - **[Resource Limits & Safety Valves](./rfcs/resource-limits-and-safety-valves.md)**
   — *A + B done; C + D deferred.* Two cooperative safety valves so a runaway query
   can't take down the host process: **A** a per-query **deadline**
-  (`DbError::Timeout`, checked between rows in every source node off the injectable
-  clock — wasm-safe) and **B** a **materialization cap** (`DbError::LimitExceeded`)
+  (`DbError::Timeout`, checked between rows off the injectable clock — wasm-safe) and **B** a **materialization cap** (`DbError::LimitExceeded`)
   on every blocking buffer (`Sort` / `IndexMerge` / `Distinct` / `Aggregate` (GROUP BY) + the
   vector kNN pre-filter set, checked as it grows). Configured as a `DatabaseBuilder`
   default (`with_limits` / `with_deadline` / `with_materialization_cap`) with an

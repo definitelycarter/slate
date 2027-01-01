@@ -23,7 +23,7 @@ use slate_planner::{AggregateExpr, GroupKey, RowBinding};
 
 use super::distinct::PassThrough;
 use super::env::{sole_alias, with_row_env};
-use crate::budget;
+use crate::budget::{self, Ticker};
 use crate::{ExecEnv, ExecError, ValueIter};
 
 /// Buffer `source`, group by `group_keys`, accumulate `aggregates`, emit one
@@ -115,7 +115,13 @@ pub(crate) fn execute<'a>(
         out.push(RawBson::Document(raw));
     }
 
-    Ok(Box::new(out.into_iter().map(|v| Ok(Some(v)))))
+    // The source is drained, so its deadline checks are over. Keep checking here
+    // for the work the nodes above do per group.
+    let mut ticker = Ticker::new(env.deadline);
+    Ok(Box::new(out.into_iter().map(move |v| {
+        ticker.tick()?;
+        Ok(Some(v))
+    })))
 }
 
 /// Up to this many groups, a row finds its group by comparing keys one by one:

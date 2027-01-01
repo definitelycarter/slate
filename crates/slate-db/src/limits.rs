@@ -19,7 +19,7 @@ use std::time::Duration;
 pub struct QueryLimits {
     /// Maximum wall-clock time a query may run before aborting with
     /// [`DbError::Timeout`](crate::DbError::Timeout) (RFC part A). Enforced
-    /// *cooperatively* — checked between rows in the executor's source nodes — so
+    /// *cooperatively* — checked between rows in the executor — so
     /// it is a deadline, not a preemptive interrupt: a call blocked entirely off-
     /// CPU in a backend syscall is not interrupted mid-syscall. `None` is
     /// unbounded.

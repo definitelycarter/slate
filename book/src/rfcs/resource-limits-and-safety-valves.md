@@ -3,7 +3,7 @@
 > **Status: A + B done; C + D deferred.** Surfaced in the "proper embedded
 > database" survey. The two valves that keep a runaway query from taking down the
 > host process have shipped: **A** a cooperative per-query **deadline**
-> (`DbError::Timeout`, checked between rows in every source node off the injectable
+> (`DbError::Timeout`, checked between rows off the injectable
 > clock — wasm-safe) and **B** a **materialization cap** (`DbError::LimitExceeded`)
 > on every blocking buffer (`Sort` / `IndexMerge` / `Distinct` / `GroupBy` + the
 > vector kNN pre-filter set, checked as it grows). Both are a `DatabaseBuilder`

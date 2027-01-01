@@ -154,6 +154,159 @@ fn deadline_is_cooperative_checked_between_rows() {
     );
 }
 
+// ── A — rows a query makes itself ────────────────────────────────────────────
+//
+// A query can supply its own rows (`JOIN x IN [...]`) or do its work after the
+// source is drained (a projection above a sort), so scanning few documents does
+// not mean running briefly.
+
+/// A per-query deadline that lets exactly `n` checks pass and trips on the next,
+/// against `advancing_clock(1000)`.
+fn checks(n: u64) -> Duration {
+    Duration::from_millis(n * 1000 + 500)
+}
+
+/// The list literal `[0,1,…,n-1]`.
+fn list(n: usize) -> String {
+    let items: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+    format!("[{}]", items.join(","))
+}
+
+/// Run `sql` over `db`, with a per-query deadline if given.
+fn run_sql(
+    db: &Database<MemoryStore>,
+    sql: &str,
+    deadline: Option<Duration>,
+) -> Result<Vec<bson::RawBson>, DbError> {
+    let txn = db.begin(true)?;
+    let collection = db.collection(C);
+    let mut query = collection.query(sql);
+    if let Some(d) = deadline {
+        query = query.deadline(d);
+    }
+    query.iter::<bson::RawBson>(&txn)?.collect()
+}
+
+/// `sql` trips a deadline of `n` checks, and returns the same rows under a
+/// generous deadline as under none.
+fn assert_deadline_applies(db: &Database<MemoryStore>, sql: &str, n: u64) {
+    let shown: String = sql.chars().take(120).collect();
+    let result = run_sql(db, sql, Some(checks(n)));
+    assert!(
+        matches!(result, Err(DbError::Timeout)),
+        "expected Timeout from {shown}, got {:?}",
+        result.map(|rows| rows.len())
+    );
+    let unlimited = run_sql(db, sql, None).unwrap();
+    let generous = run_sql(db, sql, Some(Duration::from_secs(1_000_000))).unwrap();
+    assert_eq!(generous, unlimited, "a generous deadline changed {shown}");
+}
+
+// Each query below scans one document, which is one check. A deadline of three
+// checks therefore trips only if the rows the query makes are checked too.
+
+#[test]
+fn deadline_stops_a_join() {
+    let db = seeded(advancing_clock(1000), None, 1);
+    let xs = list(4000);
+    assert_deadline_applies(&db, &format!("SELECT VALUE x FROM c JOIN x IN {xs}"), 3);
+}
+
+#[test]
+fn deadline_stops_a_join_whose_where_drops_every_row() {
+    let db = seeded(advancing_clock(1000), None, 1);
+    let xs = list(4000);
+    let sql = format!("SELECT VALUE x FROM c JOIN x IN {xs} WHERE x < 0");
+    assert_deadline_applies(&db, &sql, 3);
+    assert_eq!(run_sql(&db, &sql, None).unwrap(), vec![]);
+}
+
+#[test]
+fn deadline_stops_a_nested_join() {
+    // Each list is far shorter than the check interval: only their product is
+    // long, so the count must carry over from one outer row to the next.
+    let db = seeded(advancing_clock(1000), None, 1);
+    let xs = list(100);
+    let from = format!("FROM c JOIN x IN {xs} JOIN y IN {xs}");
+    for sql in [
+        format!("SELECT VALUE x + y {from}"),
+        format!("SELECT VALUE x {from} WHERE x + y < 0"),
+        format!("SELECT VALUE COUNT(1) {from}"),
+    ] {
+        assert_deadline_applies(&db, &sql, 5);
+    }
+}
+
+#[test]
+fn join_within_its_deadline_returns_every_row() {
+    let db = seeded(advancing_clock(1000), None, 1);
+    let xs = list(100);
+    let sql = format!("SELECT VALUE COUNT(1) FROM c JOIN x IN {xs} JOIN y IN {xs}");
+    let rows = run_sql(&db, &sql, Some(checks(100))).unwrap();
+    assert_eq!(rows, vec![bson::RawBson::Int64(10_000)]);
+}
+
+#[test]
+fn deadline_stops_a_subquery() {
+    let db = seeded(advancing_clock(1000), None, 1);
+    let xs = list(100);
+    for sql in [
+        format!("SELECT VALUE ARRAY(SELECT VALUE x + y FROM x IN {xs} JOIN y IN {xs}) FROM c"),
+        format!(
+            "SELECT VALUE EXISTS(SELECT VALUE x FROM x IN {xs} JOIN y IN {xs} WHERE x + y < 0) FROM c"
+        ),
+        format!("SELECT VALUE (SELECT VALUE COUNT(1) FROM x IN {xs} JOIN y IN {xs}) FROM c"),
+    ] {
+        assert_deadline_applies(&db, &sql, 5);
+    }
+}
+
+// Work done for rows after the node that produced them was drained. Each query
+// makes 2,000 rows, so the join ticks 4,000 times: four checks, and the scan is
+// one more. Six therefore trips only on a check after the drain.
+
+#[test]
+fn deadline_covers_the_work_above_a_drained_node() {
+    let db = seeded(advancing_clock(1000), None, 1);
+    let from = format!("FROM c JOIN x IN {}", list(2000));
+    for sql in [
+        format!("SELECT VALUE -x {from} ORDER BY x"),
+        format!("SELECT VALUE -x {from} GROUP BY x"),
+        format!("SELECT VALUE -x {from} WHERE EXISTS(SELECT VALUE 1 WHERE x >= 0)"),
+    ] {
+        assert!(run_sql(&db, &sql, Some(checks(7))).is_ok(), "7 checks");
+        assert_deadline_applies(&db, &sql, 6);
+    }
+}
+
+#[test]
+fn deadline_covers_primary_key_lookups() {
+    // The ids come from the query, so no scan checks anything.
+    let db = seeded(advancing_clock(1000), None, 3000);
+    let ids: Vec<String> = (0..3000).map(|i| format!("'{i:05}'")).collect();
+    let sql = format!(
+        "SELECT VALUE c._id FROM c WHERE c._id IN ({})",
+        ids.join(",")
+    );
+    assert_deadline_applies(&db, &sql, 2);
+    assert_eq!(run_sql(&db, &sql, Some(checks(3))).unwrap().len(), 3000);
+}
+
+#[test]
+fn a_default_deadline_does_not_stop_an_insert() {
+    // Inserted documents come from the caller, not from a query.
+    let db = seeded(advancing_clock(1000), Some(Duration::from_millis(1)), 3000);
+    let txn = db.begin(true).unwrap();
+    let rows = db
+        .collection(C)
+        .find(doc! {})
+        .deadline(Duration::from_secs(1_000_000))
+        .iter_raw(&txn)
+        .unwrap()
+        .count();
+    assert_eq!(rows, 3000);
+}
+
 // ── B — materialization cap ──────────────────────────────────────────────────
 //
 // A *blocking* node (Sort/IndexMerge/GroupBy) buffers its source eagerly when the

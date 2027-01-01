@@ -2,21 +2,29 @@
 //!
 //! The query **deadline** (part A) lives here. A [`Deadline`] bundles a live
 //! clock reader and the absolute instant past which a query must abort; a
-//! [`Ticker`] folds the check into a source node's *existing* per-row closure,
+//! [`Ticker`] folds the check into a node's *existing* per-row closure,
 //! reading the clock once every [`DEADLINE_CHECK_INTERVAL`] rows and yielding
 //! [`ExecError::Timeout`](crate::ExecError::Timeout) when the budget is spent.
+//!
+//! Which nodes tick: those whose rows the nodes below them haven't already
+//! counted. That is the scans, `Unwind` (one row in, many out), `KeyLookup`
+//! (its ids may come from the query itself), and the nodes that drain their
+//! source before handing rows on (`Sort`, `Aggregate`, `Subquery`). Nodes that
+//! pass rows through one at a time (`Filter`, `Project`, …) rely on those.
+//! `Values` doesn't tick: it also feeds inserts, and a read's ids go through
+//! `KeyLookup`.
 //!
 //! The spike (`tasks/resource-limits-spike.md`) showed this is hot-path noise
 //! *only* when folded in like this — wrapping the source in a *separate* adapter
 //! iterator instead costs an extra `Box<dyn Iterator>` vtable hop per row
-//! (~+8%). So the source nodes call [`Ticker::tick`] inside the closure they
+//! (~+8%). So the nodes call [`Ticker::tick`] inside the closure they
 //! already build, never an outer layer.
 
 use std::rc::Rc;
 
 use crate::ExecError;
 
-/// Rows a source node scans between clock reads. A power of two so the periodic
+/// Rows a node handles between clock reads. A power of two so the periodic
 /// check is a cheap mask, not a modulo. Tuned in the spike so the read amortizes
 /// to noise (~one read per 56 µs of scan work) while keeping the deadline tight.
 pub(crate) const DEADLINE_CHECK_INTERVAL: u64 = 1024;
@@ -46,9 +54,9 @@ impl Deadline {
     }
 }
 
-/// Folds the periodic deadline check into a source node's per-row closure. Holds
+/// Folds the periodic deadline check into a node's per-row closure. Holds
 /// the (optional) deadline and a row counter; [`tick`](Self::tick) is called once
-/// per scanned row.
+/// per row.
 ///
 /// With no deadline it is a single predictable branch — the zero-cost default.
 /// With one it reads the clock every [`DEADLINE_CHECK_INTERVAL`] rows. The
@@ -65,7 +73,7 @@ impl Ticker {
         Self { deadline, n: 0 }
     }
 
-    /// Account for one scanned row; `Err(Timeout)` once the deadline elapses.
+    /// Account for one row; `Err(Timeout)` once the deadline elapses.
     #[inline]
     pub(crate) fn tick(&mut self) -> Result<(), ExecError> {
         if let Some(deadline) = &self.deadline {

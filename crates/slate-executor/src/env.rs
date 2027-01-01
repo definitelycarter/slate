@@ -122,8 +122,7 @@ pub struct ExecEnv<'a> {
     /// hook snapshot. `None` (the default) validates no trigger write.
     pub(crate) validator_bindings: Option<Arc<dyn ValidatorBindings>>,
     /// The query's cooperative deadline (Resource Limits RFC, A), shared (`Rc`)
-    /// into each source node so it folds the between-rows check into its scan
-    /// loop. `None` (the default) means no deadline and is zero-cost.
+    /// into each node that checks it between rows (see [`crate::budget`]). `None` (the default) means no deadline and is zero-cost.
     pub(crate) deadline: Option<Rc<Deadline>>,
     /// The query's materialization cap (Resource Limits RFC, B): the max rows a
     /// blocking node (`Sort`/`IndexMerge`/`Distinct`/`Aggregate`) may buffer
@@ -218,8 +217,8 @@ impl<'a> ExecEnv<'a> {
         self
     }
 
-    /// Attach the query's cooperative deadline (Resource Limits RFC, A), folded
-    /// into each source node's scan loop. `None` (the default) is zero-cost.
+    /// Attach the query's cooperative deadline (Resource Limits RFC, A), checked
+    /// between rows (see [`crate::budget`]). `None` (the default) is zero-cost.
     pub fn with_deadline(mut self, deadline: Option<Rc<Deadline>>) -> Self {
         self.deadline = deadline;
         self
