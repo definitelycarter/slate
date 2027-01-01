@@ -374,9 +374,11 @@ fn bad_updates() -> Vec<Document> {
         doc! { "$inc": { "n": "x" } },
         doc! { "$inc": { "n": Bson::Null } },
         doc! { "$inc": { "n": [1] } },
-        // `$pop` only removes the last element; Mongo's `-1` (remove the first)
-        // used to remove the last one too.
-        doc! { "$pop": { "arr": -1 } },
+        // `$pop` takes only `1` (the last element) and `-1` (the first).
+        doc! { "$pop": { "arr": 2 } },
+        doc! { "$pop": { "arr": -2 } },
+        doc! { "$pop": { "arr": -1.5 } },
+        doc! { "$pop": { "arr": true } },
         doc! { "$pop": { "arr": "x" } },
         doc! { "$pop": { "arr": 0 } },
     ]
@@ -649,6 +651,11 @@ fn type_mismatches() -> Vec<(Document, &'static str, &'static str, &'static str)
         (doc! { "$pop": { "z": 1 } }, "$pop", "z", "null"),
         (doc! { "$pop": { "s.x": 1 } }, "$pop", "s", "string"),
         (doc! { "$pop": { "z.x": 1 } }, "$pop", "z", "null"),
+        (doc! { "$pop": { "s": -1 } }, "$pop", "s", "string"),
+        (doc! { "$pop": { "z": -1 } }, "$pop", "z", "null"),
+        (doc! { "$pop": { "s.x": -1 } }, "$pop", "s", "string"),
+        (doc! { "$pop": { "z.x": -1 } }, "$pop", "z", "null"),
+        (doc! { "$pop": { "tags.0": -1 } }, "$pop", "tags", "array"),
         // A dotted path through a non-document (#30).
         (doc! { "$set": { "s.x": 1 } }, "$set", "s", "string"),
         (doc! { "$set": { "z.x": 1 } }, "$set", "z", "null"),
@@ -735,6 +742,8 @@ fn check_missing_field_updates<S: Store + Send + Sync + 'static>(
         // stays), `$unset` through a scalar or a missing field.
         (doc! { "$pop": { "missing": 1 } }, "missing", None),
         (doc! { "$pop": { "missing.x": 1 } }, "missing", None),
+        (doc! { "$pop": { "missing": -1 } }, "missing", None),
+        (doc! { "$pop": { "missing.x": -1 } }, "missing", None),
         (
             doc! { "$rename": { "missing": "s" } },
             "s",

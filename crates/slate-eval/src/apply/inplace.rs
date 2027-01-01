@@ -19,14 +19,17 @@
 //!   overflow error), and from `$rename`'s set over a missing
 //!   source is a no-op;
 //! - **`$push` / `$pop` over the field's own array** — appended/dropped at the
-//!   array tail without re-encoding the array (a non-array field is a type
-//!   mismatch error).
+//!   array tail without re-encoding the array. `$pop: -1` drops the head and
+//!   renumbers the keys of the elements after it, copying their values as they
+//!   are. (A non-array field is a type mismatch error.)
 //!
 //! The byte technique mirrors the (now-removed) `slate-mutation` raw engine:
 //! overwrite in place when the new value keeps the same BSON type and width,
 //! otherwise splice/shift; removal shifts bytes left. Malformed bytes degrade to
 //! a fallback or a no-op rather than panicking (stored documents are validated
 //! on write, so this is defence-in-depth).
+
+use std::io::Write;
 
 use bson::raw::{RawBsonRef, RawDocument, RawDocumentBuf};
 use bson::spec::ElementType;
@@ -87,14 +90,19 @@ pub(crate) fn try_apply(
     for a in assignments {
         let field = &a.path[0];
         match recognize_array_op(&a.value, alias, field) {
-            // Tier 2: append/drop at the array tail.
+            // Tier 2: append at the array tail, or drop at either end.
             Some(ArrayOp::Push(value_expr)) => {
                 if !apply_push(&mut bytes, &env, a, value_expr, dialect)? {
                     return Ok(Outcome::Fallback);
                 }
             }
             Some(ArrayOp::Pop) => {
-                if !apply_pop(&mut bytes, a)? {
+                if !apply_pop(&mut bytes, a, drop_last)? {
+                    return Ok(Outcome::Fallback);
+                }
+            }
+            Some(ArrayOp::PopFirst) => {
+                if !apply_pop(&mut bytes, a, drop_first)? {
                     return Ok(Outcome::Fallback);
                 }
             }
@@ -149,13 +157,14 @@ enum ArrayOp<'a> {
     Push(&'a Expression),
     /// `pop(c.field)` — drop the last element.
     Pop,
+    /// `lpop(c.field)` — drop the first element.
+    PopFirst,
 }
 
-/// Recognize `rpush(c.field, v)` / `pop(c.field)` where the array argument is
-/// exactly the assignment's own target field (`alias.field`) — the only case
-/// where a tail edit is valid. `$lpush` is deliberately *not* matched: a
-/// prepend renumbers every element key, so it has no cheap in-place form and
-/// falls through to the rebuild.
+/// Recognize `rpush(c.field, v)` / `pop(c.field)` / `lpop(c.field)` where the
+/// array argument is exactly the assignment's own target field (`alias.field`)
+/// — the only case where editing that array is valid. `$lpush` has no
+/// in-place form here, so it isn't matched and falls through to the rebuild.
 fn recognize_array_op<'a>(expr: &'a Expression, alias: &str, field: &str) -> Option<ArrayOp<'a>> {
     let Expression::Function { name, args } = expr else {
         return None;
@@ -171,6 +180,9 @@ fn recognize_array_op<'a>(expr: &'a Expression, alias: &str, field: &str) -> Opt
     }
     if name.eq_ignore_ascii_case("pop") && args.len() == 1 && is_own_field(&args[0]) {
         return Some(ArrayOp::Pop);
+    }
+    if name.eq_ignore_ascii_case("lpop") && args.len() == 1 && is_own_field(&args[0]) {
+        return Some(ArrayOp::PopFirst);
     }
     None
 }
@@ -391,13 +403,18 @@ fn array_append(bytes: &mut Vec<u8>, loc: RawFieldLoc, etype: ElementType, value
     true
 }
 
-/// Apply `pop(c.field)`: array → drop the last element (empty array unchanged),
-/// non-array → a type mismatch error, missing → no-op. Returns `Ok(false)` (fall
-/// back, so the rebuild reports the corruption) only when the array doesn't
-/// parse, as [`apply_push`] does.
-fn apply_pop(bytes: &mut Vec<u8>, a: &Assignment) -> ApplyResult<bool> {
+/// Apply `pop(c.field)` / `lpop(c.field)`: array → `drop` one element
+/// ([`drop_last`] or [`drop_first`]; empty array unchanged), non-array → a type
+/// mismatch error, missing → no-op. Returns `Ok(false)` (fall back, so the
+/// rebuild reports the corruption) only when the array doesn't parse, as
+/// [`apply_push`] does.
+fn apply_pop(
+    bytes: &mut Vec<u8>,
+    a: &Assignment,
+    drop: fn(&mut Vec<u8>, RawFieldLoc) -> bool,
+) -> ApplyResult<bool> {
     match locate(bytes, &a.path[0]) {
-        Some(loc) if loc.element_type() == ElementType::Array => Ok(drop_last(bytes, loc)),
+        Some(loc) if loc.element_type() == ElementType::Array => Ok(drop(bytes, loc)),
         Some(loc) => Err(mismatch(a, 0, bson_type_name(loc.element_type()))),
         None => Ok(true),
     }
@@ -427,6 +444,53 @@ fn drop_last(bytes: &mut Vec<u8>, loc: RawFieldLoc) -> bool {
     write_size(bytes, arr_start, new_size);
     update_doc_length(bytes);
     true
+}
+
+/// Drop the first element of the array at `loc` and renumber the rest from
+/// `"0"`; an empty array is left unchanged. The remaining values are copied
+/// byte for byte, but each key is written afresh, since it can lose a digit
+/// (`"10"` → `"9"`). Returns `false` (fall back), leaving `bytes` untouched, if
+/// the array doesn't parse (see [`scan_array`]).
+fn drop_first(bytes: &mut Vec<u8>, loc: RawFieldLoc) -> bool {
+    let arr_start = loc.value_start();
+    let Some(scan) = scan_array(bytes, arr_start) else {
+        return false;
+    };
+    if scan.count == 0 {
+        return true;
+    }
+    let first = arr_start + 4;
+    let Some(kept) = renumbered_tail(bytes, first, scan.terminator) else {
+        return false;
+    };
+    // The size header, the elements and the terminator.
+    let Ok(new_size) = i32::try_from(4 + kept.len() + 1) else {
+        return false;
+    };
+    bytes.splice(first..scan.terminator, kept);
+    write_size(bytes, arr_start, new_size);
+    update_doc_length(bytes);
+    true
+}
+
+/// The array elements in `bytes[first..terminator]` without the first one, keyed
+/// `"0"`, `"1"`, …, or `None` if they don't parse.
+fn renumbered_tail(bytes: &[u8], first: usize, terminator: usize) -> Option<Vec<u8>> {
+    let mut kept = Vec::with_capacity(terminator.checked_sub(first)?);
+    let mut pos = skip_element(bytes, first, terminator)?;
+    let mut index = 0_usize;
+    while pos < terminator {
+        let next = skip_element(bytes, pos, terminator)?;
+        let value = bytes.get(element_value_start(bytes, pos, terminator)?..next)?;
+        kept.push(*bytes.get(pos)?);
+        if write!(kept, "{index}\0").is_err() {
+            return None;
+        }
+        kept.extend_from_slice(value);
+        pos = next;
+        index += 1;
+    }
+    Some(kept)
 }
 
 /// The shape of a well-formed array, from [`scan_array`].
@@ -480,12 +544,15 @@ fn scan_array(bytes: &[u8], arr_start: usize) -> Option<ArrayScan> {
 /// by `end`), or `None` if it runs off the end.
 fn skip_element(bytes: &[u8], pos: usize, end: usize) -> Option<usize> {
     let tb = *bytes.get(pos)?;
-    let mut p = pos + 1;
-    while p < end && bytes[p] != 0x00 {
-        p += 1;
-    }
-    p += 1; // name terminator
-    skip_bson_value(tb, bytes, p)
+    skip_bson_value(tb, bytes, element_value_start(bytes, pos, end)?)
+}
+
+/// Where the value of the `[type][name\0][value]` element at `pos` starts, or
+/// `None` if its name isn't terminated before `end`.
+fn element_value_start(bytes: &[u8], pos: usize, end: usize) -> Option<usize> {
+    let name = pos + 1;
+    let len = bytes.get(name..end)?.iter().position(|&b| b == 0x00)?;
+    Some(name + len + 1)
 }
 
 #[cfg(test)]
@@ -619,6 +686,88 @@ mod tests {
         assert_eq!(bytes, before);
     }
 
+    /// Dropping the first element gives the bytes `bson` writes for the shorter
+    /// array, across every size where a key loses a digit. Siblings on both
+    /// sides of the array stay put.
+    #[test]
+    fn drop_first_matches_bson_encoding_at_every_key_width() {
+        let doc = |items: std::ops::Range<usize>| {
+            // Element types of different widths, so a key and a value can't be
+            // confused for each other.
+            let tags: Vec<Bson> = items
+                .map(|i| match i % 5 {
+                    0 => Bson::Int32(i as i32),
+                    1 => Bson::String(format!("s{i}")),
+                    2 => Bson::Null,
+                    3 => Bson::Array(vec![Bson::Int32(i as i32), Bson::Null]),
+                    _ => Bson::Document(doc! { "0": i as i64 }),
+                })
+                .collect();
+            RawDocumentBuf::try_from(&doc! { "_id": "1", "tags": tags, "x": 1_i32 }).unwrap()
+        };
+        for n in [
+            1, 2, 3, 9, 10, 11, 12, 99, 100, 101, 102, 999, 1000, 1001, 1002,
+        ] {
+            let mut bytes = doc(0..n).as_bytes().to_vec();
+            let loc = locate(&bytes, "tags").unwrap();
+            assert!(drop_first(&mut bytes, loc), "{n} elements");
+            assert_eq!(bytes, doc(1..n).as_bytes(), "{n} elements");
+        }
+    }
+
+    #[test]
+    fn drop_first_empty_array_is_noop() {
+        let mut bytes = rawdoc! { "tags": [] }.as_bytes().to_vec();
+        let before = bytes.clone();
+        let loc = locate(&bytes, "tags").unwrap();
+        assert!(
+            drop_first(&mut bytes, loc),
+            "an empty array is not a fallback"
+        );
+        assert_eq!(bytes, before);
+    }
+
+    /// An array stored with unusual keys still comes out keyed from `"0"`, as
+    /// the rebuild writes it, even where that makes the array longer.
+    #[test]
+    fn drop_first_rewrites_unusual_keys() {
+        let odd = rawdoc! { "tags": { "7": "a", "": "b", "long": "c" }, "x": 1_i32 };
+        let mut bytes = odd.as_bytes().to_vec();
+        // The first element's type byte: document → array.
+        assert_eq!(bytes[4], ElementType::EmbeddedDocument as u8);
+        bytes[4] = ElementType::Array as u8;
+        let loc = locate(&bytes, "tags").unwrap();
+        assert!(drop_first(&mut bytes, loc));
+        let want = rawdoc! { "tags": ["b", "c"], "x": 1_i32 };
+        assert_eq!(bytes, want.as_bytes());
+    }
+
+    /// Truncating a document anywhere, or overwriting any one byte with a few
+    /// awkward values, either edits or falls back, for both ends; none panics.
+    #[test]
+    fn drops_never_panic_on_corrupt_bytes() {
+        let good = rawdoc! { "tags": ["a", 1_i32, [2_i32], { "k": "v" }], "x": 1_i32 };
+        let good = good.as_bytes();
+        let loc = locate(good, "tags").unwrap();
+        for at in 0..good.len() {
+            let truncated = good[..at].to_vec();
+            let flipped = [0x00, 0x01, 0x7F, 0x80, 0xFF].map(|b| {
+                let mut bytes = good.to_vec();
+                bytes[at] = b;
+                bytes
+            });
+            for bytes in flipped.into_iter().chain([truncated]) {
+                for drop in [drop_first, drop_last] {
+                    let mut edited = bytes.clone();
+                    // The header of a buffer this short can't be updated.
+                    if edited.len() >= 4 && !drop(&mut edited, loc) {
+                        assert_eq!(edited, bytes, "a fallback must not edit");
+                    }
+                }
+            }
+        }
+    }
+
     // ── corrupted array headers ───────────────────────────────────────────────
 
     /// `{ tags: ["a", "b"], x: 1, y: "hello" }`: siblings after the array, so a
@@ -703,12 +852,14 @@ mod tests {
     }
 
     #[test]
-    fn drop_last_with_inconsistent_array_size_falls_back_untouched() {
+    fn drops_with_inconsistent_array_size_fall_back_untouched() {
         for size in bad_sizes() {
-            let (mut bytes, loc) = corrupted_tags(size);
-            let before = bytes.clone();
-            assert!(!drop_last(&mut bytes, loc), "size {size}");
-            assert_eq!(bytes, before, "size {size}");
+            for drop in [drop_last, drop_first] {
+                let (mut bytes, loc) = corrupted_tags(size);
+                let before = bytes.clone();
+                assert!(!drop(&mut bytes, loc), "size {size}");
+                assert_eq!(bytes, before, "size {size}");
+            }
         }
     }
 
@@ -739,32 +890,36 @@ mod tests {
     fn pop_on_oversized_array_header_falls_back() {
         let bytes = oversized_tags_doc();
         let old = RawDocument::from_bytes(&bytes).unwrap();
-        let pop = array_op("pop", vec![]);
-        assert!(is_fallback(old, std::slice::from_ref(&pop)));
-        let got = crate::apply_assignments(
-            old,
-            "c",
-            &[pop],
-            &Document::new(),
-            slate_ast::Dialect::Cosmos,
-        );
-        // The rebuild then rejects the malformed bytes instead of returning a
-        // document with `x` dropped, or reporting it unchanged.
-        assert!(matches!(got, Err(ApplyError::Eval(_))), "{got:?}");
+        for name in ["pop", "lpop"] {
+            let pop = array_op(name, vec![]);
+            assert!(is_fallback(old, std::slice::from_ref(&pop)), "{name}");
+            let got = crate::apply_assignments(
+                old,
+                "c",
+                &[pop],
+                &Document::new(),
+                slate_ast::Dialect::Cosmos,
+            );
+            // The rebuild then rejects the malformed bytes instead of returning
+            // a document with `x` dropped, or reporting it unchanged.
+            assert!(matches!(got, Err(ApplyError::Eval(_))), "{name}: {got:?}");
+        }
     }
 
     #[test]
     fn pop_on_empty_array_is_unchanged() {
         let raw = rawdoc! { "tags": [], "x": 1_i32 };
-        assert_eq!(done(&raw, &[array_op("pop", vec![])]), None);
-        let got = crate::apply_assignments(
-            &raw,
-            "c",
-            &[array_op("pop", vec![])],
-            &Document::new(),
-            slate_ast::Dialect::Cosmos,
-        );
-        assert!(matches!(got, Ok(None)), "{got:?}");
+        for name in ["pop", "lpop"] {
+            assert_eq!(done(&raw, &[array_op(name, vec![])]), None, "{name}");
+            let got = crate::apply_assignments(
+                &raw,
+                "c",
+                &[array_op(name, vec![])],
+                &Document::new(),
+                slate_ast::Dialect::Cosmos,
+            );
+            assert!(matches!(got, Ok(None)), "{name}: {got:?}");
+        }
     }
 
     #[test]

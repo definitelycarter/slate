@@ -738,39 +738,31 @@ fn array_op(operator: &str, value: RawBsonRef, out: &mut Vec<Assignment>) -> Res
     Ok(())
 }
 
+/// `$pop: 1` → `pop(field)` (the last element), `$pop: -1` → `lpop(field)` (the
+/// first). MongoDB accepts no other value.
 fn pop_op(value: RawBsonRef, out: &mut Vec<Assignment>) -> Result<()> {
     for entry in op_subdoc(value, "$pop")?.iter() {
         let (field, v) = entry.map_err(malformed_update)?;
-        // `POP` removes the last element: Mongo's `1`. Its `-1` removes the
-        // first, which `POP` can't do, so refuse it rather than pop the wrong end.
         let n = match v {
             RawBsonRef::Int32(n) => Some(f64::from(n)),
             RawBsonRef::Int64(n) => Some(n as f64),
             RawBsonRef::Double(n) => Some(n),
             _ => None,
         };
-        match n {
-            Some(1.0) => {}
-            Some(-1.0) => {
-                return Err(TranslateError::Unsupported(
-                    Input::Update,
-                    format!(
-                        "$pop -1 (remove the first element) on field '{}'",
-                        field.as_str()
-                    ),
-                ));
-            }
+        let func = match n {
+            Some(1.0) => "pop",
+            Some(-1.0) => "lpop",
             _ => {
                 return Err(TranslateError::Malformed(
                     Input::Update,
-                    format!("$pop on field '{}' expects 1", field.as_str()),
+                    format!("$pop on field '{}' expects 1 or -1", field.as_str()),
                 ));
             }
-        }
+        };
         out.push(Assignment {
             path: split_path(field.as_str()),
             value: Expression::Function {
-                name: "pop".into(),
+                name: func.into(),
                 args: vec![path(field.as_str())],
             },
             op: UpdateOp::Pop,
@@ -1466,17 +1458,49 @@ mod tests {
                 "malformed update: $inc on field 'n' expects a number",
             ),
             (
-                doc! { "$pop": { "xs": -1 } },
-                "unsupported update: $pop -1 (remove the first element) on field 'xs'",
-            ),
-            (
                 doc! { "$pop": { "xs": 2 } },
-                "malformed update: $pop on field 'xs' expects 1",
+                "malformed update: $pop on field 'xs' expects 1 or -1",
             ),
         ];
         for (update, want) in cases {
             let err = ua(update.clone()).unwrap_err();
             assert_eq!(err.to_string(), want, "{update:?}");
+        }
+    }
+
+    #[test]
+    fn pop_picks_the_end_by_sign() {
+        let one = [Bson::Int32(1), Bson::Int64(1), Bson::Double(1.0)];
+        let minus_one = [Bson::Int32(-1), Bson::Int64(-1), Bson::Double(-1.0)];
+        for (values, func) in [(one, "pop"), (minus_one, "lpop")] {
+            for v in values {
+                let got = ua(doc! { "$pop": { "a.xs": v.clone() } }).unwrap();
+                let want = Assignment {
+                    path: split_path("a.xs"),
+                    value: Expression::Function {
+                        name: func.into(),
+                        args: vec![path("a.xs")],
+                    },
+                    op: UpdateOp::Pop,
+                };
+                assert_eq!(got, vec![want], "{v:?}");
+            }
+        }
+        for v in [
+            Bson::Int32(0),
+            Bson::Int32(-2),
+            Bson::Int64(i64::MIN),
+            Bson::Double(-1.5),
+            Bson::Double(f64::NAN),
+            Bson::String("-1".into()),
+            Bson::Boolean(true),
+            Bson::Null,
+        ] {
+            let got = ua(doc! { "$pop": { "xs": v.clone() } });
+            assert!(
+                matches!(got, Err(TranslateError::Malformed(Input::Update, _))),
+                "{v:?}: {got:?}"
+            );
         }
     }
 

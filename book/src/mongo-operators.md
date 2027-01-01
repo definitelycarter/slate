@@ -301,10 +301,12 @@ null) is a type mismatch.
 
 ```json
 { "$pop": { "history": 1 } }
+{ "$pop": { "queue": -1 } }
 ```
-Removes the last element of the array — desugars to [`POP(c.field)`](./functions.md#poparr).
-The value must be `1`; MongoDB's `-1` (remove the first element) is not supported
-and is rejected ([#28](https://github.com/definitelycarter/slate/issues/28)). Popping a missing field (or a path through one) changes nothing;
+Removes one element of the array: `1` removes the last, desugaring to
+[`POP(c.field)`](./functions.md#poparr), and `-1` removes the first, desugaring to
+[`LPOP(c.field)`](./functions.md#lpoparr). Any other value is rejected. An empty
+array stays empty. Popping a missing field (or a path through one) changes nothing;
 a stored value that isn't an array (including null), or a dotted path through a
 scalar or null (`"a.b"` where `a` is a string), is a type mismatch.
 
@@ -368,7 +370,7 @@ own earlier documents is an open decision ([#54](https://github.com/definitelyca
 mismatch; MongoDB supports it (`1.5` → `2.5`). Slate's `INC` handles int, long
 and double only ([#79](https://github.com/definitelycarter/slate/issues/79)).
 
-The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`) still
+The SQL functions behind these operators (`INC`, `RPUSH`, `LPUSH`, `POP`, `LPOP`) still
 return `undefined` for an argument of the wrong type, like every other function,
 and `INC` returns `undefined` for an Int64 overflow, like integer `+`; only the
 update path turns these into errors.

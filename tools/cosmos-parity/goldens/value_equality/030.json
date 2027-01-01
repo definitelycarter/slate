@@ -1,0 +1,12 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE SETINTERSECT([{'a': 1, 'b': 2}], [{'b': 2, 'a': 1}])",
+  "result": [
+    [
+      {
+        "a": 1,
+        "b": 2
+      }
+    ]
+  ]
+}

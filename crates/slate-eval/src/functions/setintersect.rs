@@ -9,9 +9,7 @@ use crate::value::Value;
 
 use super::{arity, contains_eq, into_array};
 
-/// `_dialect` is the query's comparator. Elements still compare with
-/// `contains_eq` under every dialect; moving to the shared comparator is #118.
-pub(super) fn eval(name: &str, args: Vec<Value>, _dialect: Dialect) -> Result<Value> {
+pub(super) fn eval(name: &str, args: Vec<Value>, dialect: Dialect) -> Result<Value> {
     arity(name, &args, 2)?;
     let mut it = args.into_iter();
     let (Some(arr1), Some(arr2)) = (
@@ -22,7 +20,7 @@ pub(super) fn eval(name: &str, args: Vec<Value>, _dialect: Dialect) -> Result<Va
     };
     let mut out: Vec<Bson> = Vec::new();
     for b in arr2 {
-        if contains_eq(&arr1, &b) && !contains_eq(&out, &b) {
+        if contains_eq(&arr1, &b, dialect) && !contains_eq(&out, &b, dialect) {
             out.push(b);
         }
     }
@@ -31,8 +29,9 @@ pub(super) fn eval(name: &str, args: Vec<Value>, _dialect: Dialect) -> Result<Va
 
 #[cfg(test)]
 mod tests {
-    use super::super::{call_cosmos as call, def};
-    use bson::Bson;
+    use super::super::{call as call_in, call_cosmos as call, def};
+    use bson::{Bson, bson};
+    use slate_ast::Dialect;
 
     fn nums(v: &[i32]) -> Bson {
         Bson::Array(v.iter().map(|&n| Bson::Int32(n)).collect())
@@ -92,5 +91,49 @@ mod tests {
             call("SETINTERSECT", vec![def(a1), def(a2)]).unwrap(),
             def(expected)
         );
+    }
+
+    #[test]
+    fn nested_values_compare_by_value() {
+        // Checked on the Cosmos emulator (#118). The Mongo dialect uses the
+        // same comparator for now.
+        for dialect in [Dialect::Cosmos, Dialect::Mongo] {
+            for (a, b, expected) in [
+                // Numbers by value, at any depth; the result is `arr2`'s element.
+                (bson!([1]), bson!([1.0]), bson!([1.0])),
+                (bson!([[1]]), bson!([[1.0]]), bson!([[1.0]])),
+                (bson!([{"x": 1}]), bson!([{"x": 1.0}]), bson!([{"x": 1.0}])),
+                (
+                    bson!([{"x": [{"y": 1}]}]),
+                    bson!([{"x": [{"y": 1_i64}]}]),
+                    bson!([{"x": [{"y": 1_i64}]}]),
+                ),
+                // Equal elements of `arr2` appear once.
+                (bson!([[1]]), bson!([[1], [1.0]]), bson!([[1]])),
+                // Document key order doesn't matter; array order does.
+                (
+                    bson!([{"a": 1, "b": 2}]),
+                    bson!([{"b": 2, "a": 1}]),
+                    bson!([{"b": 2, "a": 1}]),
+                ),
+                (bson!([[1, 2]]), bson!([[2, 1]]), bson!([])),
+                (bson!([{"a": 1}]), bson!([{"a": 1, "b": 2}]), bson!([])),
+                (bson!([1]), bson!([[1]]), bson!([])),
+                // `NaN` equals nothing, itself included, as for `=`.
+                (bson!([(f64::NAN)]), bson!([(f64::NAN)]), bson!([])),
+                (bson!([[(f64::NAN)]]), bson!([[(f64::NAN)]]), bson!([])),
+            ] {
+                assert_eq!(
+                    call_in(
+                        "SETINTERSECT",
+                        vec![def(a.clone()), def(b.clone())],
+                        dialect
+                    )
+                    .unwrap(),
+                    def(expected),
+                    "SETINTERSECT({a}, {b}) under {dialect:?}"
+                );
+            }
+        }
     }
 }

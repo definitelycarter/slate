@@ -15,8 +15,8 @@ operator (`$not`, `$nor`, `$elemMatch`, …) is a hard error, not a silent fallb
 `$in`, `$nin` and `$ne` are translated (see
 [Mongo operators](./mongo-operators.md#in-nin)); an indexed `$in` plans as an
 `IndexMerge` of index lookups, like SQL `IN`, and an `_id` list as
-[key lookups](./querying.md#primary-key-lookups). An `_id` list that holds a number still
-scans, until [#88](https://github.com/definitelycarter/slate/issues/88) settles how numeric ids match.
+[key lookups](./querying.md#primary-key-lookups), which find a numeric `_id` whichever
+number type it was stored as.
 
 **Testing the engine.** Correctness is covered by per-crate unit tests plus the
 external Cosmos parity harness (`tools/cosmos-parity`), which diffs against the real
@@ -260,15 +260,12 @@ uninstrumented. Most have shipped; what remains is linked to its issue:
   `Decimal128` joins the `f64` number tower for eval/sort/aggregates; stored bytes
   untouched. Known gap: an indexed query misses documents whose field holds a
   `Decimal128` ([#65](https://github.com/definitelycarter/slate/issues/65)).
-- **Mongo comparator** — *planned* ([#118](https://github.com/definitelycarter/slate/issues/118)). Each query
+- **Mongo comparator** — *planned* ([#132](https://github.com/definitelycarter/slate/issues/132)). Each query
   already runs under a comparison `Dialect` (Mongo or Cosmos), set per API on its
   execution env and baked into every comparing operator; both use the Cosmos rule
   today. Still to do: ordered document equality for the Mongo API (`{a:1,b:2}` ≠
-  `{b:2,a:1}`, as MongoDB compares them); first-occurrence-wins for duplicate keys
-  under the Cosmos comparator (decoding keeps the last today); and the set
-  functions using the shared comparator instead of their own `bson_eq`, so
-  `SETINTERSECT`/`SETUNION` treat `[1]` and `[1.0]` as equal (#118), as
-  `ARRAY_CONTAINS_ALL`/`_ANY` should too.
+  `{b:2,a:1}`, as MongoDB compares them); and first-occurrence-wins for duplicate
+  keys under the Cosmos comparator (decoding keeps the last today).
 - **Array-element update paths** — *planned* ([#53](https://github.com/definitelycarter/slate/issues/53)). `$set`/`$inc`/`$unset` on
   `"tags.0"` (set the element, pad past the end with nulls, `$unset` to null, as
   MongoDB does). Until then an update path into an array is a

@@ -378,6 +378,12 @@ fn bench_transforms(group: &mut BenchmarkGroup<'_, WallTime>) {
             arg: sv("c.score"),
             slot: "$agg0".into(),
         }];
+        // SUM(score) by name: every row is its own group, so finding a row's group
+        // must not cost more as the groups pile up (#121).
+        let distinct_keys = vec![GroupKey {
+            slot: "$key0".into(),
+            expr: sv("c.name"),
+        }];
         // ARRAY_AGG(score) by status (2 groups): gathers each group's scores into
         // an array — the n/2-element collection cost dominates over COUNT/SUM.
         let array_agg_aggs = vec![AggregateExpr {
@@ -646,6 +652,27 @@ fn bench_transforms(group: &mut BenchmarkGroup<'_, WallTime>) {
                     |d| {
                         let src = bench::aggregate(
                             sum_keys.clone(),
+                            sum_aggs.clone(),
+                            alias(),
+                            bench::values(d),
+                        )
+                        .unwrap();
+                        black_box(bench::collect(src).unwrap())
+                    },
+                    BatchSize::PerIteration,
+                )
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::from_parameter(format!("aggregate_sum_distinct_keys/{n}")),
+            &n,
+            |b, _| {
+                b.iter_batched(
+                    || docs.clone(),
+                    |d| {
+                        let src = bench::aggregate(
+                            distinct_keys.clone(),
                             sum_aggs.clone(),
                             alias(),
                             bench::values(d),

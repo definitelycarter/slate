@@ -268,7 +268,7 @@ conservative superset.
 | `CONTAINS(x, sub)` (substring), `ENDSWITH(x, suf)` (suffix), general `REGEXMATCH` | a substring/suffix/arbitrary pattern is not a contiguous prefix range on a forward index (`contains.rs`, `endswith.rs`, `regexmatch.rs`) |
 | `UPPER/LOWER/LEFT/RIGHT/SUBSTRING/TRIM/REPLACE/CONCAT/…`, all Math/Integer/bitwise (`ABS`, `CEILING`, `INTADD`, …), all Date/time (`DATETIMEADD`, `DATETIMEPART`, `TICKSTODATETIME`, …) | a function *wrapping* the field breaks key order — `f(x) = c` is not a range on `x`. See [expression indexes](#function-of-field--expression-indexes) (explicit non-goal). Note a *bare* DateTime field still ranges normally; only the conversion functions are opaque |
 | `ARRAY_LENGTH(x)=n`, `ARRAY_SLICE/CONCAT`, `SETINTERSECT/UNION` | a derived scalar/array, not a point/range on the stored field |
-| `CHOOSE`, `IIF`, `OBJECTTOARRAY`, `TOSTRING`, `STRINGTO*`, `LPUSH/RPUSH/POP` | computed values / write-side helpers, never an indexed field on one side |
+| `CHOOSE`, `IIF`, `OBJECTTOARRAY`, `TOSTRING`, `STRINGTO*`, `LPUSH/RPUSH/POP/LPOP` | computed values / write-side helpers, never an indexed field on one side |
 | `ST_DISTANCE`, `ST_WITHIN`, `ST_INTERSECTS` | sargable, but via a **spatial covering**, not this recogniser's scalar arms — see the [Spatial Index RFC](./spatial-index.md) |
 | `COUNT/SUM/AVG/MIN/MAX` | aggregates over a group, not row predicates |
 

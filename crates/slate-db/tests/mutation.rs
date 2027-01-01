@@ -414,6 +414,105 @@ fn mutation_pop() {
     assert_eq!(get_str_array(&d, "stack"), vec!["a", "b"]);
 }
 
+/// `$pop` through `find`, at both ends and on arrays whose element keys change
+/// length, on a plain and an indexed collection. Each case runs on the in-place
+/// path and, with a dotted `$set` beside it, on the rebuild path.
+#[test]
+fn mutation_pop_either_end() {
+    for indexed in [false, true] {
+        let (db, _dir) = temp_db();
+        create_collection(&db, COLLECTION);
+        if indexed {
+            let txn = db.begin(false).unwrap();
+            for path in ["xs", "xs.[]"] {
+                db.collection(COLLECTION)
+                    .indexes()
+                    .create(path, IndexOptions::default())
+                    .execute(&txn)
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        for n in [0, 1, 2, 3, 10, 11, 12, 100, 101, 102] {
+            // The first and last values repeat inside longer arrays, so popping
+            // one must not drop the index entry the other still needs.
+            let xs: Vec<i32> = (0..n).map(|i| i % 9).collect();
+            for (end, want) in [
+                (1, xs.split_last().map_or(&[][..], |(_, rest)| rest)),
+                (-1, xs.split_first().map_or(&[][..], |(_, rest)| rest)),
+            ] {
+                for dotted in [false, true] {
+                    let case = format!("indexed {indexed}, {n} elements, $pop {end}, {dotted}");
+                    let txn = db.begin(false).unwrap();
+                    let posts = db.collection(COLLECTION);
+                    posts
+                        .insert_one(doc! { "_id": "r1", "xs": &xs, "after": "kept" })
+                        .execute(&txn)
+                        .unwrap();
+                    let mut update = doc! { "$pop": { "xs": end } };
+                    let mut expected = doc! { "_id": "r1", "xs": want, "after": "kept" };
+                    if dotted {
+                        update.insert("$set", doc! { "d.e": 1 });
+                        expected.insert("d", doc! { "e": 1 });
+                    }
+                    posts
+                        .find(doc! { "_id": "r1" })
+                        .update(update)
+                        .one()
+                        .execute(&txn)
+                        .unwrap();
+                    txn.commit().unwrap();
+
+                    let txn = db.begin(true).unwrap();
+                    let got = posts
+                        .find(doc! { "_id": "r1" })
+                        .iter_raw(&txn)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    // Compare bytes: decoding an array ignores its element keys.
+                    let expected = bson::RawDocumentBuf::try_from(&expected).unwrap();
+                    assert_eq!(got.as_bytes(), expected.as_bytes(), "{case}");
+                    for v in 0..9 {
+                        let hits = posts.find(doc! { "xs": v }).iter_raw(&txn).unwrap().count();
+                        assert_eq!(hits, usize::from(want.contains(&v)), "{case}: xs = {v}");
+                    }
+                    txn.rollback().unwrap();
+                    let report = db.verify(slate_db::DEFAULT_CF, COLLECTION).unwrap();
+                    assert!(report.ok(), "{case}: {:?}", report.issues);
+
+                    let txn = db.begin(false).unwrap();
+                    posts
+                        .find(doc! { "_id": "r1" })
+                        .delete()
+                        .execute(&txn)
+                        .unwrap();
+                    txn.commit().unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// `LPOP` is callable from SQL, beside `POP`.
+#[test]
+fn lpop_in_sql() {
+    let (db, _dir) = temp_db();
+    create_collection(&db, COLLECTION);
+    let txn = db.begin(true).unwrap();
+    let got: Vec<Bson> = db
+        .collection(COLLECTION)
+        .query("SELECT VALUE [LPOP([1, 2, 3]), lpop([]), POP([1, 2, 3])]")
+        .iter::<Bson>(&txn)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let ints = |v: &[i64]| Bson::Array(v.iter().map(|n| Bson::Int64(*n)).collect());
+    let want = Bson::Array(vec![ints(&[2, 3]), ints(&[]), ints(&[1, 2])]);
+    assert_eq!(got, vec![want]);
+}
+
 #[test]
 fn mutation_multiple_operators() {
     let (db, _dir) = temp_db();
