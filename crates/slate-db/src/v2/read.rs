@@ -74,6 +74,8 @@ impl<'a, F> FindBuilder<'a, F> {
     }
 
     /// Order the result by `field` (chainable; later calls append further keys).
+    /// Values sort in MongoDB's order: numbers before strings before booleans, and
+    /// an array by its smallest element ascending or its largest descending.
     pub fn sort(mut self, field: &str, direction: SortDirection) -> Self {
         self.options.sort.push(Sort {
             field: field.to_string(),

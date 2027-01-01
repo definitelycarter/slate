@@ -415,6 +415,12 @@ Targeted hardening tests, on the memory and redb stores:
   overwrite the field. An `$inc` that overflows an Int64 returns
   `DbError::NumericOverflow` and leaves the document alone; it used to panic in
   debug builds and write a wrapped value in release builds (#62).
+- **Sort order** — *covered* (`slate-eval/src/sort.rs`,
+  `slate-db/tests/find_sql_sort_parity.rs`). `find().sort()` and sorted
+  `distinct` match the order MongoDB 8.0.12 returned for every BSON type
+  but the deprecated DBPointer, in both directions; `ORDER BY` sorts arrays element by element, then documents;
+  both rules are checked to be total orders over mixed values
+  ([#71](https://github.com/definitelycarter/slate/issues/71)).
 - **NaN ordering** — *covered* (`slate-db/tests/nan_ordering.rs`). `ORDER BY`,
   `find().sort()`, sorted `distinct`, `GROUP BY` and `MIN`/`MAX` place `NaN`
   below every other number in any insertion order, both from a full scan and

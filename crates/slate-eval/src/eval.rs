@@ -695,10 +695,10 @@ pub fn compare_bson(a: &Bson, b: &Bson) -> Option<Ordering> {
 }
 
 /// Total order over two defined BSON values: the numeric/lexicographic rule
-/// where they're comparable, else a stable cross-domain type ranking. Shared by
-/// [`order_values`] (`ORDER BY`) and the `MIN`/`MAX` aggregates so all of them
-/// agree on ordering. It is not an equality test: two different arrays (or
-/// documents, or `ObjectId`s) sort as equal here, so `GROUP BY` and `=` use
+/// where they're comparable, else a stable cross-domain type ranking. This is
+/// the order of the `MIN`/`MAX` aggregates; `ORDER BY` and `find().sort()` have
+/// their own rules in [`crate::sort`]. It is not an equality test: two different
+/// arrays (or documents, or `ObjectId`s) tie here, so `GROUP BY` and `=` use
 /// [`group_values_equal`] and [`values_equal`] instead.
 ///
 /// Numbers follow MongoDB: `NaN` equals `NaN` and sorts below every other
@@ -719,24 +719,12 @@ pub fn order_bson(a: &Bson, b: &Bson) -> Ordering {
 /// Total order over `f64` for sorting: the usual numeric order (so `-0.0` ties
 /// `0.0`), with every `NaN` equal to every other `NaN` and below all non-`NaN`
 /// values.
-fn order_f64(x: f64, y: f64) -> Ordering {
+pub(crate) fn order_f64(x: f64, y: f64) -> Ordering {
     x.partial_cmp(&y)
         .unwrap_or_else(|| y.is_nan().cmp(&x.is_nan()))
 }
 
-/// Total order over values, for `ORDER BY`. Undefined sorts first; values from
-/// different domains fall back to a stable type ranking. This is the single
-/// definition of sort ordering, shared by the in-memory engine here and the v2
-/// `slate-executor` `Sort` node.
-pub fn order_values(a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::Undefined, Value::Undefined) => Ordering::Equal,
-        (Value::Undefined, _) => Ordering::Less,
-        (_, Value::Undefined) => Ordering::Greater,
-        (Value::Defined(x), Value::Defined(y)) => order_bson(x, y),
-    }
-}
-
+/// The type ranking of [`order_bson`].
 fn type_rank(b: &Bson) -> u8 {
     match b {
         Bson::Null => 0,
