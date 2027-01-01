@@ -1,6 +1,7 @@
 //! `$in` on the primary key, and SQL `c._id IN (…)`, planned as key lookups
 //! (#137): the same rows as a scan for every id type, repeated, missing, null and
-//! non-scalar values, and the lists that must keep scanning.
+//! non-scalar values, and the lists that must keep scanning. `id_numbers.rs` covers
+//! numeric ids in depth.
 
 use bson::oid::ObjectId;
 use bson::{Bson, DateTime, RawDocumentBuf, doc, rawdoc};
@@ -158,22 +159,42 @@ fn repeated_and_missing_ids() {
     );
 }
 
+/// A number is looked up under every type it could be stored as (#88): `ids` is
+/// how many that makes.
 #[test]
-fn a_list_with_a_number_still_scans() {
+fn a_list_with_a_number_is_looked_up() {
     let db = seed();
-    for (values, expected) in [
-        (vec![Bson::Int32(1), "a".into()], vec![0, 9, 10, 11]),
-        (vec!["a".into(), Bson::Int64(1)], vec![0, 9, 10, 11]),
+    for (values, ids, expected) in [
+        (vec![Bson::Int32(1), "a".into()], 4, vec![0, 9, 10, 11]),
+        (vec!["a".into(), Bson::Int64(1)], 4, vec![0, 9, 10, 11]),
         (
             vec![Bson::Double(1.0), Bson::Int32(0)],
+            7,
             vec![9, 10, 11, 12, 13],
         ),
+        (vec![Bson::Int32(1), Bson::Int32(1)], 3, vec![9, 10, 11]),
+        (vec![Bson::Int32(1), Bson::Double(1.0)], 3, vec![9, 10, 11]),
+        (vec![Bson::Double(2.5), Bson::Double(3.5)], 2, vec![14]),
+    ] {
+        assert_key_lookup(&explain(&db, id_in(values.clone())), ids);
+        assert_eq!(same_as_scan(&db, id_in(values)), expected);
+    }
+}
+
+/// From 2^53 up, `=` matches more integers than can be looked up, and a
+/// `Decimal128` can't be a stored id but can equal one.
+#[test]
+fn a_list_with_a_number_a_lookup_cannot_answer_still_scans() {
+    let db = seed();
+    for (values, expected) in [
         (
             vec![Bson::Decimal128("1".parse().unwrap()), "a".into()],
             vec![0, 9, 10, 11],
         ),
+        (vec![Bson::Int64(1 << 53), "a".into()], vec![0]),
+        (vec![Bson::Double(-1e17), "a".into()], vec![0]),
+        // `find` doesn't plan an equality with NaN as one; it matches nothing.
         (vec![Bson::Double(f64::NAN), "a".into()], vec![0]),
-        (vec![Bson::Int32(1), Bson::Int32(1)], vec![9, 10, 11]),
     ] {
         let plan = explain(&db, id_in(values.clone()));
         assert!(scans(&plan), "expected a scan for {values:?}: {plan}");

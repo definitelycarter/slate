@@ -15,8 +15,8 @@ operator (`$not`, `$nor`, `$elemMatch`, …) is a hard error, not a silent fallb
 `$in`, `$nin` and `$ne` are translated (see
 [Mongo operators](./mongo-operators.md#in-nin)); an indexed `$in` plans as an
 `IndexMerge` of index lookups, like SQL `IN`, and an `_id` list as
-[key lookups](./querying.md#primary-key-lookups). An `_id` list that holds a number still
-scans, until [#88](https://github.com/definitelycarter/slate/issues/88) settles how numeric ids match.
+[key lookups](./querying.md#primary-key-lookups), which find a numeric `_id` whichever
+number type it was stored as.
 
 **Testing the engine.** Correctness is covered by per-crate unit tests plus the
 external Cosmos parity harness (`tools/cosmos-parity`), which diffs against the real
