@@ -141,10 +141,10 @@ struct Group {
 /// `hash_keys` is a randomly keyed SipHash in production, because queries can
 /// come from untrusted users and a query can supply its own keys (`JOIN x IN
 /// [...]`): with an unkeyed hash, crafted keys could all share one bucket and
-/// bring back the rows × groups search. The key doesn't reach inside
-/// documents, whose fields [`hash_group_value`] hashes unkeyed, or types it
-/// hashes only in part (a DBPointer). Crafted keys of those kinds can still
-/// collide, which is no worse than searching every group.
+/// bring back the rows × groups search. [`hash_group_value`] uses it for
+/// document fields too. On `wasm32-unknown-unknown` the standard library has no
+/// randomness and keys [`RandomState`] with memory addresses, so there the key
+/// may be predictable.
 struct Groups<S> {
     list: Vec<Group>,
     /// Hash → the newest group with it; older ones follow `Group::same_hash`.
@@ -221,7 +221,7 @@ impl<S: BuildHasher> Groups<S> {
     fn hash(&self, keys: &[Value]) -> u64 {
         let mut hasher = self.hash_keys.build_hasher();
         for key in keys {
-            hash_group_value(key, self.dialect, &mut hasher);
+            hash_group_value(key, self.dialect, &self.hash_keys, &mut hasher);
         }
         hasher.finish()
     }

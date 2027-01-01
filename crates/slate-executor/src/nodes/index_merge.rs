@@ -134,7 +134,7 @@ fn whole_id<'r>(
 
 /// A document id as a set key, equal only to the same bytes of the same BSON
 /// type.
-struct DocId<'a>(RawBsonRef<'a>);
+pub(super) struct DocId<'a>(pub(super) RawBsonRef<'a>);
 
 impl PartialEq for DocId<'_> {
     fn eq(&self, other: &Self) -> bool {

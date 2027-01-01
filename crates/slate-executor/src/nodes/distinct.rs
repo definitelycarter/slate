@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
 
 use bson::RawBson;
 use bson::raw::RawBsonRef;
@@ -33,6 +33,7 @@ use slate_eval::EvalError;
 use slate_eval::raweval::{hash_group_raw, raw_group_values_equal};
 use slate_planner::DistinctMode;
 
+use super::index_merge::DocId;
 use crate::budget;
 use crate::{ExecError, ValueIter};
 
@@ -54,7 +55,7 @@ pub(crate) fn execute<'a>(
         DistinctMode::FlattenedValues => (true, Equality::Value(dialect)),
         DistinctMode::Ids => (false, Equality::Bytes),
     };
-    let mut seen = Seen::new(equality);
+    let mut seen = Seen::new(equality, RandomState::new());
     Box::new(source.flat_map(move |item| {
         let mut emitted: Vec<Result<Option<RawBson>, ExecError>> = match item {
             Ok(Some(value)) => emit_distinct(value, flatten, &mut seen),
@@ -76,7 +77,7 @@ pub(crate) fn execute<'a>(
 fn emit_distinct(
     value: RawBson,
     flatten: bool,
-    seen: &mut Seen,
+    seen: &mut Seen<impl BuildHasher>,
 ) -> Vec<Result<Option<RawBson>, ExecError>> {
     match value {
         RawBson::Array(arr) if flatten => {
@@ -113,18 +114,6 @@ enum Equality {
 }
 
 impl Equality {
-    /// The dialect whose [`hash_group_raw`] buckets the values. Byte-identical
-    /// values are equal under every dialect, so they hash alike under any of
-    /// them: [`Equality::Bytes`] can bucket by any dialect's value hash. Values
-    /// that are equal but stored differently share a bucket and are told apart
-    /// by [`Equality::same`].
-    fn hash_dialect(self) -> Dialect {
-        match self {
-            Equality::Value(dialect) => dialect,
-            Equality::Bytes => Dialect::Cosmos,
-        }
-    }
-
     /// Whether `a` and `b`, whose hashes matched, are the same value.
     fn same(self, a: RawBsonRef<'_>, b: RawBsonRef<'_>) -> Result<bool, ExecError> {
         match self {
@@ -135,36 +124,58 @@ impl Equality {
 }
 
 /// The distinct values seen so far, bucketed by a hash that agrees with the
-/// set's [`Equality`] ([`hash_group_raw`]). The values themselves are kept, not
+/// set's [`Equality`] ([`Seen::hash`]). The values themselves are kept, not
 /// just their hashes, so a hash collision can never merge two different
 /// values: a hash match is confirmed by comparing the values.
-struct Seen {
+///
+/// `hash_keys` is a randomly keyed SipHash in production, for the same reason as
+/// in the `Aggregate` node's `Groups` (which also explains the limit on wasm):
+/// under a hash they could predict, crafted values would all share one bucket
+/// and each would be compared with every other. Giving a cheap
+/// multiply-and-rotate hash a random start isn't enough, because some inputs
+/// collide whatever it starts from.
+struct Seen<S> {
     buckets: HashMap<u64, Bucket, BuildHasherDefault<PassThrough>>,
     /// Distinct values kept, across all buckets (the materialization count).
     len: usize,
     /// When two values are the same.
     equality: Equality,
+    hash_keys: S,
 }
 
-impl Seen {
-    fn new(equality: Equality) -> Self {
+impl<S: BuildHasher> Seen<S> {
+    fn new(equality: Equality, hash_keys: S) -> Self {
         Self {
             buckets: HashMap::default(),
             len: 0,
             equality,
+            hash_keys,
         }
+    }
+
+    /// A hash of `value` that agrees with the set's [`Equality`].
+    fn hash(&self, value: RawBsonRef<'_>) -> Result<u64, ExecError> {
+        let mut hasher = self.hash_keys.build_hasher();
+        match self.equality {
+            Equality::Value(dialect) => {
+                hash_group_raw(value, dialect, &self.hash_keys, &mut hasher)?;
+            }
+            // Not the value hash: many ids are equal by value but not by bytes
+            // (every `NaN`, large `Int64`s), and those would share a bucket.
+            Equality::Bytes => DocId(value).hash(&mut hasher),
+        }
+        Ok(hasher.finish())
     }
 
     /// Record `value`; `true` if it's new (and now kept), `false` if an equal
     /// value was seen before.
     fn insert(&mut self, value: RawBsonRef<'_>) -> Result<bool, ExecError> {
-        let mut hasher = ValueHasher::default();
-        hash_group_raw(value, self.equality.hash_dialect(), &mut hasher)?;
+        let hash = self.hash(value)?;
         // Copying the value to keep it (`RawBson::from` below) happens once per
         // *distinct* value: the caller emits its own copy, and the set must
         // outlive the row. That is the least keeping values (rather than bare
         // hashes) can cost; duplicate rows copy nothing.
-        match self.buckets.entry(hasher.finish()) {
+        match self.buckets.entry(hash) {
             Entry::Vacant(slot) => {
                 slot.insert(Bucket {
                     first: RawBson::from(value),
@@ -195,67 +206,6 @@ impl Seen {
 struct Bucket {
     first: RawBson,
     rest: Vec<RawBson>,
-}
-
-/// The hasher behind [`Seen`]'s value hash: an Fx-style multiply-and-rotate
-/// over 8-byte words, with a MurmurHash3 finalizer so every bit of the result
-/// (hashbrown reads both the low and the top bits) depends on the input. It is
-/// much cheaper than SipHash on the short inputs DISTINCT hashes per row.
-/// Collisions only cost a comparison, since every hash match is confirmed with
-/// [`raw_group_values_equal`]. Like the `DefaultHasher::new()` it replaces, it is
-/// unkeyed, so crafted input can force collisions (slower, never wrong).
-#[derive(Default)]
-struct ValueHasher(u64);
-
-impl ValueHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for ValueHasher {
-    fn finish(&self) -> u64 {
-        let mut h = self.0;
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        h ^ (h >> 33)
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        let (words, rest) = bytes.as_chunks::<8>();
-        for word in words {
-            self.mix(u64::from_le_bytes(*word));
-        }
-        // `as_chunks` leaves fewer than 8 bytes in `rest`, so this is in bounds.
-        let mut word = [0_u8; 8];
-        word[..rest.len()].copy_from_slice(rest);
-        // The length keeps "a" and "a\0" apart.
-        self.mix(u64::from_le_bytes(word) ^ ((rest.len() as u64) << 56));
-    }
-
-    fn write_u8(&mut self, n: u8) {
-        self.mix(u64::from(n));
-    }
-
-    fn write_u32(&mut self, n: u32) {
-        self.mix(u64::from(n));
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.mix(n);
-    }
-
-    fn write_usize(&mut self, n: usize) {
-        self.mix(n as u64);
-    }
-
-    fn write_i64(&mut self, n: i64) {
-        self.mix(n as u64);
-    }
 }
 
 /// The hasher for [`Seen::buckets`] (and the `Aggregate` node's group index),
@@ -315,6 +265,7 @@ mod tests {
     use bson::{RawBson, rawbson, rawdoc};
     use slate_planner::DistinctMode;
     use slate_planner::RowBinding;
+    use std::hash::RandomState;
 
     #[test]
     fn dedups_scalars_first_occurrence_order() {
@@ -553,20 +504,17 @@ mod tests {
     fn hash_collision_does_not_merge_different_values() {
         let a = RawBson::String("a".into());
         let b = RawBson::String("b".into());
-        let mut seen = Seen::new(Equality::Value(slate_ast::Dialect::Cosmos));
+        let mut seen = Seen::new(
+            Equality::Value(slate_ast::Dialect::Cosmos),
+            RandomState::new(),
+        );
         assert!(seen.insert(b.as_raw_bson_ref()).unwrap());
         // Move `b` into `a`'s bucket, as if the two hashes collided.
-        let mut h = super::ValueHasher::default();
-        slate_eval::raweval::hash_group_raw(
-            a.as_raw_bson_ref(),
-            slate_ast::Dialect::Cosmos,
-            &mut h,
-        )
-        .unwrap();
+        let hash = seen.hash(a.as_raw_bson_ref()).unwrap();
         let kept: Vec<super::Bucket> = seen.buckets.drain().map(|(_, v)| v).collect();
         assert_eq!(kept.len(), 1);
         for bucket in kept {
-            seen.buckets.insert(std::hash::Hasher::finish(&h), bucket);
+            seen.buckets.insert(hash, bucket);
         }
         assert!(seen.insert(a.as_raw_bson_ref()).unwrap());
         assert!(!seen.insert(a.as_raw_bson_ref()).unwrap());
@@ -597,29 +545,79 @@ mod tests {
         );
     }
 
-    /// The value hasher separates byte strings that differ only in length or
-    /// trailing zeros, and spreads small integers over the low bits too.
-    #[test]
-    fn value_hasher_separates_lengths_and_spreads_bits() {
-        use std::hash::Hasher;
-        let hash = |bytes: &[u8]| {
-            let mut h = super::ValueHasher::default();
-            h.write(bytes);
-            h.finish()
-        };
-        let inputs: [&[u8]; 6] = [b"", b"\0", b"a", b"a\0", b"abcdefgh", b"abcdefgh\0"];
-        for (i, a) in inputs.iter().enumerate() {
-            for b in &inputs[i + 1..] {
-                assert_ne!(hash(a), hash(b), "{a:?} vs {b:?}");
-            }
+    /// The most values any one hash has in `seen`.
+    fn largest_bucket(seen: &Seen<RandomState>) -> usize {
+        let sizes = seen.buckets.values().map(|b| 1 + b.rest.len());
+        sizes.max().unwrap_or(0)
+    }
+
+    /// Insert `values`, all different, and check that no two share a hash.
+    fn assert_no_shared_bucket(equality: Equality, values: &[RawBson]) {
+        let mut seen = Seen::new(equality, RandomState::new());
+        for v in values {
+            assert!(seen.insert(v.as_raw_bson_ref()).unwrap(), "repeat: {v:?}");
         }
-        let low: std::collections::HashSet<u64> = (0..64_u64)
-            .map(|n| {
-                let mut h = super::ValueHasher::default();
-                h.write_u64(n);
-                h.finish() & 0xff
+        assert_eq!(seen.len, values.len());
+        assert_eq!(largest_bucket(&seen), 1);
+    }
+
+    /// #151: the hash `DISTINCT` used to bucket by had no key, so values could
+    /// be chosen that all had one hash. These two-number arrays did.
+    #[test]
+    fn arrays_crafted_against_the_old_hash_do_not_share_a_bucket() {
+        /// The old hash's step, and its state after each word of an array.
+        fn mix(state: u64, word: u64) -> u64 {
+            (state.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95)
+        }
+        let old_hash = |a: f64, b: f64| {
+            [6, 1, a.to_bits(), 1, b.to_bits(), 2]
+                .into_iter()
+                .fold(0, mix)
+        };
+        // Choose the second number to bring every array to the same state.
+        let pairs: Vec<(f64, f64)> = (1..=2_000)
+            .map(|i| {
+                let a = f64::from(i);
+                let state = [6, 1, a.to_bits(), 1].into_iter().fold(0, mix);
+                let b = f64::from_bits(state.rotate_left(5) ^ 0x1234_5678_9abc_def1);
+                (a, b)
             })
+            .filter(|(_, b)| b.is_finite() && *b != 0.0)
             .collect();
-        assert!(low.len() > 32, "low byte takes {} values", low.len());
+        assert!(pairs.len() > 1_900);
+        let want = old_hash(pairs[0].0, pairs[0].1);
+        assert!(pairs.iter().all(|&(a, b)| old_hash(a, b) == want));
+
+        let values: Vec<RawBson> = pairs.iter().map(|&(a, b)| rawbson!([a, b])).collect();
+        assert_no_shared_bucket(Equality::Value(slate_ast::Dialect::Cosmos), &values);
+    }
+
+    /// Ids that are equal by value but not by bytes don't share a bucket either.
+    #[test]
+    fn ids_equal_by_value_do_not_share_a_bucket() {
+        let nans = (1..=200_u64).map(|i| RawBson::Double(f64::from_bits(f64::NAN.to_bits() | i)));
+        let large = (0..200_i64).map(|i| RawBson::Int64(i64::MAX - i));
+        let ones = [
+            RawBson::Int32(1),
+            RawBson::Int64(1),
+            RawBson::Double(1.0),
+            RawBson::Double(0.0),
+            RawBson::Double(-0.0),
+        ];
+        let values: Vec<RawBson> = nans.chain(large).chain(ones).collect();
+        assert_no_shared_bucket(Equality::Bytes, &values);
+    }
+
+    /// Queries come from untrusted users, so each query must use its own key.
+    #[test]
+    fn hash_is_keyed_per_query() {
+        for equality in [Equality::Value(slate_ast::Dialect::Cosmos), Equality::Bytes] {
+            let a = Seen::new(equality, RandomState::new());
+            let b = Seen::new(equality, RandomState::new());
+            let v = RawBson::String("k".into());
+            let v = v.as_raw_bson_ref();
+            assert_eq!(a.hash(v).unwrap(), a.hash(v).unwrap());
+            assert_ne!(a.hash(v).unwrap(), b.hash(v).unwrap());
+        }
     }
 }
