@@ -320,8 +320,9 @@ fn a_default_deadline_stops_a_write_by_id_part_way_like_one_that_scans() {
                 .deadline(Duration::from_secs(1_000_000))
                 .iter_raw(txn)
                 .unwrap()
-                .map(|row| row.unwrap())
-                .count()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .len()
         };
 
         let txn = db.begin(false).unwrap();
