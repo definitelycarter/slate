@@ -159,3 +159,31 @@ fn rocksdb_write_skew_is_caught_by_a_shared_write() {
     a.commit().unwrap();
     assert!(b.commit().unwrap_err().is_conflict());
 }
+
+/// Two transactions that insert equal ids of different number types write
+/// different keys, so nothing they *write* conflicts. An insert also reads the
+/// equal keys for update, which makes the second commit fail (#144).
+#[test]
+fn rocksdb_concurrent_inserts_of_equal_ids_conflict() {
+    let equal = [
+        (bson::Bson::Int32(1), bson::Bson::Int64(1)),
+        (bson::Bson::Int64(1), bson::Bson::Double(1.0)),
+        (bson::Bson::Double(0.0), bson::Bson::Double(-0.0)),
+    ];
+    for (first, second) in equal {
+        let (db, _dir) = write_skew_db();
+        let insert = |txn: &DatabaseTransaction<'_, RocksStore>, id: &bson::Bson| {
+            db.collection("c")
+                .insert_one(doc! { "_id": id.clone() })
+                .execute(txn)
+                .unwrap();
+        };
+        let a = db.begin(false).unwrap();
+        let b = db.begin(false).unwrap();
+        insert(&a, &first);
+        insert(&b, &second);
+        a.commit().unwrap();
+        let err = b.commit().unwrap_err();
+        assert!(err.is_conflict(), "{first:?}, {second:?}: {err:?}");
+    }
+}

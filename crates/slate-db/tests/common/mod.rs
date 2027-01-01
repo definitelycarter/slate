@@ -3,9 +3,10 @@
 #![allow(dead_code)]
 
 use bson::raw::RawDocument;
-use bson::{Bson, doc};
-use slate_db::{Database, DatabaseBuilder};
-use slate_store::MemoryStore;
+use bson::{Bson, Document, doc};
+use slate_db::{DEFAULT_CF, Database, DatabaseBuilder};
+use slate_engine::{Catalog, Engine, EngineTransaction, KvEngine};
+use slate_store::{MemoryStore, RedbStore};
 
 pub trait HasKey {
     fn get_check(&self, key: &str) -> bool;
@@ -59,4 +60,39 @@ pub fn seed_records(db: &Database<MemoryStore>) {
         .execute(&txn)
         .unwrap();
     txn.commit().unwrap();
+}
+
+/// A store whose collection `t` holds exactly `docs`. Their ids may be equal
+/// numbers of different types, which an insert refuses (#144) but older stores
+/// can hold, so they are written through the engine, whose `put` takes any key.
+/// redb, because the file can be reopened as a database.
+pub fn db_with_docs(
+    docs: impl IntoIterator<Item = Document>,
+) -> (Database<RedbStore>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.redb");
+    {
+        let engine = KvEngine::new(RedbStore::open(&path).unwrap());
+        engine.check_and_migrate_formats().unwrap();
+        let txn = engine.begin(false).unwrap();
+        txn.create_collection(DEFAULT_CF, "t", &Default::default())
+            .unwrap();
+        let handle = txn.collection(DEFAULT_CF, "t").unwrap();
+        for doc in docs {
+            let doc = bson::RawDocumentBuf::try_from(&doc).unwrap();
+            txn.put(&handle, &doc).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let store = RedbStore::open(&path).unwrap();
+    (DatabaseBuilder::new().open(store).unwrap(), dir)
+}
+
+/// [`db_with_docs`] with one document per id, in order: `n` is its position.
+pub fn db_with_ids(ids: &[Bson]) -> (Database<RedbStore>, tempfile::TempDir) {
+    db_with_docs(
+        ids.iter()
+            .zip(0_i32..)
+            .map(|(id, n)| doc! { "_id": id.clone(), "n": n }),
+    )
 }

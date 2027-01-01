@@ -37,6 +37,9 @@ pub trait Transaction {
 
     // Reads
     fn get(&self, cf: &Self::Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+    /// `get`, and fail the commit if another transaction writes the key first.
+    /// Defaults to `get`, enough for the single-writer backends; RocksDB overrides it.
+    fn get_for_update(&self, cf: &Self::Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
     fn multi_get(&self, cf: &Self::Cf, keys: &[&[u8]])
         -> Result<Vec<Option<Vec<u8>>>, StoreError>;
     fn scan_prefix<'a>(&'a self, cf: &Self::Cf, prefix: &[u8])

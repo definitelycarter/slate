@@ -172,6 +172,15 @@ impl<'db> Transaction for RocksTransaction<'db> {
         Ok(data)
     }
 
+    fn get_for_update(&self, cf: &Self::Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        // Adds the key to the set that commit validates against the begin
+        // snapshot, which a plain `get` doesn't. `exclusive` is for the
+        // pessimistic `TransactionDB`: nothing is locked here.
+        self.txn()?
+            .get_for_update_cf_opt(&cf.handle, key, true, &self.read_opts)
+            .map_err(|e| StoreError::Storage(e.to_string()))
+    }
+
     fn multi_get(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
         let txn = self.txn()?;
         let cf_keys: Vec<_> = keys.iter().map(|k| (&cf.handle, *k)).collect();

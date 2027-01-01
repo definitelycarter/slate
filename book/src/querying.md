@@ -168,8 +168,29 @@ accounts.find(doc! { "n": 9007199254740993_i64 }).delete().execute(&txn)?;     /
 - **Store large IDs as strings** (snowflake IDs, 64-bit hashes, external keys). Strings compare exactly.
 - The stored integer is never rounded; only comparisons are. The one exception is a [covered scan](#covered-scans), which answers from the index and returns the rounded value.
 - **`_id` is exact only for a plain equality** (`{ "_id": v }`, `c._id = v` with a literal of zero or more), which looks up the stored key directly and finds only ids of exactly that value. Ranges, lists, `$or`, and other filters on `_id` compare as `f64` like any other field, so a large integer `_id` is still best stored as a string.
-- Exact means the value, not the type. `{ "_id": 5_i64 }`, `{ "_id": 5.0 }` and `WHERE c._id = 5` all find a document stored with `_id: 5_i32`, as they would on any other field. The stored key does include the type, so `5_i32`, `5_i64` and `5.0` can be the `_id`s of three separate documents. An equality then matches all three, in updates and deletes too. Use one number type for the ids of a collection.
+- Exact means the value, not the type. `{ "_id": 5_i64 }`, `{ "_id": 5.0 }` and `WHERE c._id = 5` all find a document stored with `_id: 5_i32`, as they would on any other field. Writes use the same rule, so they count as one `_id`: see [Equal numeric ids](#equal-numeric-ids).
 - A [unique index](#unique-indexes) compares the same way, so it rejects the second of two such neighbours as a duplicate.
+
+#### Equal numeric ids
+
+`5_i32`, `5_i64` and `5.0` are one `_id`, and so are `0.0` and `-0.0`. Equal means exactly the same value, so neighbouring integers past 2^53 are still different ids. When a document with an equal `_id` of another number type exists:
+
+- **An insert** fails with `DuplicateKey`. The message names both ids and their types.
+- **An upsert or merge** updates that document, and its `_id` keeps the type it was stored with. So does a trigger's `put` or `merge`.
+- **An import** treats it as a collision: see [Logical Export / Import](./architecture-database.md#logical-export--import).
+
+An expired document doesn't count. An insert over one removes it.
+
+**Existing duplicates.** Versions before this rule accepted `5_i32` and `5_i64` as two documents. A store that holds such a pair keeps both: nothing is cleaned up or reported. An equality matches both, in updates and deletes too. An upsert or merge updates the one whose type is as given. The store can be exported, but importing the dump fails with the default `OnCollision::Error` until the duplicates are gone.
+
+To remove one, delete a single document by its `_id`, in the type it is stored with. A write limited to one document prefers the type as given:
+
+```rust
+// Stored: _id 5_i32 and _id 5_i64. Removes the Int64 one.
+accounts.find(doc! { "_id": 5_i64 }).delete().one().execute(&txn)?;
+```
+
+Without `.one()` this deletes both. If no document has that exact type, `.one()` deletes one of the others, so check which types are stored first.
 
 Comparison is **per-domain**: numbers compare to numbers, strings to strings, dates to dates; values from different domains are not order-comparable: across domains `=` is false and `!=` is true, while `<`, `>`, `<=` and `>=` are undefined, so a `WHERE` with an ordering comparison across domains matches nothing (even under `NOT`). One gotcha follows from that: a stored `$date` is a real BSON `DateTime`, so `WHERE c.when > "2024-01-01"` compares a date against a *string* and returns no rows — compare dates to dates. (Cosmos stores dates as ISO strings, which is why the string form appears to work there.)
 
@@ -336,7 +357,7 @@ A unique index keeps its regular value-first `i` entry, so it serves index scans
 
 **Arrays, sub-documents and non-scalar types are not constrained.** A document holding an array or a sub-document in the field, or reaching the field through an array (`a.b` where `a` is an array), claims no slot; any number of them may coexist. The same goes for a value of a type unique keys don't cover: Decimal128, Binary, Timestamp, regex, JavaScript code, Symbol, MinKey, MaxKey, Undefined and DBPointer. Such a value is present, so it doesn't share the null slot with a missing field ([#116](https://github.com/definitelycarter/slate/issues/116)).
 
-**Expired documents keep their slot.** A unique value owned by a document that has expired via TTL but not yet been purged still blocks new inserts of that value. This is conservative — a unique index never silently accepts a duplicate — and the slot is reclaimed when the dead document is purged.
+**Expired documents keep their slot.** A unique value owned by a document that has expired via TTL but not yet been purged still blocks new inserts of that value. This is conservative — a unique index never silently accepts a duplicate — and the slot is reclaimed when the dead document is purged, or replaced by a new document with the same `_id`.
 
 ### Compound Indexes
 

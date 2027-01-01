@@ -16,6 +16,10 @@
 //!
 //! ## Trigger writes
 //!
+//! Every operation finds its document as an upsert does: one stored under an
+//! equal number of another type counts, and keeps its stored `_id`, so a trigger
+//! can't store two documents whose `_id`s are equal.
+//!
 //! A trigger's `put` and `merge` run the **target** collection's validators on
 //! the document as it will be stored (for a merge, the merged result), looked up
 //! per write through [`TargetValidators`]. A rejection, or a dangling validator
@@ -35,6 +39,7 @@ use std::sync::Arc;
 use bson::raw::{RawBsonRef, RawDocumentBuf};
 use bson::{RawBson, RawDocument};
 use slate_engine::{Catalog, EngineTransaction};
+use slate_rawbson::other_equal_ids;
 use slate_trigger::{Trigger, TriggerBag, TriggerCtx, TriggerError, TriggerTxn};
 use slate_validator::ValidatorBag;
 
@@ -235,14 +240,30 @@ impl<T: EngineTransaction + Catalog> TriggerTxn for CfScopedTxn<'_, T> {
         id: RawBsonRef<'_>,
     ) -> Result<Option<RawDocumentBuf>, TriggerError> {
         let handle = self.txn.collection(self.cf, collection).map_err(txn_err)?;
-        self.txn.get(&handle, &id).map_err(txn_err)
+        self.txn.get_equal(&handle, &id).map_err(txn_err)
     }
 
     fn put(&self, collection: &str, doc: &RawDocument) -> Result<(), TriggerError> {
         let handle = self.txn.collection(self.cf, collection).map_err(txn_err)?;
         let validators = self.validators(collection)?;
-        self.check(collection, &validators, doc)?;
-        self.txn.put(&handle, doc).map_err(txn_err)
+        let pk_path = handle.pk_path();
+        let numeric_id = doc.get(pk_path).map_err(txn_err)?.filter(has_equal_ids);
+        let Some(id) = numeric_id else {
+            // Only one key can hold this id. (A missing one fails in `put`.)
+            self.check(collection, &validators, doc)?;
+            return self.txn.put(&handle, doc).map_err(txn_err);
+        };
+        match self.txn.get_equal(&handle, &id).map_err(txn_err)? {
+            Some(old) => {
+                let doc = with_id_of(doc, &old, pk_path).map_err(txn_err)?;
+                self.check(collection, &validators, &doc)?;
+                self.txn.put(&handle, &doc).map_err(txn_err)
+            }
+            None => {
+                self.check(collection, &validators, doc)?;
+                self.txn.put_nx(&handle, doc).map_err(txn_err)
+            }
+        }
     }
 
     fn merge(&self, collection: &str, doc: &RawDocument) -> Result<(), TriggerError> {
@@ -257,7 +278,7 @@ impl<T: EngineTransaction + Catalog> TriggerTxn for CfScopedTxn<'_, T> {
             .get(pk_path)
             .map_err(txn_err)?
             .ok_or_else(|| TriggerError::Txn(format!("merge doc missing pk field '{pk_path}'")))?;
-        match self.txn.get(&handle, &id).map_err(txn_err)? {
+        match self.txn.get_equal(&handle, &id).map_err(txn_err)? {
             // Existing row → overlay `doc`'s fields onto it (pk preserved).
             // `raw_merge` returns `None` when nothing changed — a no-op write.
             // Only the merged result is validated, as for a user merge.
@@ -271,15 +292,45 @@ impl<T: EngineTransaction + Catalog> TriggerTxn for CfScopedTxn<'_, T> {
             // No row → insert `doc` as-is (the upsert leg).
             None => {
                 self.check(collection, &validators, doc)?;
-                self.txn.put(&handle, doc).map_err(txn_err)
+                self.txn.put_nx(&handle, doc).map_err(txn_err)
             }
         }
     }
 
     fn delete(&self, collection: &str, id: RawBsonRef<'_>) -> Result<(), TriggerError> {
         let handle = self.txn.collection(self.cf, collection).map_err(txn_err)?;
+        if has_equal_ids(&id)
+            && let Some(old) = self.txn.get_equal(&handle, &id).map_err(txn_err)?
+            && let Some(stored_id) = old.get(handle.pk_path()).map_err(txn_err)?
+        {
+            return self.txn.delete(&handle, &stored_id).map_err(txn_err);
+        }
         self.txn.delete(&handle, &id).map_err(txn_err)
     }
+}
+
+/// Whether a document could be stored under another id equal to `id`.
+fn has_equal_ids(id: &RawBsonRef<'_>) -> bool {
+    other_equal_ids(*id).next().is_some()
+}
+
+/// `doc` with the primary key of `old`, in the place `doc` has its own.
+fn with_id_of(
+    doc: &RawDocument,
+    old: &RawDocument,
+    pk_path: &str,
+) -> Result<RawDocumentBuf, bson::error::Error> {
+    let stored_id = old.get(pk_path)?;
+    let mut out = RawDocumentBuf::new();
+    for entry in doc.iter() {
+        let (key, value) = entry?;
+        let value = match stored_id {
+            Some(id) if key == pk_path => id,
+            _ => value,
+        };
+        out.append(key, value);
+    }
+    Ok(out)
 }
 
 fn txn_err(e: impl std::fmt::Display) -> TriggerError {

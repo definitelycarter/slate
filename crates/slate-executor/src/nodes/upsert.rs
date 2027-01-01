@@ -1,6 +1,7 @@
 //! The `Upsert` write node — insert-or-update, with runtime-conditional triggers.
 //!
-//! For each source document: ensure a primary key, look up the existing doc. If
+//! For each source document: ensure a primary key, look up the existing doc (by
+//! value, so an `_id` of another number type still finds it and is kept). If
 //! present, build the result (`Replace` overwrite or `Merge` field-merge),
 //! validate it, fire `updating`, write, fire `updated`. If absent, validate the
 //! new doc, fire `inserting`, `put_nx`, fire `inserted`. The trigger *action*
@@ -55,7 +56,7 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
             })
         })?;
 
-        match txn.get(&handle, &raw_id)? {
+        match txn.get_equal(&handle, &raw_id)? {
             Some(old) => {
                 let written = match build_doc(pk, &pk_key, mode, &new_doc, &old)? {
                     Some(doc) => doc,

@@ -105,6 +105,17 @@ pub trait Transaction {
 
     // Reads
     fn get(&self, cf: &Self::Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+    /// [`get`](Self::get), and make this transaction's commit depend on the key:
+    /// if another transaction writes it first, the commit fails with
+    /// [`StoreError::Conflict`], as if this one had written the key too.
+    ///
+    /// For a write that is only valid while another key stays as it was read.
+    /// The default is a plain `get`, which is enough where write transactions
+    /// run one at a time (memory, redb). A backend that runs them concurrently
+    /// must override it.
+    fn get_for_update(&self, cf: &Self::Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.get(cf, key)
+    }
     fn multi_get(&self, cf: &Self::Cf, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, StoreError>;
     fn scan_prefix<'a>(
         &'a self,

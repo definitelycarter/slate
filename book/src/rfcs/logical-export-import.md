@@ -137,7 +137,7 @@ they're flagged on export).
   (redb→RocksDB round-trip test).
 - **Scope:** whole-DB and per-collection, both directions.
 - **Collision modes:** `OnCollision::Error` (default) / `Overwrite` / `Skip`. A
-  collision is a primary key already present or a unique-index value already held
+  collision is a primary key already present (as a number of any type) or a unique-index value already held
   by another document. `Error` aborts on either; `Overwrite` upserts by primary
   key and aborts on a unique value held by a different document; `Skip` skips the
   dumped document on either, before any trigger runs for it.

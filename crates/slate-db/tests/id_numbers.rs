@@ -3,30 +3,18 @@
 //! from `find` and SQL, in lists, and in updates and deletes, without reaching a
 //! neighbouring integer past 2^53.
 
+mod common;
+
 use bson::{Bson, Document, doc};
-use slate_db::{Database, DatabaseBuilder};
-use slate_store::MemoryStore;
+use common::db_with_ids;
+use slate_db::Database;
+use slate_store::RedbStore;
 
 const TWO_53: i64 = 1 << 53;
 /// 2^63, which `i64::MAX` rounds to as an `f64`.
 const TWO_63: f64 = 9_223_372_036_854_775_808.0;
 
-type Db = Database<MemoryStore>;
-
-/// One document per id, in order: `n` is its position.
-fn seed(ids: &[Bson]) -> Db {
-    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
-    let txn = db.begin(false).unwrap();
-    db.collections().create("t").execute(&txn).unwrap();
-    let docs: Vec<_> = ids
-        .iter()
-        .enumerate()
-        .map(|(n, id)| doc! { "_id": id.clone(), "n": n as i32 })
-        .collect();
-    db.collection("t").insert_many(docs).execute(&txn).unwrap();
-    txn.commit().unwrap();
-    db
-}
+type Db = Database<RedbStore>;
 
 /// The sorted `n` of every match. Keeps repeats, so a document returned twice shows.
 fn find(db: &Db, filter: Document) -> Vec<i32> {
@@ -112,13 +100,16 @@ fn forms(n: i32) -> [Bson; 3] {
 fn an_id_is_found_whichever_type_it_was_stored_as() {
     for n in [1, 0, -7, i32::MAX, i32::MIN] {
         for stored in forms(n) {
-            let db = seed(&["other".into(), stored.clone(), Bson::Int32(2)]);
+            let ids = ["other".into(), stored.clone(), Bson::Int32(2)];
+            let (db, _dir) = db_with_ids(&ids);
             for asked in forms(n) {
                 let what = format!("stored {stored:?}, asked {asked:?}");
+                let (db, _dir) = db_with_ids(&ids);
                 let filter = doc! { "_id": asked.clone() };
                 assert!(is_key_lookup(&explain(&db, filter.clone())), "{what}");
                 assert_eq!(find(&db, filter), [1], "{what}");
-                assert_eq!(delete(&db_of(&stored), doc! { "_id": asked }), 1, "{what}");
+                assert_eq!(delete(&db, doc! { "_id": asked }), 1, "{what}");
+                assert_eq!(find(&db, doc! {}), [0, 2], "{what}");
             }
             for literal in [format!("{n}"), format!("{n}.0")] {
                 for filter in [
@@ -134,10 +125,6 @@ fn an_id_is_found_whichever_type_it_was_stored_as() {
             }
         }
     }
-}
-
-fn db_of(id: &Bson) -> Db {
-    seed(std::slice::from_ref(id))
 }
 
 /// Every id a store can hold around the edges, each as its own document.
@@ -176,7 +163,7 @@ fn awkward() -> Vec<Bson> {
 #[test]
 fn every_list_matches_a_scan() {
     let ids = awkward();
-    let db = seed(&ids);
+    let (db, _dir) = db_with_ids(&ids);
     let mut looked_up = 0;
     for x in &ids {
         for y in &ids {
@@ -209,7 +196,7 @@ fn every_list_matches_a_scan() {
 #[test]
 fn a_single_equality_is_exact() {
     let ids = awkward();
-    let db = seed(&ids);
+    let (db, _dir) = db_with_ids(&ids);
     let at = |wanted: &[Bson]| -> Vec<i32> {
         let found = wanted.iter().map(|w| ids.iter().position(|id| id == w));
         found.map(|n| n.unwrap() as i32).collect()
@@ -252,7 +239,7 @@ fn a_delete_past_2_53_spares_the_neighbours() {
         (Bson::Int64(i64::MAX), vec![0, 1, 2]),
         (Bson::Double(TWO_63), vec![0, 1, 2, 3]),
     ] {
-        let db = seed(&ids);
+        let (db, _dir) = db_with_ids(&ids);
         delete(&db, doc! { "_id": asked.clone() });
         assert_eq!(find(&db, doc! {}), left, "{asked:?}");
     }
@@ -261,7 +248,7 @@ fn a_delete_past_2_53_spares_the_neighbours() {
 /// A `Decimal128` can't be an id, so an equality with one is answered by a scan.
 #[test]
 fn a_decimal_equality_scans_and_matches() {
-    let db = seed(&forms(1));
+    let (db, _dir) = db_with_ids(&forms(1));
     let one: Bson = Bson::Decimal128("1.0".parse().unwrap());
     let filter = doc! { "_id": one.clone() };
     assert!(!is_key_lookup(&explain(&db, filter.clone())));
@@ -275,8 +262,8 @@ fn a_decimal_equality_scans_and_matches() {
     assert!(insert.is_err());
 }
 
-/// Ids that differ only in type are separate documents, and one equality or list
-/// changes each of them once.
+/// A store can already hold ids that differ only in type, though an insert now
+/// refuses to add one (#144). One equality or list changes each of them once.
 #[test]
 fn update_and_delete_reach_every_type_once() {
     for filter in [
@@ -285,7 +272,7 @@ fn update_and_delete_reach_every_type_once() {
     ] {
         let mut ids: Vec<Bson> = forms(1).into();
         ids.push(Bson::Int32(2));
-        let db = seed(&ids);
+        let (db, _dir) = db_with_ids(&ids);
 
         let txn = db.begin(false).unwrap();
         let c = db.collection("t");
@@ -307,7 +294,7 @@ fn a_single_document_write_prefers_the_type_as_given() {
     let mut ids: Vec<Bson> = forms(0).into();
     ids.push(Bson::Double(-0.0));
     for (n, id) in ids.iter().enumerate() {
-        let db = seed(&ids);
+        let (db, _dir) = db_with_ids(&ids);
         let txn = db.begin(false).unwrap();
         let c = db.collection("t");
         let find_id = || c.find(doc! { "_id": id.clone() });
@@ -325,7 +312,7 @@ fn a_single_document_write_prefers_the_type_as_given() {
 /// doesn't leave a second document behind.
 #[test]
 fn replace_keeps_the_stored_id_type() {
-    let db = seed(&[Bson::Int32(1)]);
+    let (db, _dir) = db_with_ids(&[Bson::Int32(1)]);
     let txn = db.begin(false).unwrap();
     db.collection("t")
         .find(doc! { "_id": 1_i64 })
@@ -342,7 +329,7 @@ fn replace_keeps_the_stored_id_type() {
 /// Beside another `_id` condition, whichever is looked up, the other filters.
 #[test]
 fn a_numeric_id_inside_an_and() {
-    let db = seed(&awkward());
+    let (db, _dir) = db_with_ids(&awkward());
     for other in [
         doc! { "_id": { "$in": [1, 1.5] } },
         doc! { "_id": { "$gte": 1 } },
