@@ -7,14 +7,13 @@
 //! This is deliberately storage-free: it operates over a `&[Bson]` slice so we
 //! can validate language semantics without the planner.
 
-use std::cmp::Ordering;
-
 use bson::{Bson, Document};
 
 use crate::error::{Result, SqlError};
-use slate_ast::{Dialect, FromSource, OrderByItem, Query, SortDirection};
+use slate_ast::{Dialect, FromSource, OrderByItem, Query};
 use slate_eval::Value;
 use slate_eval::eval::{self, Env};
+use slate_eval::sort::{SortKey, compare_keys};
 
 /// One binding in a row: either a borrow into the source slice (the base
 /// document) or an owned value (a join-unwound array element).
@@ -100,7 +99,7 @@ pub fn execute_with_params(query: &Query, docs: &[Bson], params: &Document) -> R
     // Resolve the projection to one value expression (cheap, once per query in
     // this in-memory convenience engine; the storage path lowers it directly).
     let projection = query.select.clone().into_value_expr(base_alias);
-    let mut projected: Vec<(Vec<Value>, Bson)> = Vec::new();
+    let mut projected: Vec<(Vec<SortKey>, Bson)> = Vec::new();
     for row in &rows {
         let binds = bindings(row);
         let env = Env::new(&binds, params, Dialect::Cosmos);
@@ -125,15 +124,14 @@ pub fn execute_with_params(query: &Query, docs: &[Bson], params: &Document) -> R
 
     // ORDER BY.
     if !query.order_by.is_empty() {
-        let directions: Vec<SortDirection> = query.order_by.iter().map(|o| o.direction).collect();
-        projected.sort_by(|a, b| order_cmp(&a.0, &b.0, &directions));
+        projected.sort_by(|a, b| compare_keys(&a.0, &b.0, &query.order_by, Dialect::Cosmos));
     }
 
     // SELECT DISTINCT — dedup the projected values, keeping first occurrence.
     // Whole-value equality (an array is one value); O(n²) is fine for this
     // in-memory convenience engine. Built by moving rows, so no clone.
     if query.distinct {
-        let mut deduped: Vec<(Vec<Value>, Bson)> = Vec::new();
+        let mut deduped: Vec<(Vec<SortKey>, Bson)> = Vec::new();
         for item in projected {
             if !deduped.iter().any(|(_, v)| *v == item.1) {
                 deduped.push(item);
@@ -185,28 +183,13 @@ fn dup_row<'a>(row: &Row<'a>) -> Row<'a> {
         .collect()
 }
 
-fn order_keys(items: &[OrderByItem], env: &Env) -> Result<Vec<Value>> {
+fn order_keys(items: &[OrderByItem], env: &Env) -> Result<Vec<SortKey>> {
     let mut keys = Vec::with_capacity(items.len());
     for item in items {
-        keys.push(eval::eval(&item.expr, env)?);
+        let value = eval::eval(&item.expr, env)?;
+        keys.push(SortKey::new(value, Dialect::Cosmos, item.direction));
     }
     Ok(keys)
-}
-
-// ── ORDER BY comparison ─────────────────────────────────────────
-
-fn order_cmp(a: &[Value], b: &[Value], directions: &[SortDirection]) -> Ordering {
-    for ((av, bv), dir) in a.iter().zip(b).zip(directions) {
-        let ord = eval::order_values(av, bv);
-        let ord = match dir {
-            SortDirection::Asc => ord,
-            SortDirection::Desc => ord.reverse(),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
 }
 
 #[cfg(test)]

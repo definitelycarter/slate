@@ -5,17 +5,13 @@
 //! sorts, then emits. The keys are compiled once per execution (see
 //! `raweval::compile`), so they resolve `udf.*` calls exactly as `WHERE` does.
 //! Because it consumes the source eagerly (which can fail), its `execute` is
-//! fallible. The value ordering is `slate_eval::eval::order_values`
-//! — the one definition shared with the in-memory engine, so `ORDER BY` can't
-//! drift.
-
-use std::cmp::Ordering;
+//! fallible. The query's dialect picks the sort order: MongoDB's for `find` and
+//! `distinct`, Cosmos DB's for SQL (see `slate_eval::sort`).
 
 use bson::RawBson;
-use slate_ast::{OrderByItem, SortDirection};
-use slate_eval::Value;
-use slate_eval::eval::order_values;
+use slate_ast::OrderByItem;
 use slate_eval::raweval::{self, Compiled};
+use slate_eval::sort::{SortKey, compare_keys};
 use slate_planner::RowBinding;
 
 use super::env::{sole_alias, with_row_env};
@@ -34,18 +30,18 @@ pub(crate) fn execute<'a>(
         .iter()
         .map(|key| raweval::compile(&key.expr, sole_alias(&binding), env.compile_ctx()))
         .collect();
-    let mut rows: Vec<(Vec<Value>, RawBson)> = Vec::new();
+    let mut rows: Vec<(Vec<SortKey>, RawBson)> = Vec::new();
     for item in source {
         // Undefined upstream rows are dropped (they'd be dropped at the
         // output boundary anyway).
         let Some(row) = item? else { continue };
-        let key_values = eval_keys(&row, &binding, &programs, &env)?;
+        let key_values = eval_keys(&row, &binding, &keys, &programs, &env)?;
         rows.push((key_values, row));
         // OOM guard: cap the buffered rows (Resource Limits RFC, B).
         budget::check_cap(rows.len(), env.materialization_cap, "Sort")?;
     }
 
-    rows.sort_by(|a, b| order_cmp(&a.0, &b.0, &keys));
+    rows.sort_by(|a, b| compare_keys(&a.0, &b.0, &keys, env.dialect));
 
     Ok(Box::new(rows.into_iter().map(|(_, row)| Ok(Some(row)))))
 }
@@ -54,35 +50,19 @@ pub(crate) fn execute<'a>(
 fn eval_keys(
     row: &RawBson,
     binding: &RowBinding,
+    keys: &[OrderByItem],
     programs: &[Compiled],
     env: &ExecEnv,
-) -> Result<Vec<Value>, ExecError> {
+) -> Result<Vec<SortKey>, ExecError> {
     with_row_env(row, binding, env, |renv| {
         let mut out = Vec::with_capacity(programs.len());
-        for program in programs {
-            // Sort keys are buffered, so they materialize to owned `Value`; the
-            // ordering itself is the shared `order_values`, so `ORDER BY` can't
-            // drift.
-            out.push(raweval::eval_compiled(program, renv)?.into_value()?);
+        for (key, program) in keys.iter().zip(programs) {
+            // Sort keys are buffered, so they materialize to an owned value.
+            let value = raweval::eval_compiled(program, renv)?.into_value()?;
+            out.push(SortKey::new(value, env.dialect, key.direction));
         }
         Ok(out)
     })
-}
-
-/// Lexicographic comparison of two rows' key vectors, honoring each key's
-/// direction.
-fn order_cmp(a: &[Value], b: &[Value], keys: &[OrderByItem]) -> Ordering {
-    for ((av, bv), key) in a.iter().zip(b).zip(keys) {
-        let ord = order_values(av, bv);
-        let ord = match key.direction {
-            SortDirection::Asc => ord,
-            SortDirection::Desc => ord.reverse(),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
 }
 
 #[cfg(test)]

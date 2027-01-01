@@ -175,13 +175,35 @@ Comparison is **per-domain**: numbers compare to numbers, strings to strings, da
 
 **Arrays and objects compare by value with `=` and `!=`**, as in Cosmos. Two arrays are equal when they hold equal elements in the same order; two objects are equal when they have the same fields with equal values, in any order. Numbers inside them compare by value too: `c.v = [1]` matches `[1.0]`, and `{a: 1, b: 2}` equals `{b: 2, a: 1}`. Other BSON values, such as an `ObjectId`, are equal when they are the same value. `<`, `>`, `<=` and `>=` on arrays and objects are undefined. `GROUP BY` and `DISTINCT` use the same equality, so each distinct array, object or `ObjectId` forms its own group (or `DISTINCT` value), and `[1]` and `[1.0]` are one.
 
-**Binary, Timestamp, regex and the other MongoDB-only types** (JavaScript code, Symbol, MinKey, MaxKey, Undefined, DBPointer) are read like any other field: `IS_DEFINED` is true, a projection returns the stored value, and `find`'s `$exists: true` matches. `=` (and a `find` equality) matches the same BSON value, and `GROUP BY` and `DISTINCT` treat two of them as one value when they are the same BSON value; `<`, `>`, `<=` and `>=` are undefined. In `ORDER BY` they sort after documents, tied with each other and with `ObjectId`, so they keep their input order. Indexes don't key these types, so an equality on one runs as a filtered scan ([#116](https://github.com/definitelycarter/slate/issues/116)).
+**Binary, Timestamp, regex and the other MongoDB-only types** (JavaScript code, Symbol, MinKey, MaxKey, Undefined, DBPointer) are read like any other field: `IS_DEFINED` is true, a projection returns the stored value, and `find`'s `$exists: true` matches. `=` (and a `find` equality) matches the same BSON value, and `GROUP BY` and `DISTINCT` treat two of them as one value when they are the same BSON value; `<`, `>`, `<=` and `>=` are undefined. Their place in a sort depends on the API: see [Sort order](#sort-order). Indexes don't key these types, so an equality on one runs as a filtered scan ([#116](https://github.com/definitelycarter/slate/issues/116)).
+
+#### Sort order
+
+Each API sorts the way the database it models does ([#71](https://github.com/definitelycarter/slate/issues/71)). `find().sort()` and a sorted `distinct` follow MongoDB; SQL `ORDER BY` follows Cosmos DB. They agree on a field that holds only numbers and strings (or misses them), and differ once it holds other types. Ascending, lowest first:
+
+| | Order of types |
+|---|---|
+| `find().sort()`, `distinct` | MinKey, empty array, null and missing (tied), numbers, strings (and Symbols), documents, arrays, Binary, `ObjectId`, booleans, dates, Timestamps, regexes, DBPointers, JavaScript code, MaxKey |
+| `ORDER BY` | missing, null, booleans, numbers, strings, dates, arrays, documents, `ObjectId`, every other type (tied, so they keep their input order) |
+
+Numbers of every type compare as `f64`, and `NaN` sorts below the rest. `ObjectId`s sort by value in both.
+
+**Arrays** differ most:
+
+- In `find`, an array sorts by one of its elements: the smallest ascending, the largest descending. So `[7, "a"]` sorts as `7` ascending and as `"a"` descending, and `[1, 3]` and `[1, 5]` tie ascending. An empty array sorts below null. Only the outer array is unpacked: `[[1]]` sorts as the array `[1]`, after documents.
+- In `ORDER BY`, an array sorts whole, element by element: `[1]`, `[1, 2]`, `[2]`, `[3, 0]`.
+
+**Documents** compare field by field. In `find` that is in stored order, by the type of the two values, then the field name, then the value. In `ORDER BY` key order doesn't matter: fields compare in name order, by name and then value. (The Cosmos emulator returns differing arrays, and differing objects, in no order we could identify, so the order within those two types is slate's own.)
+
+> **Changed behaviour.** `find().sort()` used to share the `ORDER BY` order, so a sort on a field with mixed types returns documents in a different order than before. Booleans, for example, now sort after numbers and strings instead of before them. Arrays, documents and `ObjectId`s used to stay in input order in both APIs. A field that holds only numbers and strings sorts as it did.
+
+`MIN` and `MAX` don't use these rules: they rank types as `ORDER BY` does, but `ObjectId`s tie with each other and with the rarer types.
 
 #### NaN
 
 Sorting and filtering treat `NaN` differently, on purpose:
 
-- **Ordering follows MongoDB.** In `ORDER BY` / `.sort(...)`, `GROUP BY` and `MIN`/`MAX`, `NaN` equals `NaN` and sorts below every other number, `-Infinity` included (and above `null`). Ascending, `[5, NaN, 1, -Infinity, null]` sorts as `null, NaN, -Infinity, 1, 5`. All `NaN`s form one `GROUP BY` group; over numbers, `MIN` is `NaN` when one is present and `MAX` ignores `NaN` unless every value is `NaN`. `MIN`/`MAX` still rank other types by type, so `null` (which sorts below every number) wins `MIN`: `MIN` over `null`, `NaN` and `5` is `null`.
+- **Ordering follows MongoDB, in both APIs.** In `ORDER BY` / `.sort(...)`, `GROUP BY` and `MIN`/`MAX`, `NaN` equals `NaN` and sorts below every other number, `-Infinity` included (and above `null`). Ascending, `[5, NaN, 1, -Infinity, null]` sorts as `null, NaN, -Infinity, 1, 5`. All `NaN`s form one `GROUP BY` group; over numbers, `MIN` is `NaN` when one is present and `MAX` ignores `NaN` unless every value is `NaN`. `MIN`/`MAX` still rank other types by type, so `null` (which sorts below every number) wins `MIN`: `MIN` over `null`, `NaN` and `5` is `null`.
 - **`DISTINCT` agrees with `GROUP BY`.** All `NaN`s are one distinct value, and so are `1` and `1.0`, and `0.0` and `-0.0` (both in SQL `DISTINCT` and in `find().distinct()`). ([#117](https://github.com/definitelycarter/slate/issues/117))
 - **Comparisons in `WHERE` don't match `NaN`.** `NaN` is incomparable there, as in IEEE 754: `c.v = NaN`, `c.v < NaN` and even `c.v = c.v` are false for a `NaN` value, and `c.v != NaN` is true. The same goes for `find` (`{v: NaN}` and `{v: {$in: [NaN]}}` match nothing), which differs from MongoDB, where `{v: NaN}` matches `NaN`.
 - **An index doesn't change that.** `NaN` is never an index key, and an index scan bounded by `NaN` (`c.v = NaN`, `c.v < NaN`, `c.v IN (NaN)`, `{v: {$lte: NaN}}` and the rest, on a single-field or compound index) scans nothing, so it returns no rows, as the same query does without an index. ([#69](https://github.com/definitelycarter/slate/issues/69))
@@ -475,7 +497,7 @@ Sort(value ASC)
               └── Scan
 ```
 
-Sort sits above Distinct and orders the distinct values themselves (the values are bound as the row, so the sort key is the bare value).
+Sort sits above Distinct and orders the distinct values themselves (the values are bound as the row, so the sort key is the bare value). It uses MongoDB's [sort order](#sort-order).
 
 **Distinct (with sort and limit):**
 
