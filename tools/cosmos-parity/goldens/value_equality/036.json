@@ -1,0 +1,7 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE ARRAY_CONTAINS_ANY([[1]], [1.0])",
+  "result": [
+    true
+  ]
+}

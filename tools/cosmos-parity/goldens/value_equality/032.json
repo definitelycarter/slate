@@ -1,0 +1,11 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE SETUNION([[1]], [[1.0]])",
+  "result": [
+    [
+      [
+        1
+      ]
+    ]
+  ]
+}

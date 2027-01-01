@@ -1,0 +1,16 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE SETUNION([{'a': [{'b': 1, 'c': 2}]}], [{'a': [{'c': 2, 'b': 1}]}])",
+  "result": [
+    [
+      {
+        "a": [
+          {
+            "b": 1,
+            "c": 2
+          }
+        ]
+      }
+    ]
+  ]
+}

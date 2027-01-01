@@ -1,0 +1,9 @@
+{
+  "dataset": "values.json",
+  "query": "SELECT VALUE SETINTERSECT([1], [1.0])",
+  "result": [
+    [
+      1
+    ]
+  ]
+}
