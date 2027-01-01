@@ -236,7 +236,7 @@ pub fn key_lookup<'a, T: EngineTransaction + Catalog>(
     collection: &CollectionRef,
     source: ValueIter<'a>,
 ) -> Result<ValueIter<'a>, ExecError> {
-    nodes::key_lookup::execute(txn, collection, source)
+    nodes::key_lookup::execute(txn, collection, source, Ticker::new(None))
 }
 
 /// `IndexMerge` — union (`Or`) / intersect (`And`) two ID streams.

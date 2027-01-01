@@ -5,6 +5,10 @@
 //! non-array or undefined `array` yields no rows (inner-join semantics). The
 //! array expression is compiled once per execution (see `raweval::compile`), so
 //! it resolves `udf.*` calls exactly as `WHERE` does.
+//!
+//! The array can come from the query itself (`JOIN x IN [1, 2, …]`), and nested
+//! joins multiply, so one stored document can become millions of rows. The node
+//! therefore checks the deadline itself, like a source node.
 
 use bson::raw::{BindRawBsonRef, CStr, CString, RawBsonRef, RawDocumentBuf};
 use bson::{Bson, RawBson};
@@ -13,13 +17,19 @@ use slate_eval::EvalError;
 use slate_eval::raweval::{self, Compiled, RawValue};
 
 use super::env::{bindings_of, row_env};
+use crate::budget::Ticker;
 use crate::{ExecEnv, ExecError, ValueIter};
 
 /// Unwind `array` into the binding `alias` for each incoming environment row.
+///
+/// One ticker covers the whole stream, so short arrays over many rows add up to
+/// a check like one long array does. Each row ticks twice: when it is built,
+/// because one input row's output is built in one go, and when it is handed on,
+/// because the nodes above do their work for it then.
 pub(crate) fn execute<'a>(
     alias: String,
     array: Expression,
-    source: ValueIter<'a>,
+    mut source: ValueIter<'a>,
     env: ExecEnv<'a>,
 ) -> ValueIter<'a> {
     // The unwind alias is stable for the whole stream, so validate it into a
@@ -39,26 +49,33 @@ pub(crate) fn execute<'a>(
     // row's top-level fields are the bindings, see `row_env`), so there is no
     // sole alias: identifiers resolve by name, as in the interpreter.
     let program = raweval::compile(&array, None, env.compile_ctx());
-    Box::new(source.flat_map(move |item| {
-        let rows: Box<dyn Iterator<Item = Result<Option<RawBson>, ExecError>>> = match item {
-            Ok(Some(row)) => match expand(&row, &alias_key, &program, &env) {
-                Ok(rows) => Box::new(rows.into_iter().map(|r| Ok(Some(r)))),
-                Err(e) => Box::new(std::iter::once(Err(e))),
-            },
-            Ok(None) => Box::new(std::iter::empty()),
-            Err(e) => Box::new(std::iter::once(Err(e))),
-        };
-        rows
+    let mut ticker = Ticker::new(env.deadline.clone());
+    let mut rows = Vec::new().into_iter();
+    Box::new(std::iter::from_fn(move || {
+        loop {
+            if let Some(row) = rows.next() {
+                return Some(ticker.tick().map(|()| Some(row)));
+            }
+            match source.next()? {
+                Ok(Some(row)) => match expand(&row, &alias_key, &program, &env, &mut ticker) {
+                    Ok(expanded) => rows = expanded.into_iter(),
+                    Err(e) => return Some(Err(e)),
+                },
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
+            }
+        }
     }))
 }
 
 /// Produce the extended environment rows for one input row. `alias_key` is the
-/// unwind alias, validated once by the caller.
+/// unwind alias, validated once by the caller. Ticks `ticker` for each row.
 fn expand(
     row: &RawBson,
     alias_key: &CStr,
     array: &Compiled,
     env: &ExecEnv,
+    ticker: &mut Ticker,
 ) -> Result<Vec<RawBson>, ExecError> {
     let bindings = bindings_of(row)?;
     let renv = row_env(&bindings, env);
@@ -77,6 +94,7 @@ fn expand(
     match raweval::eval_compiled(array, &renv)? {
         RawValue::Ref(RawBsonRef::Array(a)) => {
             for elem in a {
+                ticker.tick()?;
                 let elem = elem.map_err(|e| EvalError {
                     message: format!("could not read array element: {e}"),
                 })?;
@@ -86,6 +104,7 @@ fn expand(
         // Computed array (e.g. from an object/function): elements are owned.
         RawValue::Owned(Bson::Array(items)) => {
             for item in items {
+                ticker.tick()?;
                 let raw = RawBson::try_from(item).map_err(|e| EvalError {
                     message: format!("could not encode unwound element: {e}"),
                 })?;
@@ -96,6 +115,7 @@ fn expand(
         // function/subquery result.
         RawValue::OwnedRaw(RawBson::Array(arr)) => {
             for elem in &*arr {
+                ticker.tick()?;
                 let elem = elem.map_err(|e| EvalError {
                     message: format!("could not read array element: {e}"),
                 })?;
@@ -136,11 +156,14 @@ fn cstring(s: &str) -> Result<CString, ExecError> {
 #[cfg(test)]
 mod tests {
     use super::execute;
-    use crate::collect;
+    use crate::budget::Deadline;
     use crate::nodes::test_support::sv;
     use crate::nodes::{bind, project, values};
+    use crate::{ExecError, collect};
     use bson::{RawBson, rawdoc};
     use slate_planner::RowBinding;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     fn person(name: &str, tags: &[&str]) -> RawBson {
         let tag_arr: Vec<_> = tags
@@ -204,5 +227,49 @@ mod tests {
         // c has no `tags` field → undefined → inner join drops it.
         let doc = RawBson::Document(rawdoc! { "name": "noone" });
         assert!(join_project(vec![doc]).is_empty());
+    }
+
+    /// Unwind `docs` by `c.tags` under a deadline `at` and a clock that moves one
+    /// millisecond per read. Returns the result and the number of reads.
+    fn unwind_with_deadline(docs: Vec<RawBson>, at: i64) -> (Result<usize, ExecError>, i64) {
+        let now = Rc::new(Cell::new(0));
+        let clock = Rc::clone(&now);
+        let deadline = Deadline::new(
+            Rc::new(move || {
+                clock.set(clock.get() + 1);
+                clock.get()
+            }),
+            at,
+        );
+        let rows = execute(
+            "t".into(),
+            sv("c.tags"),
+            bind::execute("c".into(), values::execute(docs)),
+            crate::ExecEnv::new(slate_ast::Dialect::Cosmos).with_deadline(Some(Rc::new(deadline))),
+        );
+        (collect(rows).map(|rows| rows.len()), now.get())
+    }
+
+    #[test]
+    fn deadline_checks_count_across_input_rows() {
+        // 3,000 rows of one tag each are 6,000 ticks: 6 clock reads, not one
+        // per input row.
+        let docs = vec![person("ada", &["x"]); 3000];
+        let (rows, reads) = unwind_with_deadline(docs.clone(), i64::MAX);
+        assert_eq!((rows.unwrap(), reads), (3000, 6));
+
+        let (rows, reads) = unwind_with_deadline(docs, 3);
+        assert!(matches!(rows, Err(ExecError::Timeout)), "got {rows:?}");
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn deadline_stops_building_one_long_array() {
+        // All of one input row's output is built before any is handed on, so
+        // these reads happen during the build.
+        let doc = person("ada", &["x"; 5000]);
+        let (rows, reads) = unwind_with_deadline(vec![doc], 2);
+        assert!(matches!(rows, Err(ExecError::Timeout)), "got {rows:?}");
+        assert_eq!(reads, 3);
     }
 }

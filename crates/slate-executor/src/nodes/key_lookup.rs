@@ -8,13 +8,19 @@ use bson::RawBson;
 use slate_engine::{Catalog, EngineTransaction};
 use slate_planner::CollectionRef;
 
+use crate::budget::Ticker;
 use crate::{ExecError, ValueIter};
 
 /// Fetch the full document for each incoming ID (or document's pk).
+///
+/// Checks the deadline through `ticker`, because the IDs can come from a source
+/// that doesn't: the query's own list (`_id IN (…)`, a `Values` node), or a
+/// drained `IndexMerge`.
 pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
     txn: &'a T,
     collection: &CollectionRef,
     source: ValueIter<'a>,
+    mut ticker: Ticker,
 ) -> Result<ValueIter<'a>, ExecError> {
     let handle = txn.collection(&collection.cf, &collection.collection)?;
 
@@ -24,6 +30,9 @@ pub(crate) fn execute<'a, T: EngineTransaction + Catalog>(
             Ok(None) => return None,
             Err(e) => return Some(Err(e)),
         };
+        if let Err(e) = ticker.tick() {
+            return Some(Err(e));
+        }
 
         // Accept a bare ID (from IndexScan) or a Document carrying the pk.
         let id_ref = match &val {

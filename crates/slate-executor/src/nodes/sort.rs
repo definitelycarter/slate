@@ -15,7 +15,7 @@ use slate_eval::sort::{SortKey, compare_keys};
 use slate_planner::RowBinding;
 
 use super::env::{sole_alias, with_row_env};
-use crate::budget;
+use crate::budget::{self, Ticker};
 use crate::{ExecEnv, ExecError, ValueIter};
 
 /// Buffer, sort by `keys` (evaluated against each row environment), emit.
@@ -43,7 +43,13 @@ pub(crate) fn execute<'a>(
 
     rows.sort_by(|a, b| compare_keys(&a.0, &b.0, &keys, env.dialect));
 
-    Ok(Box::new(rows.into_iter().map(|(_, row)| Ok(Some(row)))))
+    // The source is drained, so its deadline checks are over. Keep checking here
+    // for the work the nodes above do per row.
+    let mut ticker = Ticker::new(env.deadline);
+    Ok(Box::new(rows.into_iter().map(move |(_, row)| {
+        ticker.tick()?;
+        Ok(Some(row))
+    })))
 }
 
 /// Evaluate each compiled sort key against one row environment.
