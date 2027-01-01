@@ -258,6 +258,9 @@ A query can still overrun its deadline between two checks:
 - The clock starts once the query is planned, so parsing and planning a very long query
   don't count.
 
+Time the caller spends between reading rows does count, for a scan and for sorted,
+grouped or joined results alike: the clock keeps running while a cursor is open.
+
 **B — materialization cap (the OOM guard).** A ceiling on the rows a *blocking*
 node may buffer before aborting with `DbError::LimitExceeded`. It bounds every
 unbounded-memory path in the executor: `Sort`, `IndexMerge`, `Distinct`, `Aggregate` (GROUP BY; it caps the
@@ -286,8 +289,11 @@ an index) so it streams instead of materializing.
 
 **Scope.** A per-query override (`.deadline(..)` / `.materialization_cap(..)`) exists
 only on the read builders. Writes have no override but inherit the database-wide
-limits, so a default deadline still bounds an update or delete over a full scan. The
-store-level `delete_range` is not deadline-checked. Reads a query makes inside a
+limits, so a default deadline still bounds an update or delete, whether it scans or
+looks up a list of ids. One that times out part-way leaves the documents it already
+changed in the open transaction, [like any failed statement](./scripting.md#a-failed-statement-is-not-undone),
+so roll back unless you want to keep them. To change more documents than the deadline
+allows, split the ids over several statements. The store-level `delete_range` is not deadline-checked. Reads a query makes inside a
 write transaction are covered on every backend: redb reads those scans in chunks
 (see [Storage](./architecture-storage.md#implementation-redb-redbstore)), so
 `LIMIT`, the deadline and the cap see them as they go. Input-size limits (max document / key /

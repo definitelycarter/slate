@@ -307,6 +307,47 @@ fn a_default_deadline_does_not_stop_an_insert() {
     assert_eq!(rows, 3000);
 }
 
+#[test]
+fn a_default_deadline_stops_a_write_by_id_part_way_like_one_that_scans() {
+    // A list of ids is a `KeyLookup` and the empty filter a `Scan`. Both pass the
+    // check on the first document and trip on the next, 1,024 documents later.
+    let ids: Vec<String> = (0..3000).map(|i| format!("{i:05}")).collect();
+    for filter in [doc! { "_id": { "$in": &ids } }, doc! {}] {
+        let db = seeded(advancing_clock(1000), Some(checks(1)), 3000);
+        let count = |txn: &_, filter: bson::Document| {
+            db.collection(C)
+                .find(filter)
+                .deadline(Duration::from_secs(1_000_000))
+                .iter_raw(txn)
+                .unwrap()
+                .map(|row| row.unwrap())
+                .count()
+        };
+
+        let txn = db.begin(false).unwrap();
+        let updated = db
+            .collection(C)
+            .find(filter.clone())
+            .update(doc! { "$set": { "v": 1 } })
+            .execute(&txn);
+        assert!(matches!(updated, Err(DbError::Timeout)), "got {updated:?}");
+        // Nothing undoes the documents already written, so a caller that
+        // doesn't want them must roll back.
+        assert_eq!(count(&txn, doc! { "v": 1 }), 1024);
+        txn.rollback().unwrap();
+
+        let txn = db.begin(false).unwrap();
+        let deleted = db.collection(C).find(filter).delete().execute(&txn);
+        assert!(matches!(deleted, Err(DbError::Timeout)), "got {deleted:?}");
+        assert_eq!(count(&txn, doc! {}), 3000 - 1024);
+        txn.rollback().unwrap();
+
+        let txn = db.begin(true).unwrap();
+        assert_eq!(count(&txn, doc! {}), 3000);
+        assert_eq!(count(&txn, doc! { "v": 1 }), 0);
+    }
+}
+
 // ── B — materialization cap ──────────────────────────────────────────────────
 //
 // A *blocking* node (Sort/IndexMerge/GroupBy) buffers its source eagerly when the
