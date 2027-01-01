@@ -6,7 +6,7 @@
 //! storage-backed lowering, not a v1 concern.
 
 use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 use bson::{Bson, Document};
 
@@ -411,6 +411,8 @@ pub(crate) mod group_tag {
     pub const BSON_UNDEFINED: u8 = 17;
     pub const MAX_KEY: u8 = 18;
     pub const MIN_KEY: u8 = 19;
+    /// Not a type: closes an array, after its last element.
+    pub const ARRAY_END: u8 = 20;
 }
 
 /// Feed a hash of `v` into `state` that agrees with [`group_values_equal`]:
@@ -428,9 +430,17 @@ pub(crate) mod group_tag {
 /// - Arrays hash their elements in order; documents hash each field
 ///   (key and value) and combine the fields with a commutative sum, so key
 ///   order doesn't matter.
-/// - Every other BSON type hashes its type and (some of) its content. Hashing
-///   only part of a value, such as a regex's pattern without its options, is
-///   allowed: it can only add collisions, never split equal values.
+/// - Every other BSON type hashes its type and all of its content.
+///
+/// **Untrusted values.** `state` must come from `keys`, which also builds the
+/// hashers for document fields. With a randomly keyed `keys` nobody can choose
+/// values that collide, as long as different values also feed `state` different
+/// bytes: two values with the same bytes collide under every key. So hash the
+/// whole of a value, and keep each encoding self-delimiting (a type tag first,
+/// and a length or an end mark wherever the size varies), so that no value's
+/// bytes can be read as another's. One exception is left: a code scope that
+/// holds a `NaN` is never equal to anything, even itself, so its copies share
+/// a hash and each makes its own group.
 ///
 /// [`crate::raweval::hash_group_raw`] is the twin over raw BSON; a raw value
 /// and its decoded form hash the same.
@@ -438,18 +448,23 @@ pub(crate) mod group_tag {
 /// The hash follows `dialect`'s comparator, like [`group_values_equal`]; both
 /// dialects use the order-insensitive document hash for now (PR 2: ordered
 /// comparison).
-pub fn hash_group_value<H: Hasher>(v: &Value, dialect: Dialect, state: &mut H) {
+pub fn hash_group_value<S: BuildHasher>(
+    v: &Value,
+    dialect: Dialect,
+    keys: &S,
+    state: &mut S::Hasher,
+) {
     match dialect {
         // PR 2: ordered comparison — Mongo will hash document fields in order.
         Dialect::Cosmos | Dialect::Mongo => match v {
             Value::Undefined => state.write_u8(group_tag::UNDEFINED),
-            Value::Defined(b) => hash_group_bson(b, state),
+            Value::Defined(b) => hash_group_bson(b, keys, state),
         },
     }
 }
 
 /// [`hash_group_value`] for a defined value.
-fn hash_group_bson<H: Hasher>(b: &Bson, state: &mut H) {
+pub(crate) fn hash_group_bson<S: BuildHasher>(b: &Bson, keys: &S, state: &mut S::Hasher) {
     match b {
         Bson::Int32(_)
         | Bson::Int64(_)
@@ -468,24 +483,56 @@ fn hash_group_bson<H: Hasher>(b: &Bson, state: &mut H) {
         Bson::Array(items) => {
             state.write_u8(group_tag::ARRAY);
             for item in items {
-                hash_group_bson(item, state);
+                hash_group_bson(item, keys, state);
             }
-            state.write_usize(items.len());
+            state.write_u8(group_tag::ARRAY_END);
         }
-        Bson::Document(doc) => hash_group_document(doc, state),
+        Bson::Document(doc) => hash_group_document(doc, keys, state),
         Bson::ObjectId(oid) => hash_group_object_id(oid, state),
         Bson::Binary(bin) => hash_group_binary(bin.subtype, &bin.bytes, state),
         Bson::Timestamp(ts) => hash_group_timestamp(*ts, state),
-        Bson::RegularExpression(re) => hash_group_str(group_tag::REGEX, re.pattern.as_str(), state),
+        Bson::RegularExpression(re) => {
+            hash_group_str(group_tag::REGEX, re.pattern.as_str(), state);
+            re.options.hash(state);
+        }
         Bson::JavaScriptCode(code) => hash_group_str(group_tag::JS_CODE, code, state),
         Bson::JavaScriptCodeWithScope(c) => {
-            hash_group_str(group_tag::JS_CODE_WITH_SCOPE, &c.code, state)
+            hash_group_str(group_tag::JS_CODE_WITH_SCOPE, &c.code, state);
+            hash_fields(&c.scope, keys, state, hash_exact_bson);
         }
         Bson::Symbol(s) => hash_group_str(group_tag::SYMBOL, s, state),
-        Bson::DbPointer(_) => state.write_u8(group_tag::DB_POINTER),
+        Bson::DbPointer(pointer) => {
+            state.write_u8(group_tag::DB_POINTER);
+            // Its fields are private to `bson`, but its `Hash` covers them.
+            pointer.hash(state);
+        }
         Bson::Undefined => state.write_u8(group_tag::BSON_UNDEFINED),
         Bson::MaxKey => state.write_u8(group_tag::MAX_KEY),
         Bson::MinKey => state.write_u8(group_tag::MIN_KEY),
+    }
+}
+
+/// Hash a value inside a code scope. Scopes are equal as `bson` compares them,
+/// so `1` and `1_i64` differ there and the numeric type is hashed too (as
+/// [`hash_group_bson`] would hash them, a scope of `n` ones could be written in
+/// 2^n different ways, all with one hash).
+fn hash_exact_bson<S: BuildHasher>(b: &Bson, keys: &S, state: &mut S::Hasher) {
+    state.write_u8(b.element_type() as u8);
+    match b {
+        Bson::Array(items) => {
+            for item in items {
+                hash_exact_bson(item, keys, state);
+            }
+            state.write_u8(group_tag::ARRAY_END);
+        }
+        Bson::Document(doc) => hash_fields(doc, keys, state, hash_exact_bson),
+        Bson::JavaScriptCodeWithScope(c) => {
+            c.code.hash(state);
+            hash_fields(&c.scope, keys, state, hash_exact_bson);
+        }
+        // `bson`'s own hash agrees with its equality. It leaves out the type,
+        // written above.
+        _ => b.hash(state),
     }
 }
 
@@ -519,25 +566,42 @@ pub(crate) fn hash_group_scalar<H: Hasher>(s: &Scalar, state: &mut H) {
     }
 }
 
-/// Hash a document's fields in any order. Each field is hashed on its own and
-/// the results are summed, so `{a: 1, b: 2}` and `{b: 2, a: 1}` agree. An owned
-/// `Document` has unique keys, so two documents equal under
+/// Hash a document's fields in any order, so `{a: 1, b: 2}` and `{b: 2, a: 1}`
+/// agree. An owned `Document` has unique keys, so two documents equal under
 /// [`group_values_equal`] have the same fields and the same sum.
-pub(crate) fn hash_group_document<H: Hasher>(doc: &Document, state: &mut H) {
+pub(crate) fn hash_group_document<S: BuildHasher>(doc: &Document, keys: &S, state: &mut S::Hasher) {
+    hash_fields(doc, keys, state, hash_group_bson);
+}
+
+/// Hash each field on its own, its value with `hash_value`, and sum the
+/// results.
+///
+/// A plain sum is enough when `keys` is random. Different documents differ in at
+/// least one field, and a field occurs at most once in each, so for their sums
+/// to match, hashes the attacker can't see must happen to cancel out: a 1 in
+/// 2^64 chance however the documents were chosen. With known hashes it is not
+/// enough: fields that cancel out can then be searched for.
+fn hash_fields<S: BuildHasher>(
+    doc: &Document,
+    keys: &S,
+    state: &mut S::Hasher,
+    hash_value: fn(&Bson, &S, &mut S::Hasher),
+) {
     let mut sum = 0_u64;
     for (key, value) in doc {
-        let mut field = field_hasher(key);
-        hash_group_bson(value, &mut field);
+        let mut field = field_hasher(key, keys);
+        hash_value(value, keys, &mut field);
         sum = sum.wrapping_add(field.finish());
     }
     finish_group_document(sum, doc.len(), state);
 }
 
-/// The hasher one document field is hashed into, already fed its key. Each
-/// field is hashed on its own so the fields can be combined in any order (see
-/// [`hash_group_document`]); the raw twin streams the same steps.
-pub(crate) fn field_hasher(key: &str) -> std::hash::DefaultHasher {
-    let mut field = std::hash::DefaultHasher::new();
+/// The hasher one document field is hashed into, built from `keys` and already
+/// fed the field's key. Each field is hashed on its own so the fields can be
+/// combined in any order (see [`hash_fields`]); the raw twin streams the same
+/// steps.
+pub(crate) fn field_hasher<S: BuildHasher>(key: &str, keys: &S) -> S::Hasher {
+    let mut field = keys.build_hasher();
     key.hash(&mut field);
     field
 }
@@ -802,6 +866,7 @@ pub(crate) fn or3(l: Option<bool>, r: Option<bool>) -> Value {
 pub(crate) mod tests {
     use super::*;
     use bson::{bson, doc};
+    use std::hash::RandomState;
 
     /// Evaluate `expr` against a single binding `c -> doc`.
     fn eval_with(expr: &Expression, alias: &str, doc: &Bson) -> Value {
@@ -1237,6 +1302,12 @@ pub(crate) mod tests {
                 options: bson::raw::CString::try_from(o).unwrap(),
             })
         };
+        let code_with_scope = |scope| {
+            Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+                code: "f()".into(),
+                scope,
+            })
+        };
         vec![
             // Numbers: 1 in every width, then 1.5, 0 / -0, infinities, NaNs,
             // and i64s beyond f64's exact range (equal once read as f64).
@@ -1322,16 +1393,108 @@ pub(crate) mod tests {
                 scope: doc! { "x": 2 },
             }),
             Bson::Symbol("s".into()),
+            // A scope's numbers compare by type, unlike everywhere else, and
+            // its zeros by value.
+            code_with_scope(doc! { "x": 1_i64, "y": 2 }),
+            code_with_scope(doc! { "x": 1, "y": 2 }),
+            code_with_scope(doc! { "y": 2, "x": 1 }),
+            code_with_scope(doc! { "x": 0.0, "y": [{ "a": -0.0 }] }),
+            code_with_scope(doc! { "x": -0.0, "y": [{ "a": 0.0 }] }),
+            code_with_scope(doc! { "x": Bson::Null }),
+            code_with_scope(doc! { "x": Bson::MinKey }),
+            db_pointer(b'a', 1),
+            db_pointer(b'a', 2),
+            db_pointer(b'b', 1),
             Bson::Undefined,
             Bson::MaxKey,
             Bson::MinKey,
         ]
     }
 
-    fn group_hash(v: &Value) -> u64 {
-        let mut h = std::hash::DefaultHasher::new();
-        hash_group_value(v, slate_ast::Dialect::Cosmos, &mut h);
+    /// One random key for every hash in these tests, so they can be compared.
+    pub(crate) fn group_hash_keys() -> &'static RandomState {
+        static KEYS: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+        KEYS.get_or_init(RandomState::new)
+    }
+
+    fn group_hash_with<S: BuildHasher>(v: &Value, keys: &S) -> u64 {
+        let mut h = keys.build_hasher();
+        hash_group_value(v, slate_ast::Dialect::Cosmos, keys, &mut h);
         h.finish()
+    }
+
+    pub(crate) fn group_hash(v: &Value) -> u64 {
+        group_hash_with(v, group_hash_keys())
+    }
+
+    /// Random keys that count the hashers built from them.
+    #[derive(Default)]
+    pub(crate) struct CountingKeys {
+        keys: RandomState,
+        pub(crate) built: std::cell::Cell<usize>,
+    }
+
+    impl BuildHasher for CountingKeys {
+        type Hasher = std::hash::DefaultHasher;
+        fn build_hasher(&self) -> Self::Hasher {
+            self.built.set(self.built.get() + 1);
+            self.keys.build_hasher()
+        }
+    }
+
+    /// A value with document fields at every kind of nesting, and their number.
+    pub(crate) fn nested_fields_sample() -> (Bson, usize) {
+        let code = Bson::JavaScriptCodeWithScope(bson::JavaScriptCodeWithScope {
+            code: "f()".into(),
+            scope: doc! { "x": { "y": 1 } },
+        });
+        (bson!({ "a": 1, "b": { "c": [{ "d": 2 }] }, "e": code }), 7)
+    }
+
+    /// #151: a document's fields are hashed with the caller's key. Hashed
+    /// without one, documents can be built whose field hashes have equal sums,
+    /// and a key on the outer hash can't tell those apart.
+    #[test]
+    fn group_hash_keys_every_document_field() {
+        let (v, fields) = nested_fields_sample();
+        let keys = CountingKeys::default();
+        group_hash_with(&Value::Defined(v), &keys);
+        // One more for the value itself.
+        assert_eq!(keys.built.get(), fields + 1);
+    }
+
+    /// Different arrays must not feed the hasher the same bytes, or they collide
+    /// under every key. These did while an array's length was written last.
+    #[test]
+    fn group_hash_tells_apart_arrays_with_shifted_boundaries() {
+        // Little-endian, so the last byte is the top one.
+        let date = bson::DateTime::from_millis(i64::from_le_bytes([0, 0, 0, 0, 0, 0, 0, 2]));
+        let long = [
+            bson!([1, 2]),
+            bson!("T"),
+            bson!(3),
+            bson!(4),
+            bson!(date),
+            bson!("Z"),
+        ];
+        let short = [bson!([1, 2, "\0\0\0\0\0\0\0\u{2}T", 3, 4]), bson!("\u{2}Z")];
+        let a = Bson::Array(long.iter().chain(&short).cloned().collect());
+        let b = Bson::Array(short.iter().chain(&long).cloned().collect());
+        assert_ne!(
+            group_hash(&Value::Defined(a)),
+            group_hash(&Value::Defined(b))
+        );
+    }
+
+    /// A DBPointer. `bson::DbPointer` has no public constructor, so decode one
+    /// from hand-built bytes: `{p: DBPointer("<ns>", ObjectId(<id> × 12))}`.
+    fn db_pointer(ns: u8, id: u8) -> Bson {
+        let mut bytes = vec![0, 0, 0, 0, 0x0C, b'p', 0, 2, 0, 0, 0, ns, 0];
+        bytes.extend([id; 12]);
+        bytes.push(0);
+        bytes[0] = bytes.len() as u8;
+        let doc: Document = bson::deserialize_from_slice(&bytes).unwrap();
+        doc.get("p").unwrap().clone()
     }
 
     /// The invariant: values equal under `group_values_equal` hash equal.
@@ -1386,41 +1549,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// Different values get different hashes here (not guaranteed in general,
-    /// but these are the cases the old DISTINCT hash merged).
+    /// Different values get different hashes. A random 64-bit match is too rare
+    /// to see, so a failure means the hash leaves out part of some value, and
+    /// that values can be chosen to collide whatever the key.
     #[test]
     fn group_hash_separates_different_values() {
-        let d = Value::Defined;
-        let hashes = [
-            dec("1.5"),
-            dec("2.5"),
-            dec("3.5"),
-            Bson::Binary(bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic,
-                bytes: vec![1],
-            }),
-            Bson::Timestamp(bson::Timestamp {
-                time: 1,
-                increment: 2,
-            }),
-            Bson::String("1".into()),
-            Bson::Int32(1),
-            bson!([1, 2]),
-            bson!([2, 1]),
-            bson!({ "x": 1 }),
-            bson!({ "y": 1 }),
-            Bson::Null,
-        ]
-        .map(|b| group_hash(&d(b)));
-        for (i, a) in hashes.iter().enumerate() {
-            for b in &hashes[i + 1..] {
-                assert_ne!(a, b);
+        let mut vals: Vec<Value> = group_hash_samples()
+            .into_iter()
+            .map(Value::Defined)
+            .collect();
+        vals.push(Value::Undefined);
+        for (i, a) in vals.iter().enumerate() {
+            for b in &vals[i + 1..] {
+                if !group_values_equal(a, b, slate_ast::Dialect::Cosmos) {
+                    assert_ne!(group_hash(a), group_hash(b), "{a:?} vs {b:?}");
+                }
             }
         }
-        assert_ne!(
-            group_hash(&Value::Undefined),
-            group_hash(&d(Bson::Undefined))
-        );
     }
 
     /// `WHERE` comparisons keep NaN incomparable: the ordering rule above must

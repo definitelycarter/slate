@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::hash::Hasher;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use bson::raw::{BindRawBsonRef, CString, RawArrayBuf, RawBsonRef, RawDocument, RawDocumentBuf};
@@ -27,7 +27,7 @@ use bson::{Bson, RawBson};
 use crate::error::{EvalError, Result};
 use crate::eval::{
     Num, Scalar, and3, arith, as_number, cmp_pred, compare_scalar, decimal_to_f64, field_hasher,
-    finish_group_document, group_tag, group_values_equal, hash_group_binary,
+    finish_group_document, group_tag, group_values_equal, hash_group_binary, hash_group_bson,
     hash_group_decimal_bytes, hash_group_document, hash_group_object_id, hash_group_scalar,
     hash_group_str, hash_group_timestamp, or3, scalar_of_bson, scalars_equal, values_equal,
 };
@@ -691,18 +691,32 @@ fn scalar_of_raw(r: RawBsonRef<'_>) -> Option<Scalar<'_>> {
 /// equal.** The hash follows `dialect`'s comparator; both dialects use the
 /// order-insensitive one for now (PR 2: ordered comparison). Errors only on
 /// malformed BSON and on a value that is too deep (see [`MAX_DATA_DEPTH`]).
-pub fn hash_group_raw<H: Hasher>(r: RawBsonRef<'_>, dialect: Dialect, state: &mut H) -> Result<()> {
+///
+/// `state` must come from `keys`, which also builds the hashers for document
+/// fields. `keys` must be random when the values are untrusted.
+pub fn hash_group_raw<S: BuildHasher>(
+    r: RawBsonRef<'_>,
+    dialect: Dialect,
+    keys: &S,
+    state: &mut S::Hasher,
+) -> Result<()> {
     match dialect {
         // PR 2: ordered comparison — Mongo will hash document fields in order.
-        Dialect::Cosmos | Dialect::Mongo => hash_unordered_raw(r, MAX_DATA_DEPTH, state),
+        Dialect::Cosmos | Dialect::Mongo => hash_unordered_raw(r, MAX_DATA_DEPTH, keys, state),
     }
 }
 
-/// The order-insensitive hash behind [`hash_group_raw`]. Everything is hashed
-/// in place without allocating: scalars and arrays directly, documents by
-/// streaming their fields (see [`hash_raw_document`]). `r` may nest at most
-/// `levels` levels.
-fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, levels: usize, state: &mut H) -> Result<()> {
+/// The order-insensitive hash behind [`hash_group_raw`]. The common types are
+/// hashed in place without allocating: scalars and arrays directly, documents
+/// by streaming their fields (see [`hash_raw_document`]). Regexes, code with
+/// scope and DBPointers are decoded first. `r` may nest at most `levels`
+/// levels.
+fn hash_unordered_raw<S: BuildHasher>(
+    r: RawBsonRef<'_>,
+    levels: usize,
+    keys: &S,
+    state: &mut S::Hasher,
+) -> Result<()> {
     match r {
         RawBsonRef::Int32(_)
         | RawBsonRef::Int64(_)
@@ -720,29 +734,28 @@ fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, levels: usize, state: &mut H
         RawBsonRef::Array(arr) => {
             let inner = enter(levels)?;
             state.write_u8(group_tag::ARRAY);
-            let mut len = 0_usize;
             for item in arr {
                 let item = item.map_err(|e| EvalError {
                     message: format!("could not read array element: {e}"),
                 })?;
-                hash_unordered_raw(item, inner, state)?;
-                len += 1;
+                hash_unordered_raw(item, inner, keys, state)?;
             }
-            state.write_usize(len);
+            state.write_u8(group_tag::ARRAY_END);
         }
-        RawBsonRef::Document(raw) => hash_raw_document(raw, enter(levels)?, state)?,
+        RawBsonRef::Document(raw) => hash_raw_document(raw, enter(levels)?, keys, state)?,
         RawBsonRef::ObjectId(oid) => hash_group_object_id(&oid, state),
         RawBsonRef::Binary(bin) => hash_group_binary(bin.subtype, bin.bytes, state),
         RawBsonRef::Timestamp(ts) => hash_group_timestamp(ts, state),
-        RawBsonRef::RegularExpression(re) => {
-            hash_group_str(group_tag::REGEX, re.pattern.as_str(), state)
-        }
         RawBsonRef::JavaScriptCode(code) => hash_group_str(group_tag::JS_CODE, code, state),
-        RawBsonRef::JavaScriptCodeWithScope(c) => {
-            hash_group_str(group_tag::JS_CODE_WITH_SCOPE, c.code, state)
-        }
         RawBsonRef::Symbol(s) => hash_group_str(group_tag::SYMBOL, s, state),
-        RawBsonRef::DbPointer(_) => state.write_u8(group_tag::DB_POINTER),
+        // Rare, and equality compares them decoded: decoding sorts a regex's
+        // options, a scope may repeat a key, and a raw DBPointer's fields are
+        // private to `bson`.
+        RawBsonRef::RegularExpression(_)
+        | RawBsonRef::JavaScriptCodeWithScope(_)
+        | RawBsonRef::DbPointer(_) => {
+            hash_group_bson(&to_bson(r).map_err(decode_err)?, keys, state)
+        }
         RawBsonRef::Undefined => state.write_u8(group_tag::BSON_UNDEFINED),
         RawBsonRef::MaxKey => state.write_u8(group_tag::MAX_KEY),
         RawBsonRef::MinKey => state.write_u8(group_tag::MIN_KEY),
@@ -758,8 +771,13 @@ fn hash_unordered_raw<H: Hasher>(r: RawBsonRef<'_>, levels: usize, state: &mut H
 /// equality compares the decoded form, so a document with a repeated key is
 /// decoded and hashed that way instead (only that document; nested documents
 /// make the same choice for themselves).
-fn hash_raw_document<H: Hasher>(raw: &RawDocument, inner: usize, state: &mut H) -> Result<()> {
-    let mut keys = KeySet::default();
+fn hash_raw_document<S: BuildHasher>(
+    raw: &RawDocument,
+    inner: usize,
+    keys: &S,
+    state: &mut S::Hasher,
+) -> Result<()> {
+    let mut seen = KeySet::default();
     let mut sum = 0_u64;
     let mut len = 0_usize;
     for entry in raw {
@@ -767,12 +785,12 @@ fn hash_raw_document<H: Hasher>(raw: &RawDocument, inner: usize, state: &mut H) 
             message: format!("could not read document: {e}"),
         })?;
         let key = key.as_str();
-        if !keys.insert(key) {
-            hash_group_document(&decode_document(raw)?, state);
+        if !seen.insert(key) {
+            hash_group_document(&decode_document(raw)?, keys, state);
             return Ok(());
         }
-        let mut field = field_hasher(key);
-        hash_unordered_raw(value, inner, &mut field)?;
+        let mut field = field_hasher(key, keys);
+        hash_unordered_raw(value, inner, keys, &mut field)?;
         sum = sum.wrapping_add(field.finish());
         len += 1;
     }
@@ -1790,6 +1808,7 @@ fn eval_compiled_binary<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eval::tests::group_hash_keys;
     use crate::eval::{Env, eval as owned_eval};
     use bson::{Document, RawDocumentBuf, bson};
     use slate_ast::SelectClause;
@@ -1797,19 +1816,52 @@ mod tests {
     // ── hash_group_raw: the raw twin of hash_group_value (#117) ──
 
     fn owned_group_hash(v: &Bson) -> u64 {
-        let mut h = std::hash::DefaultHasher::new();
-        crate::eval::hash_group_value(
-            &Value::Defined(v.clone()),
-            slate_ast::Dialect::Cosmos,
-            &mut h,
-        );
-        h.finish()
+        crate::eval::tests::group_hash(&Value::Defined(v.clone()))
     }
 
     fn raw_group_hash(r: RawBsonRef<'_>) -> u64 {
-        let mut h = std::hash::DefaultHasher::new();
-        hash_group_raw(r, slate_ast::Dialect::Cosmos, &mut h).unwrap();
+        raw_group_hash_with(r, slate_ast::Dialect::Cosmos, group_hash_keys())
+    }
+
+    fn raw_group_hash_with<S: BuildHasher>(r: RawBsonRef<'_>, dialect: Dialect, keys: &S) -> u64 {
+        let mut h = keys.build_hasher();
+        hash_group_raw(r, dialect, keys, &mut h).unwrap();
         h.finish()
+    }
+
+    /// The raw hash also takes document fields' hashers from its keys, as many
+    /// as the owned hash does.
+    #[test]
+    fn raw_group_hash_keys_every_document_field() {
+        use crate::eval::tests::{CountingKeys, nested_fields_sample};
+        let (v, fields) = nested_fields_sample();
+        let keys = CountingKeys::default();
+        raw_group_hash_with(field(&raw_of(&v)), Dialect::Cosmos, &keys);
+        // One more for the value itself.
+        assert_eq!(keys.built.get(), fields + 1);
+    }
+
+    /// Repeated keys and unsorted regex options, which decoding normalizes, hash
+    /// like the decoded value inside the rare types too.
+    #[test]
+    fn raw_group_hash_of_rare_types_matches_decoded() {
+        let scope = raw_doc(vec![("a", RawBson::Int32(1)), ("a", RawBson::Int32(2))]);
+        let code = RawBson::JavaScriptCodeWithScope(bson::raw::RawJavaScriptCodeWithScope {
+            code: "f".into(),
+            scope,
+        });
+        let regex = RawBson::RegularExpression(bson::Regex {
+            pattern: CString::try_from("a").unwrap(),
+            options: CString::try_from("xmi").unwrap(),
+        });
+        for raw in [code, regex] {
+            let decoded = Bson::try_from(raw.as_raw_bson_ref()).unwrap();
+            assert_eq!(
+                raw_group_hash(raw.as_raw_bson_ref()),
+                owned_group_hash(&decoded),
+                "{decoded:?}"
+            );
+        }
     }
 
     /// A raw value hashes exactly like its decoded form, for every sample, so
@@ -1917,11 +1969,8 @@ mod tests {
         let a = raw_of(&bson!({ "a": 1, "b": 2 }));
         let b = raw_of(&bson!({ "b": 2, "a": 1 }));
         assert!(raw_group_values_equal(field(&a), field(&b), Dialect::Mongo).unwrap());
-        let mut cosmos = std::hash::DefaultHasher::new();
-        let mut mongo = std::hash::DefaultHasher::new();
-        hash_group_raw(field(&a), Dialect::Cosmos, &mut cosmos).unwrap();
-        hash_group_raw(field(&a), Dialect::Mongo, &mut mongo).unwrap();
-        assert_eq!(cosmos.finish(), mongo.finish());
+        let hash = |dialect| raw_group_hash_with(field(&a), dialect, group_hash_keys());
+        assert_eq!(hash(Dialect::Cosmos), hash(Dialect::Mongo));
     }
 
     /// Nested documents, documents inside arrays and mixed numeric widths, in
