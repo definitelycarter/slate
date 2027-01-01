@@ -941,6 +941,19 @@ yields undefined.
 | Microsecond | `microsecond`, `mcs` |
 | Nanosecond | `nanosecond`, `ns` |
 
+Dates run from `1601-01-01T00:00:00.0000000Z` to `9999-12-31T23:59:59.9999999Z`,
+the range CosmosDB accepts. In ticks that is `-116444736000000000` to
+`2534023007999999999`, and in milliseconds `-11644473600000` to `253402300799999`.
+Every function below returns undefined for an input or a result outside it, so
+`DATETIMEFROMPARTS(1500, 1, 1)` and
+`DATETIMEADD("dd", 1, "9999-12-31T00:00:00.0000000Z")` are both undefined.
+
+> **Behavior change.** Slate used to compute values for other years, such as 1500
+> ([#152](https://github.com/definitelycarter/slate/issues/152)). Stored strings
+> with such dates are unaffected and still compare as strings, but a query that
+> passes one to a date function now gets undefined. In a projection that omits the
+> field, and in a `WHERE` it excludes the row.
+
 A DateTime can't hold less than 100ns, so each function below says what it does
 with a smaller number of nanoseconds.
 
@@ -1027,7 +1040,7 @@ SELECT VALUE TIMESTAMPTODATETIME(0)
 
 ### `GETCURRENTDATETIME()` / `GETCURRENTTIMESTAMP()` / `GETCURRENTTICKS()`
 The current time, as a DateTime string, a Timestamp, or Ticks. "Now" is read once per transaction from the clock the host injects (the system clock on native builds when none is injected), so every call in a query agrees; the `…STATIC` forms (`GETCURRENTDATETIMESTATIC()` and so on) are accepted and return the same value. See [Non-deterministic functions](./sql-support.md#non-deterministic-functions).
-- **Returns:** DateTime string, `Int64` epoch milliseconds, or `Int64` ticks respectively.
+- **Returns:** DateTime string, `Int64` epoch milliseconds, or `Int64` ticks respectively; all undefined if the clock is outside the supported range.
 - **Example:** `GETCURRENTTIMESTAMP()` → `1781654400000` (varies)
 
 ```slate-sql

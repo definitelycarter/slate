@@ -1,0 +1,12 @@
+{
+  "dataset": "products.json",
+  "query": "SELECT VALUE { 'below': DATETIMEFROMPARTS(1600, 12, 31, 23, 59, 59, 9999999), 'first': DATETIMEFROMPARTS(1601, 1, 1), 'second': DATETIMEFROMPARTS(1601, 1, 1, 0, 0, 0, 1), 'penultimate': DATETIMEFROMPARTS(9999, 12, 31, 23, 59, 59, 9999998), 'last': DATETIMEFROMPARTS(9999, 12, 31, 23, 59, 59, 9999999), 'above': DATETIMEFROMPARTS(10000, 1, 1), 'y1500': DATETIMEFROMPARTS(1500, 1, 1), 'y1': DATETIMEFROMPARTS(1, 1, 1), 'y0': DATETIMEFROMPARTS(0, 1, 1), 'negative': DATETIMEFROMPARTS(-5, 1, 1) }",
+  "result": [
+    {
+      "first": "1601-01-01T00:00:00.0000000Z",
+      "last": "9999-12-31T23:59:59.9999999Z",
+      "penultimate": "9999-12-31T23:59:59.9999998Z",
+      "second": "1601-01-01T00:00:00.0000001Z"
+    }
+  ]
+}
