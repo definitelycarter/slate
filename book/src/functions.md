@@ -902,12 +902,21 @@ SELECT VALUE RPUSH([1, 2], 3)
 ```
 
 ### `POP(arr)`
-Removes the last element of an array; backs `$pop`.
+Removes the last element of an array; backs `$pop: 1`.
 - **Returns:** the updated array; an empty array stays empty (requires exactly 1 arg).
 - **Example:** `POP([1, 2, 3])` → `[1, 2]`
 
 ```slate-sql
 SELECT VALUE POP([1, 2, 3])
+```
+
+### `LPOP(arr)`
+Removes the first element of an array; backs `$pop: -1`.
+- **Returns:** the updated array; an empty array stays empty (requires exactly 1 arg).
+- **Example:** `LPOP([1, 2, 3])` → `[2, 3]`
+
+```slate-sql
+SELECT VALUE LPOP([1, 2, 3])
 ```
 
 ## Date & time

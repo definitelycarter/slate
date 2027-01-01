@@ -395,6 +395,11 @@ mod tests {
         array_fn("pop", UpdateOp::Pop, field, vec![])
     }
 
+    /// `$pop: -1`.
+    fn lpop(field: &str) -> Assignment {
+        array_fn("lpop", UpdateOp::Pop, field, vec![])
+    }
+
     /// `$rename: { from: to }` desugars to set-new-from-old then unset-old.
     fn rename(from: &str, to: &str) -> Vec<Assignment> {
         vec![
@@ -411,6 +416,13 @@ mod tests {
         ]
     }
 
+    /// A document whose `tags` holds `n` elements, for the sizes where element
+    /// keys change length.
+    fn long_tags(n: i32) -> RawDocumentBuf {
+        let tags: Vec<Bson> = (0..n).map(Bson::Int32).collect();
+        RawDocumentBuf::try_from(&doc! { "_id": "1", "tags": tags, "k": "v" }).unwrap()
+    }
+
     fn corpus_docs() -> Vec<bson::RawDocumentBuf> {
         let oid = bson::oid::ObjectId::from_bytes([7; 12]);
         let dt = bson::DateTime::from_millis(1_700_000_000_000);
@@ -423,6 +435,11 @@ mod tests {
             rawdoc! { "_id": "1", "tags": ["a", "b", "c"], "k": "v" },
             rawdoc! { "_id": "1", "tags": [1_i32, 2_i32], "n": 9_i32 },
             rawdoc! { "_id": "1", "tags": [] },
+            rawdoc! { "_id": "1", "tags": ["only"], "k": "v" },
+            long_tags(10),
+            long_tags(11),
+            long_tags(12),
+            long_tags(101),
             rawdoc! { "_id": "1", "flag": true, "when": dt, "oid": oid },
             rawdoc! { "_id": "1", "a": { "b": { "c": 1_i32 } }, "z": "keep" },
         ]
@@ -457,6 +474,10 @@ mod tests {
             vec![pop("tags")],
             vec![pop("name")],
             vec![pop("missing")],
+            vec![lpop("tags")],
+            vec![lpop("name")],
+            vec![lpop("missing")],
+            vec![lpop("tags"), set("k", Bson::Int32(1))],
             // Fallbacks: dotted path, whole-doc value, $lpush, $rename, dup field.
             vec![set("a.b.c", Bson::Int32(2))],
             vec![set("a", Bson::Document(doc! { "x": 1_i32 }))],
@@ -538,6 +559,7 @@ mod tests {
         assert!(inplace(vec![unset("name")]), "$unset");
         assert!(inplace(vec![push("tags", Bson::Int32(3))]), "$push array");
         assert!(inplace(vec![pop("tags")]), "$pop array");
+        assert!(inplace(vec![lpop("tags")]), "$pop -1 array");
     }
 
     #[test]
@@ -725,17 +747,48 @@ mod tests {
     #[test]
     fn pop_on_a_non_array_errors() {
         for (field, found) in [("s", "string"), ("z", "null")] {
-            on_both(
-                scalars(),
-                &[pop(field)],
-                type_mismatch(UpdateOp::Pop, field, field, found),
-            );
+            for pop in [pop, lpop] {
+                on_both(
+                    scalars(),
+                    &[pop(field)],
+                    type_mismatch(UpdateOp::Pop, field, field, found),
+                );
+            }
         }
     }
 
     #[test]
     fn pop_on_missing_changes_nothing() {
         on_both(scalars(), &[pop("missing")], Ok(None));
+        on_both(scalars(), &[lpop("missing")], Ok(None));
+    }
+
+    #[test]
+    fn pop_removes_one_element_from_either_end() {
+        let tags = |items: &[i32]| doc! { "_id": "1", "tags": items };
+        type Case = (
+            &'static [i32],
+            Option<&'static [i32]>,
+            Option<&'static [i32]>,
+        );
+        let cases: [Case; 4] = [
+            // (stored, after $pop 1, after $pop -1); `None` is unchanged.
+            (&[], None, None),
+            (&[1], Some(&[]), Some(&[])),
+            (&[1, 2], Some(&[1]), Some(&[2])),
+            (&[1, 2, 3], Some(&[1, 2]), Some(&[2, 3])),
+        ];
+        for (stored, last, first) in cases {
+            let old = RawDocumentBuf::try_from(&tags(stored)).unwrap();
+            on_both(old.clone(), &[pop("tags")], Ok(last.map(tags)));
+            on_both(old, &[lpop("tags")], Ok(first.map(tags)));
+        }
+        // A dotted path takes the rebuild.
+        let old = rawdoc! { "_id": "1", "a": { "b": [1_i32, 2_i32] } };
+        assert_eq!(
+            via_rebuild(&old, &[lpop("a.b")]),
+            Ok(Some(doc! { "_id": "1", "a": { "b": [2_i32] } }))
+        );
     }
 
     #[test]
@@ -802,6 +855,10 @@ mod tests {
             via_rebuild(&scalars(), &[pop("tags.0")]),
             type_mismatch(UpdateOp::Pop, "tags.0", "tags", "array"),
         );
+        assert_eq!(
+            via_rebuild(&scalars(), &[lpop("tags.0")]),
+            type_mismatch(UpdateOp::Pop, "tags.0", "tags", "array"),
+        );
         // `$unset` into an array too (until array-element paths land, #53).
         assert_eq!(
             via_rebuild(&scalars(), &[unset("tags.0")]),
@@ -842,10 +899,19 @@ mod tests {
             type_mismatch(UpdateOp::Pop, "s.x", "s", "string"),
         );
         assert_eq!(
+            via_rebuild(&scalars(), &[lpop("s.x")]),
+            type_mismatch(UpdateOp::Pop, "s.x", "s", "string"),
+        );
+        assert_eq!(
             via_rebuild(&scalars(), &[pop("z.x")]),
             type_mismatch(UpdateOp::Pop, "z.x", "z", "null"),
         );
+        assert_eq!(
+            via_rebuild(&scalars(), &[lpop("z.x")]),
+            type_mismatch(UpdateOp::Pop, "z.x", "z", "null"),
+        );
         assert_eq!(via_rebuild(&scalars(), &[pop("missing.x")]), Ok(None));
+        assert_eq!(via_rebuild(&scalars(), &[lpop("missing.x")]), Ok(None));
         // `$rename` from a path through a scalar or null errors (MongoDB:
         // PathNotViable) and keeps the target; from a missing parent it
         // changes nothing.
