@@ -258,10 +258,11 @@ impl Hasher for ValueHasher {
     }
 }
 
-/// The hasher for [`Seen::buckets`], whose keys are already hashes: it passes a
-/// `u64` key through instead of hashing it a second time.
+/// The hasher for [`Seen::buckets`] (and the `Aggregate` node's group index),
+/// whose keys are already hashes: it passes a `u64` key through instead of
+/// hashing it a second time.
 #[derive(Default)]
-struct PassThrough(u64);
+pub(super) struct PassThrough(u64);
 
 impl Hasher for PassThrough {
     fn finish(&self) -> u64 {
