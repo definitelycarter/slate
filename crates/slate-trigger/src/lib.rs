@@ -101,7 +101,8 @@ impl<'a> TriggerCtx<'a> {
     }
 
     /// Read a document by id from `collection` (within this trigger's column
-    /// family). Returns `None` if absent.
+    /// family). Returns `None` if absent. A number also finds the document
+    /// stored under an equal number of another type, as in every method here.
     pub fn get(
         &self,
         collection: &str,
@@ -110,7 +111,8 @@ impl<'a> TriggerCtx<'a> {
         self.txn.get(collection, id)
     }
 
-    /// Write `doc` into `collection` (within this trigger's column family).
+    /// Write `doc` into `collection` (within this trigger's column family),
+    /// replacing the document with the same pk, which keeps its stored pk type.
     ///
     /// The target collection's validators check `doc` first; a refusal stores
     /// nothing and returns [`TriggerError::Invalid`]. The write does not fire

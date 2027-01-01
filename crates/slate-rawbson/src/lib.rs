@@ -19,6 +19,9 @@ pub use depth::{
     to_bson, to_document,
 };
 
+mod equal_ids;
+pub use equal_ids::{I64_LIMIT, other_equal_ids};
+
 mod merge;
 pub use merge::{RawMergeError, raw_merge};
 

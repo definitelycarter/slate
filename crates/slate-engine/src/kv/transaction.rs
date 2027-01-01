@@ -5,6 +5,7 @@ use std::ops::Bound;
 
 use bson::raw::{RawBsonRef, RawDocument, RawDocumentBuf};
 use bson::spec::ElementType;
+use slate_rawbson::other_equal_ids;
 use slate_store::{Store, StoreError, Transaction};
 
 use crate::encoding::bson_value::{BsonValue, encode_f64_sortable};
@@ -490,14 +491,15 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
         changes: &IndexChanges,
     ) -> Result<(), EngineError> {
-        self.check_unique_puts(handle, changes)?;
+        self.check_unique_puts(handle, changes, &[])?;
         self.write_index_changes(handle, changes)
     }
 
     /// Fail if any unique slot `changes` would take is already owned by a
     /// *different* document — including one whose owner has expired but not
     /// yet been purged (we intentionally fail rather than steal the slot). A
-    /// slot already owned by this document is idempotent. Two concurrent
+    /// slot already owned by this document is idempotent, and so is one owned by
+    /// a document in `replaced`, which this write removes. Two concurrent
     /// inserts of the same value write the same `u` key and collide as a
     /// write-write conflict at commit, so this in-snapshot check need only
     /// catch already-visible duplicates. Reads only.
@@ -505,10 +507,12 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         &self,
         handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
         changes: &IndexChanges,
+        replaced: &[ExpiredRecord],
     ) -> Result<(), EngineError> {
         for (key, value) in &changes.unique_puts {
             if let Some(existing) = self.txn.get(handle.cf(), key)?
                 && existing != *value
+                && !replaced.iter().any(|r| r.owns_slot(&existing))
             {
                 return Err(unique_violation(handle.name(), key, &existing));
             }
@@ -550,7 +554,8 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
     }
 
     /// Everything [`put_nx`](EngineTransaction::put_nx) decides before it
-    /// writes: the primary key is free (a live record with the same key is a
+    /// writes: the primary key is free (a live record with the same key, or an
+    /// equal number of another type as its key, is a
     /// [`EngineError::DuplicateKey`]) and no unique slot the document needs is
     /// owned by another document (an [`EngineError::UniqueViolation`]).
     /// Reads only.
@@ -571,6 +576,7 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
         {
             return Err(EngineError::DuplicateKey(doc_id.to_string()));
         }
+        let replaced = self.expired_equal_ids(handle, &doc_id)?;
 
         let record = Record::encoder()
             .with_ttl_at_path(handle.ttl_path())
@@ -582,22 +588,96 @@ impl<'a, S: Store + 'a> KvTransaction<'a, S> {
             .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
             .with_property_path(handle.ttl_path())
             .diff(handle.name())?;
-        self.check_unique_puts(handle, &changes)?;
+        self.check_unique_puts(handle, &changes, &replaced)?;
 
         Ok(PreparedPut {
             doc_id,
             encoded_key,
             record,
             changes,
+            replaced,
         })
+    }
+
+    /// Look for records whose id is the same number as `doc_id` in another type.
+    /// A live one is a [`EngineError::DuplicateKey`]; expired ones are returned,
+    /// for the insert to remove. Reads nothing unless `doc_id` is a number.
+    ///
+    /// Each key is read for update. The insert doesn't write these keys, so
+    /// otherwise two concurrent inserts of `1_i32` and `1_i64` would share no
+    /// key, and RocksDB would let both commit.
+    fn expired_equal_ids(
+        &self,
+        handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
+        doc_id: &BsonValue<'_>,
+    ) -> Result<Vec<ExpiredRecord>, EngineError> {
+        let mut expired = Vec::new();
+        if !is_numeric_tag(doc_id.tag) {
+            return Ok(expired);
+        }
+        let Some(id) = doc_id.to_raw_bson() else {
+            return Ok(expired);
+        };
+        for other in other_equal_ids(id.as_raw_bson_ref()) {
+            let Some(other_id) = BsonValue::from_raw_bson_ref(other) else {
+                continue;
+            };
+            let encoded_key = Key::encode_record_key(handle.name(), &other_id)?;
+            let Some(data) = self.txn.get_for_update(handle.cf(), &encoded_key)? else {
+                continue;
+            };
+            if !Record::is_expired(&data, self.now_millis) {
+                return Err(EngineError::DuplicateKey(format!(
+                    "{doc_id} ({:?}) equals the stored key {other_id} ({:?})",
+                    doc_id.tag, other_id.tag
+                )));
+            }
+            let changes = self.removal_changes(handle, &other_id, &data)?;
+            expired.push(ExpiredRecord {
+                doc_id: other_id,
+                encoded_key,
+                changes,
+            });
+        }
+        Ok(expired)
+    }
+
+    /// The index changes that removing the record `data` of `doc_id` needs.
+    fn removal_changes(
+        &self,
+        handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
+        doc_id: &BsonValue<'_>,
+        data: &[u8],
+    ) -> Result<IndexChanges, EngineError> {
+        IndexDiff::for_delete(doc_id)
+            .with_old_record(Some(data))
+            .with_property_paths(handle.indexes())
+            .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
+            .with_property_path(handle.ttl_path())
+            .diff(handle.name())
+    }
+
+    /// Remove a record and everything derived from it. `changes` comes from
+    /// [`removal_changes`](Self::removal_changes).
+    fn remove_record(
+        &self,
+        handle: &CollectionHandle<<S::Txn<'a> as Transaction>::Cf>,
+        doc_id: &BsonValue<'_>,
+        encoded_key: &[u8],
+        changes: &IndexChanges,
+    ) -> Result<(), EngineError> {
+        self.write_index_changes(handle, changes)?;
+        self.maintain_vector_indexes_on_delete(handle, doc_id)?;
+        Ok(self.txn.delete(handle.cf(), encoded_key)?)
     }
 
     /// Check whether [`put_nx`](EngineTransaction::put_nx) of `doc` would
     /// collide, without writing anything: `Ok(())` if the insert is clear,
     /// [`EngineError::DuplicateKey`] if a live document has the same primary
-    /// key, [`EngineError::UniqueViolation`] if a unique index already holds
-    /// one of its values for another document. Other errors (a missing primary
-    /// key, a malformed document) are the ones `put_nx` would return.
+    /// key or an equal number of another type,
+    /// [`EngineError::UniqueViolation`] if a unique index already holds one of
+    /// its values for another document. Other errors (a missing primary key, a
+    /// malformed document) are the ones `put_nx` would return.
     ///
     /// Lets a caller skip a colliding document before running anything that
     /// writes on its behalf, such as before-insert triggers.
@@ -662,6 +742,25 @@ struct PreparedPut<'v> {
     encoded_key: Vec<u8>,
     record: Record,
     changes: IndexChanges,
+    /// Expired documents with an equal id of another type, which the insert
+    /// removes. At most three, and almost always none.
+    replaced: Vec<ExpiredRecord>,
+}
+
+/// An expired document that an insert removes, because its id is the same number
+/// in another type.
+struct ExpiredRecord {
+    doc_id: BsonValue<'static>,
+    encoded_key: Vec<u8>,
+    changes: IndexChanges,
+}
+
+impl ExpiredRecord {
+    /// Whether this document owns the unique slot holding `slot_value` (the
+    /// owner's id, length-prefixed).
+    fn owns_slot(&self, slot_value: &[u8]) -> bool {
+        BsonValue::parse_length_prefixed(slot_value).is_some_and(|(owner, _)| owner == self.doc_id)
+    }
 }
 
 /// Build a [`EngineError::UniqueViolation`] from the colliding `u` key and the
@@ -769,8 +868,13 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
             encoded_key,
             record,
             changes,
+            replaced,
         } = self.prepare_put_nx(handle, doc)?;
 
+        // First, so that a unique slot one of these frees can be taken below.
+        for old in &replaced {
+            self.remove_record(handle, &old.doc_id, &old.encoded_key, &old.changes)?;
+        }
         self.write_index_changes(handle, &changes)?;
         self.maintain_vector_indexes_on_put(handle, &doc_id, doc, record.ttl_millis())?;
         self.txn.put(handle.cf(), &encoded_key, record.as_bytes())?;
@@ -794,16 +898,8 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
 
         let old_data = self.txn.get(handle.cf(), &encoded)?;
         if let Some(ref data) = old_data {
-            let changes = IndexDiff::for_delete(&doc_id)
-                .with_old_record(Some(data.as_slice()))
-                .with_property_paths(handle.indexes())
-                .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
-                .with_property_path(handle.ttl_path())
-                .diff(handle.name())?;
-
-            self.apply_index_changes(handle, &changes)?;
-            self.maintain_vector_indexes_on_delete(handle, &doc_id)?;
-            self.txn.delete(handle.cf(), &encoded)?;
+            let changes = self.removal_changes(handle, &doc_id, data)?;
+            self.remove_record(handle, &doc_id, &encoded, &changes)?;
         }
 
         Ok(())
@@ -1099,15 +1195,8 @@ impl<'a, S: Store + 'a> EngineTransaction for KvTransaction<'a, S> {
             let encoded = Key::encode_record_key(handle.name(), doc_id)?;
             let old_data = self.txn.get(handle.cf(), &encoded)?;
             if let Some(ref data) = old_data {
-                let changes = IndexDiff::for_delete(doc_id)
-                    .with_old_record(Some(data.as_slice()))
-                    .with_property_paths(handle.indexes())
-                    .with_unique_property_paths(handle.unique_indexes(), handle.sparse_indexes())
-                    .with_property_path(handle.ttl_path())
-                    .diff(handle.name())?;
-                self.apply_index_changes(handle, &changes)?;
-                self.maintain_vector_indexes_on_delete(handle, doc_id)?;
-                self.txn.delete(handle.cf(), &encoded)?;
+                let changes = self.removal_changes(handle, doc_id, data)?;
+                self.remove_record(handle, doc_id, &encoded, &changes)?;
                 deleted += 1;
             }
         }

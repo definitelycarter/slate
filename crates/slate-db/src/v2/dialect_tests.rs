@@ -6,6 +6,7 @@
 
 use bson::{Bson, doc, rawdoc};
 use slate_ast::Dialect;
+use slate_engine::{Catalog, EngineTransaction};
 use slate_store::MemoryStore;
 
 use super::IndexOptions;
@@ -170,12 +171,15 @@ fn multikey_id_dedup_keeps_ids_equal_only_by_value() {
         .create("tags.[]", IndexOptions::default())
         .execute(&txn)
         .unwrap();
-    docs.insert_many(vec![
-        doc! { "_id": 1, "tags": ["a", "a"] },
-        doc! { "_id": 1.0, "tags": ["a"] },
-    ])
-    .execute(&txn)
-    .unwrap();
+    // An insert refuses the second id (#144), but older stores can hold both.
+    let engine = txn.engine_txn();
+    let handle = engine.collection(slate_engine::DEFAULT_CF, "docs").unwrap();
+    for doc in [
+        rawdoc! { "_id": 1, "tags": ["a", "a"] },
+        rawdoc! { "_id": 1.0, "tags": ["a"] },
+    ] {
+        engine.put(&handle, &doc).unwrap();
+    }
     txn.commit().unwrap();
 
     let txn = db.begin(true).unwrap();

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use bson::raw::RawBsonRef;
 use slate_engine::{
     Catalog, CollectionHandle, CompoundRange, CompoundTail, DEFAULT_CF, Engine, EngineError,
@@ -2606,4 +2609,71 @@ fn scan_vectors_skips_expired_after_backfill() {
         vec![("b".to_string(), vec![4.0, 5.0, 6.0])]
     );
     txn.rollback().unwrap();
+}
+
+// ── Equal numeric ids (#144) ───────────────────────────────────
+
+/// `put_nx` and `check_insert` refuse an id equal to a live one of another type,
+/// while `put` still writes the exact key it is given.
+#[test]
+fn put_nx_refuses_an_equal_id_of_another_type() {
+    let engine = engine();
+    let txn = engine.begin(false).unwrap();
+    txn.create_collection(DEFAULT_CF, "c", &Default::default())
+        .unwrap();
+    let handle = txn.collection(DEFAULT_CF, "c").unwrap();
+    txn.put_nx(&handle, &bson::rawdoc! { "_id": 0_i32 })
+        .unwrap();
+    for equal in [
+        bson::rawdoc! { "_id": 0_i64 },
+        bson::rawdoc! { "_id": 0.0 },
+        bson::rawdoc! { "_id": -0.0 },
+    ] {
+        for err in [
+            txn.put_nx(&handle, &equal).unwrap_err(),
+            txn.check_insert(&handle, &equal).unwrap_err(),
+        ] {
+            assert!(matches!(err, EngineError::DuplicateKey(_)), "{err:?}");
+        }
+    }
+    txn.put(&handle, &bson::rawdoc! { "_id": 0_i64 }).unwrap();
+    assert_eq!(txn.scan(&handle).unwrap().count(), 2);
+}
+
+/// Inserting over an expired document with an equal id of another type removes
+/// all of it, its vector entry included. Turning the clock back would show
+/// anything left behind.
+#[test]
+fn put_nx_removes_an_expired_equal_id() {
+    let now = Arc::new(AtomicI64::new(1_000));
+    let clock = Arc::clone(&now);
+    let engine = KvEngine::with_clock(MemoryStore::new(), move || clock.load(Ordering::Relaxed));
+    let txn = engine.begin(false).unwrap();
+    txn.create_collection(DEFAULT_CF, "c", &Default::default())
+        .unwrap();
+    txn.create_vector_index(DEFAULT_CF, "c", &embedding_spec())
+        .unwrap();
+    let handle = txn.collection(DEFAULT_CF, "c").unwrap();
+    let ttl = bson::DateTime::from_millis(2_000);
+    txn.put_nx(
+        &handle,
+        &bson::rawdoc! { "_id": 1_i32, "embedding": [1.0, 0.0, 0.0], "ttl": ttl },
+    )
+    .unwrap();
+    txn.commit().unwrap();
+
+    now.store(3_000, Ordering::Relaxed);
+    let txn = engine.begin(false).unwrap();
+    let handle = txn.collection(DEFAULT_CF, "c").unwrap();
+    let new = bson::rawdoc! { "_id": 1_i64 };
+    txn.check_insert(&handle, &new).unwrap();
+    txn.put_nx(&handle, &new).unwrap();
+    txn.commit().unwrap();
+
+    now.store(1_000, Ordering::Relaxed);
+    let txn = engine.begin(true).unwrap();
+    let handle = txn.collection(DEFAULT_CF, "c").unwrap();
+    let docs: Vec<_> = txn.scan(&handle).unwrap().map(|d| d.unwrap()).collect();
+    assert_eq!(docs, [new]);
+    assert_eq!(txn.scan_vectors(&handle, "embedding").unwrap().count(), 0);
 }

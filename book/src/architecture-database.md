@@ -222,6 +222,9 @@ them conflicts: for example, `$inc` a version counter on a document that stands 
 the rule. The write has to change something, since an update that leaves a document
 as it was writes nothing. [Unique indexes](./querying.md#unique-indexes) don't need
 this: two transactions claiming one value write the same index key, and so conflict.
+Nor do [equal numeric ids](./querying.md#equal-numeric-ids): inserting `1_i32` and
+`1_i64` writes different keys, so an insert also reads the other keys *for update*,
+which the commit does check.
 
 ### Resource Limits and Safety Valves
 
@@ -368,7 +371,10 @@ hold each collection's documents.
 
 Scope is whole-DB or per-collection in both directions. On an existing target, a
 dumped document collides when its primary key is already there or a unique index
-already holds one of its values for another document. `OnCollision::Error`
+already holds one of its values for another document. An equal number of another
+type is the same primary key ([Equal numeric ids](./querying.md#equal-numeric-ids)),
+whether it was stored before or came earlier in the dump: `Overwrite` then keeps the
+last document's fields under the `_id` stored first. `OnCollision::Error`
 (default) aborts the import on either. `Overwrite` upserts by primary key, but a
 unique value held by a different document still aborts the import (that document
 is not replaced). `Skip` skips the dumped document on either collision; it is

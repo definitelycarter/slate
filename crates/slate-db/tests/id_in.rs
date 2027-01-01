@@ -3,17 +3,21 @@
 //! non-scalar values, and the lists that must keep scanning. `id_numbers.rs` covers
 //! numeric ids in depth.
 
+mod common;
+
 use bson::oid::ObjectId;
 use bson::{Bson, DateTime, RawDocumentBuf, doc, rawdoc};
+use common::db_with_docs;
+use slate_db::Database;
 use slate_db::v2::IndexOptions;
-use slate_db::{Database, DatabaseBuilder};
-use slate_store::MemoryStore;
+use slate_store::RedbStore;
+use tempfile::TempDir;
 
 const OID: ObjectId = ObjectId::from_bytes([7; 12]);
 
 /// One document per id type the engine accepts, with the numeric ones stored
 /// under every type that holds the same value. `n` counts them; `kind` is indexed.
-fn seed() -> Database<MemoryStore> {
+fn seed() -> (Database<RedbStore>, TempDir) {
     let ids = vec![
         Bson::String("a".into()),
         Bson::String("b".into()),
@@ -32,22 +36,17 @@ fn seed() -> Database<MemoryStore> {
         Bson::Double(2.5),
         Bson::Double(f64::NAN),
     ];
-    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
+    let (db, dir) = db_with_docs(ids.into_iter().enumerate().map(
+        |(n, id)| doc! { "_id": id, "n": n as i32, "kind": if n % 2 == 0 { "even" } else { "odd" } },
+    ));
     let txn = db.begin(false).unwrap();
-    db.collections().create("t").execute(&txn).unwrap();
     db.collection("t")
         .indexes()
         .create("kind", IndexOptions::default())
         .execute(&txn)
         .unwrap();
-    let docs: Vec<_> = ids
-        .into_iter()
-        .enumerate()
-        .map(|(n, id)| doc! { "_id": id, "n": n as i32, "kind": if n % 2 == 0 { "even" } else { "odd" } })
-        .collect();
-    db.collection("t").insert_many(docs).execute(&txn).unwrap();
     txn.commit().unwrap();
-    db
+    (db, dir)
 }
 
 fn id_in(values: Vec<Bson>) -> RawDocumentBuf {
@@ -55,7 +54,7 @@ fn id_in(values: Vec<Bson>) -> RawDocumentBuf {
 }
 
 /// The `n` of every match, in result order.
-fn find(db: &Database<MemoryStore>, filter: RawDocumentBuf) -> Vec<i32> {
+fn find(db: &Database<RedbStore>, filter: RawDocumentBuf) -> Vec<i32> {
     let txn = db.begin(true).unwrap();
     db.collection("t")
         .find(filter)
@@ -65,7 +64,7 @@ fn find(db: &Database<MemoryStore>, filter: RawDocumentBuf) -> Vec<i32> {
         .collect()
 }
 
-fn sql(db: &Database<MemoryStore>, sql: &str) -> Vec<i32> {
+fn sql(db: &Database<RedbStore>, sql: &str) -> Vec<i32> {
     let txn = db.begin(true).unwrap();
     db.collection("t")
         .query(sql)
@@ -75,12 +74,12 @@ fn sql(db: &Database<MemoryStore>, sql: &str) -> Vec<i32> {
         .collect()
 }
 
-fn explain(db: &Database<MemoryStore>, filter: RawDocumentBuf) -> String {
+fn explain(db: &Database<RedbStore>, filter: RawDocumentBuf) -> String {
     let txn = db.begin(true).unwrap();
     db.collection("t").find(filter).explain(&txn).unwrap()
 }
 
-fn explain_sql(db: &Database<MemoryStore>, sql: &str) -> String {
+fn explain_sql(db: &Database<RedbStore>, sql: &str) -> String {
     let txn = db.begin(true).unwrap();
     db.collection("t").query(sql).explain(&txn).unwrap()
 }
@@ -101,7 +100,7 @@ fn assert_key_lookup(plan: &str, ids: usize) {
 /// Run `filter`, assert it returns what a scan returns, and give back the sorted
 /// `n`s. The scan is forced by an `$or` with an unindexed branch that is never
 /// true.
-fn same_as_scan(db: &Database<MemoryStore>, filter: RawDocumentBuf) -> Vec<i32> {
+fn same_as_scan(db: &Database<RedbStore>, filter: RawDocumentBuf) -> Vec<i32> {
     let forced = rawdoc! { "$or": [filter.clone(), { "nope": true }] };
     assert!(scans(&explain(db, forced.clone())));
     let mut expected = find(db, forced);
@@ -114,7 +113,7 @@ fn same_as_scan(db: &Database<MemoryStore>, filter: RawDocumentBuf) -> Vec<i32> 
 
 #[test]
 fn every_exact_id_type_is_looked_up() {
-    let db = seed();
+    let (db, _dir) = seed();
     let values = vec![
         Bson::String("a".into()),
         Bson::String("1".into()),
@@ -140,7 +139,7 @@ fn every_exact_id_type_is_looked_up() {
 
 #[test]
 fn repeated_and_missing_ids() {
-    let db = seed();
+    let (db, _dir) = seed();
     let filter = rawdoc! { "_id": { "$in": ["b", "gone", "a", "b", "a", "gone"] } };
     assert_key_lookup(&explain(&db, filter.clone()), 3);
     // Results follow the list, each document once.
@@ -163,7 +162,7 @@ fn repeated_and_missing_ids() {
 /// how many that makes.
 #[test]
 fn a_list_with_a_number_is_looked_up() {
-    let db = seed();
+    let (db, _dir) = seed();
     for (values, ids, expected) in [
         (vec![Bson::Int32(1), "a".into()], 4, vec![0, 9, 10, 11]),
         (vec!["a".into(), Bson::Int64(1)], 4, vec![0, 9, 10, 11]),
@@ -185,7 +184,7 @@ fn a_list_with_a_number_is_looked_up() {
 /// `Decimal128` can't be a stored id but can equal one.
 #[test]
 fn a_list_with_a_number_a_lookup_cannot_answer_still_scans() {
-    let db = seed();
+    let (db, _dir) = seed();
     for (values, expected) in [
         (
             vec![Bson::Decimal128("1".parse().unwrap()), "a".into()],
@@ -204,7 +203,7 @@ fn a_list_with_a_number_a_lookup_cannot_answer_still_scans() {
 
 #[test]
 fn null_and_non_scalar_values_match_the_scan() {
-    let db = seed();
+    let (db, _dir) = seed();
     assert_eq!(
         same_as_scan(&db, rawdoc! { "_id": { "$in": [null, "a"] } }),
         vec![0]
@@ -217,7 +216,7 @@ fn null_and_non_scalar_values_match_the_scan() {
 
 #[test]
 fn sql_in_and_or_are_looked_up() {
-    let db = seed();
+    let (db, _dir) = seed();
     for filter in [
         r#"c._id IN ("b", "a", "b")"#,
         r#"c._id = "b" OR "a" = c._id"#,
@@ -231,7 +230,7 @@ fn sql_in_and_or_are_looked_up() {
 
 #[test]
 fn a_list_inside_an_and_is_looked_up() {
-    let db = seed();
+    let (db, _dir) = seed();
     let ids = || rawdoc! { "$in": ["a", "b", "1"] };
     // Beside an unindexed and an indexed field: both stay as the filter.
     for other in [rawdoc! { "n": { "$gte": 1 } }, rawdoc! { "kind": "odd" }] {
@@ -252,7 +251,7 @@ fn a_list_inside_an_and_is_looked_up() {
 
 #[test]
 fn nin_and_a_mixed_or_still_scan() {
-    let db = seed();
+    let (db, _dir) = seed();
     let nin = rawdoc! { "_id": { "$nin": ["a", "b"] } };
     assert!(scans(&explain(&db, nin.clone())));
     assert_eq!(find(&db, nin).len(), 14);
@@ -267,7 +266,7 @@ fn nin_and_a_mixed_or_still_scan() {
 
 #[test]
 fn update_and_delete_touch_each_listed_document_once() {
-    let db = seed();
+    let (db, _dir) = seed();
     let filter = || rawdoc! { "_id": { "$in": ["a", "b", "a", "gone"] } };
     let txn = db.begin(false).unwrap();
     let plan = db

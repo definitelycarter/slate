@@ -8,6 +8,8 @@ bson = { workspace = true }
 slate-ast = { path = "../slate-ast" }
 # The builtin function names, shared with the evaluator's dispatch (`validate_functions`).
 slate-eval = { path = "../slate-eval" }
+# Which ids count as the same `_id`, shared with the write path.
+slate-rawbson = { path = "../slate-rawbson" }
 
 [dev-dependencies]
 slate-sql = { path = "../slate-sql" }

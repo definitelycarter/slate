@@ -27,6 +27,7 @@ use std::collections::HashSet;
 
 use bson::{Bson, RawBson};
 use slate_ast::{BinOp, Expression, FromSource, Literal, Query};
+use slate_rawbson::{I64_LIMIT, other_equal_ids};
 
 use crate::plan::{
     CollectionRef, CompoundScanRange, CompoundScanTail, DistinctMode, IndexIntersectPart,
@@ -1297,56 +1298,24 @@ fn pk_lookup_ids(expr: &Expression, alias: &str, pk: &str) -> Option<Vec<RawBson
 }
 
 /// Append every id a document could be stored under whose value is exactly
-/// `value`. For a number that is each of `Int32`, `Int64` and `Double` that can
-/// hold it, and both zeros for a zero, since `0.0` and `-0.0` have different keys.
+/// `value`: `value` itself and its [`other_equal_ids`], the rule writes use too.
 /// `NaN` equals nothing, so it adds no id. `None` if `value` can't be an id.
 ///
 /// `value`'s own type comes first, so an update or delete limited to one document
 /// prefers the id as given over an equal id of another type.
 fn push_stored_ids(value: &Bson, ids: &mut Vec<RawBson>) -> Option<()> {
-    let (int, double) = match value {
-        Bson::Int32(n) => (Some(i64::from(*n)), Some(f64::from(*n))),
-        Bson::Int64(n) => (Some(*n), exact_f64(*n)),
-        Bson::Double(f) => (exact_i64(*f), (!f.is_nan()).then_some(*f)),
-        other => {
-            ids.push(bson_to_raw(other)?);
-            return Some(());
-        }
-    };
-    let start = ids.len();
-    if let Some(n) = int {
-        if let Ok(n) = i32::try_from(n) {
-            ids.push(RawBson::Int32(n));
-        }
-        ids.push(RawBson::Int64(n));
+    if matches!(value, Bson::Double(f) if f.is_nan()) {
+        return Some(());
     }
-    if let Some(f) = double {
-        ids.push(RawBson::Double(f));
-        if f == 0.0 {
-            ids.push(RawBson::Double(-f));
-        }
-    }
-    // Stable, so the zero as given stays ahead of the other one.
-    let own_type = value.element_type();
-    ids[start..].sort_by_key(|id| id.element_type() != own_type);
+    let id = bson_to_raw(value)?;
+    let others = other_equal_ids(id.as_raw_bson_ref());
+    ids.push(id);
+    ids.extend(others.map(RawBson::from));
     Some(())
 }
 
 /// 2^53: from here up, different integers can round to the same `f64`.
 const FIRST_INEXACT: f64 = 9_007_199_254_740_992.0;
-/// 2^63: `i64::MAX` rounds up to it. Above it, no `i64` equals an `f64`.
-const I64_LIMIT: f64 = 9_223_372_036_854_775_808.0;
-
-/// The integer with exactly the value `f`, if an `i64` can hold it.
-fn exact_i64(f: f64) -> Option<i64> {
-    (f.fract() == 0.0 && (-I64_LIMIT..I64_LIMIT).contains(&f)).then_some(f as i64)
-}
-
-/// The double with exactly the value `n`, if there is one.
-fn exact_f64(n: i64) -> Option<f64> {
-    let f = n as f64;
-    (exact_i64(f) == Some(n)).then_some(f)
-}
 
 /// Append the value of every primary-key equality in the `OR` tree `expr`, or
 /// `None` if any branch is something else.

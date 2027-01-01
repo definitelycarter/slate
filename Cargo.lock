@@ -1456,6 +1456,7 @@ dependencies = [
  "bson",
  "slate-ast",
  "slate-eval",
+ "slate-rawbson",
  "slate-sql",
 ]
 

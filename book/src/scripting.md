@@ -36,6 +36,8 @@ invalid document: trigger 'audit' wrote a document to 'audit_log' that was refus
 
 The user write fails even if the trigger ignores the error, so a trigger cannot store around a validator or hide a rejection. Roll the transaction back afterwards, as for any failed write (see below).
 
+**Equal numeric ids are one id.** `ctx.put` and `ctx.merge` update the document whose `_id` is the same number in another type, and it keeps its stored `_id`. `ctx.get` and `ctx.delete` find it too. See [Equal numeric ids](./querying.md#equal-numeric-ids).
+
 **Trigger writes do not fire triggers.** A `ctx.put` into a collection with triggers of its own does not fire them: triggers are side effects of the user's write, not of each other's. This keeps the order of side effects simple, and a trigger that writes into its own collection cannot recurse, so there is no depth limit to hit. A trigger that needs another collection's side effect must do that work itself.
 
 ### A failed statement is not undone

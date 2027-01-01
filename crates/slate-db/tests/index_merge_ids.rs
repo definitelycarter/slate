@@ -6,10 +6,14 @@
 //! pick the same documents with and without indexes, for each id type the engine
 //! accepts.
 
+mod common;
+
 use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
+use common::db_with_docs;
+use slate_db::Database;
 use slate_db::v2::IndexOptions;
-use slate_db::{Database, DatabaseBuilder};
-use slate_store::MemoryStore;
+use slate_store::RedbStore;
+use tempfile::TempDir;
 
 /// Every id type the engine accepts, plus ids that are equal as numbers, or have
 /// the same bytes, but name different documents.
@@ -43,27 +47,24 @@ fn id_sets() -> Vec<(&'static str, Vec<Bson>)> {
 }
 
 /// One document per id: `n` = 0, 1, 2, ... and `m` = 10, 11, 12, ...
-fn seed(ids: &[Bson], indexed: bool) -> Database<MemoryStore> {
-    let db = DatabaseBuilder::new().open(MemoryStore::new()).unwrap();
-    let txn = db.begin(false).unwrap();
-    db.collections().create("t").execute(&txn).unwrap();
-    let coll = db.collection("t");
+fn seed(ids: &[Bson], indexed: bool) -> (Database<RedbStore>, TempDir) {
+    let (db, dir) = db_with_docs(
+        ids.iter()
+            .zip(0_i32..)
+            .map(|(id, n)| doc! { "_id": id.clone(), "n": n, "m": n + 10 }),
+    );
     if indexed {
+        let txn = db.begin(false).unwrap();
         for field in ["n", "m"] {
-            coll.indexes()
+            db.collection("t")
+                .indexes()
                 .create(field, IndexOptions::default())
                 .execute(&txn)
                 .unwrap();
         }
+        txn.commit().unwrap();
     }
-    let docs: Vec<Document> = ids
-        .iter()
-        .zip(0_i32..)
-        .map(|(id, n)| doc! { "_id": id.clone(), "n": n, "m": n + 10 })
-        .collect();
-    coll.insert_many(docs).execute(&txn).unwrap();
-    txn.commit().unwrap();
-    db
+    (db, dir)
 }
 
 /// Filters planned as an `IndexMerge`, the same condition in SQL, and the `n`
@@ -108,7 +109,7 @@ fn cases() -> Vec<(Document, &'static str, Vec<i32>)> {
 
 /// Every document in the collection, sorted. Compared in debug form, which
 /// shows the id's type and sign, and where `NaN` equals `NaN`.
-fn contents(db: &Database<MemoryStore>) -> Vec<String> {
+fn contents(db: &Database<RedbStore>) -> Vec<String> {
     let txn = db.begin(true).unwrap();
     let mut docs: Vec<String> = db
         .collection("t")
@@ -124,12 +125,12 @@ fn contents(db: &Database<MemoryStore>) -> Vec<String> {
 /// Run `check` for each id set, case and indexing, with the ids the case should
 /// match and the ones it should leave alone.
 fn for_each_case(
-    check: impl Fn(&Database<MemoryStore>, &Document, &str, &[(Bson, i32)], &[(Bson, i32)], &str),
+    check: impl Fn(&Database<RedbStore>, &Document, &str, &[(Bson, i32)], &[(Bson, i32)], &str),
 ) {
     for (name, ids) in id_sets() {
         for (filter, sql, want) in cases() {
             for indexed in [false, true] {
-                let db = seed(&ids, indexed);
+                let (db, _dir) = seed(&ids, indexed);
                 let context = format!("{name} ids, {filter}, indexed={indexed}");
                 let txn = db.begin(true).unwrap();
                 let plan = db

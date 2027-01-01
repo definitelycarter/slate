@@ -106,8 +106,9 @@ const STREAM_EXTENSION: &str = "bson";
 const IMPORT_BATCH: usize = 1000;
 
 /// How an import resolves a dumped document that collides with the target
-/// collection: its primary key is already there, or a unique index already
-/// holds one of its values for another document. Defaults to
+/// collection: its primary key is already there (an equal number of another type
+/// counts), or a unique index already holds one of its values for another
+/// document. Defaults to
 /// [`Error`](OnCollision::Error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnCollision {
@@ -116,7 +117,8 @@ pub enum OnCollision {
     /// can only hit this on a genuinely duplicated dump.
     #[default]
     Error,
-    /// Replace the document with the same primary key (`upsert`). A unique
+    /// Replace the document with the same primary key (`upsert`), which keeps
+    /// the key as it was stored. A unique
     /// index value held by a *different* document is not replaced: it aborts
     /// the import with [`DbError::UniqueViolation`], like `Error`.
     Overwrite,

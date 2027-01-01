@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use bson::RawBson;
 use bson::raw::{RawBsonRef, RawDocument, RawDocumentBuf};
+use slate_rawbson::other_equal_ids;
 
 use crate::error::EngineError;
 use crate::vector::VectorIndexSpec;
@@ -185,15 +186,41 @@ pub trait EngineTransaction {
         doc_id: &RawBsonRef<'_>,
     ) -> Result<Option<RawDocumentBuf>, EngineError>;
 
-    /// Insert or overwrite a document, extracting `_id` internally.
+    /// Fetch the document that `doc_id` names: the one stored under it, or
+    /// failing that, one stored under an equal number of another type
+    /// ([`other_equal_ids`]). This is how an upsert or merge finds the document
+    /// to update, whose `_id` keeps its stored type. Costs no extra read when
+    /// `doc_id` itself is found or isn't a number.
+    fn get_equal(
+        &self,
+        handle: &CollectionHandle<Self::Cf>,
+        doc_id: &RawBsonRef<'_>,
+    ) -> Result<Option<RawDocumentBuf>, EngineError> {
+        if let Some(doc) = self.get(handle, doc_id)? {
+            return Ok(Some(doc));
+        }
+        for other in other_equal_ids(*doc_id) {
+            if let Some(doc) = self.get(handle, &other)? {
+                return Ok(Some(doc));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Insert or overwrite the document stored under exactly this `_id`,
+    /// extracted internally. Does not look for an equal `_id` of another number
+    /// type, so to write a document that may be new, find the stored one with
+    /// [`get_equal`](Self::get_equal) first, or use [`put_nx`](Self::put_nx).
     fn put(
         &self,
         handle: &CollectionHandle<Self::Cf>,
         doc: &RawDocument,
     ) -> Result<(), EngineError>;
 
-    /// Insert a document if no existing doc with the same `_id` exists.
-    /// Treats expired documents as absent. Extracts `_id` internally.
+    /// Insert a document if no existing doc with the same `_id` exists, or with
+    /// an equal number of another type as its `_id` ([`other_equal_ids`]).
+    /// Treats expired documents as absent, and removes the one it replaces.
+    /// Extracts `_id` internally.
     fn put_nx(
         &self,
         handle: &CollectionHandle<Self::Cf>,
